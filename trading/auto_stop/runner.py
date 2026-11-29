@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+import contextvars
 import logging
 import threading
 import time
@@ -82,16 +83,31 @@ def schema_gate(settings, notify=None):
     return False, None, st
 
 
+# 엔진이 브로커를 만드는 동안만 설정하는 최초 발급 검사 (AuthRecovery.issue_gate: 발급 cooldown). 캐시에 유효 토큰이
+# 있으면 부르지 않는다. 브로커 팩토리 시그니처(mode)는 그대로 둔다.
+ISSUE_GATE: "contextvars.ContextVar" = contextvars.ContextVar("auto_stop_issue_gate", default=None)
+
+
 def live_reader(*, allow_orders=False):
     reason = S.read_access_block_reason()
     if reason:
         raise ReadAccessBlocked(reason)
+    from trading.auto_stop.brokers import http_meter
     from trading.kiwoom_readonly import KiwoomConfig, KiwoomReadOnlyClient
-    from web.kiwoom_holdings import _get_token
+    from web.kiwoom_holdings import get_token_entry
     config = KiwoomConfig.from_profile(S.ACCOUNT_PROFILE)
     client = KiwoomReadOnlyClient(config)
-    token = _get_token(S.ACCOUNT_PROFILE, config, client, reason="auto_stop_tick")
-    return LiveStopSellBroker(config, client=client, token=token, allow_orders=allow_orders)
+    meter = http_meter(client)                 # 최초 토큰 발급 요청부터 실제 HTTP 전송을 센다
+    try:
+        entry = get_token_entry(S.ACCOUNT_PROFILE, config, client, reason="auto_stop_tick", gate=ISSUE_GATE.get())
+    except Exception as exc:
+        try:
+            exc.http_counts = meter.pop() if meter is not None else {}   # 실패한 발급의 HTTP 도 엔진이 집계한다
+        except Exception:
+            pass
+        raise
+    return LiveStopSellBroker(config, client=client, token=entry.token, token_gen=entry.gen,
+                              allow_orders=allow_orders)
 
 
 def broker_factory(mode):

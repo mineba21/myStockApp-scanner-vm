@@ -70,6 +70,12 @@ class Engine:
         if mode in self._broker_errors:
             raise self._broker_errors[mode]
         if mode not in self._brokers:
+            from trading.auto_stop.auth_recovery import ISSUE_TARGET
+            from trading.auto_stop.runner import ISSUE_GATE
+            if self._auth is None:
+                self._auth = self._new_auth()
+            # 최초 발급(캐시에 유효 토큰이 없을 때)도 강제 재발급과 같은 실패 cooldown 을 따른다.
+            gate_token = ISSUE_GATE.set(self._auth.issue_gate())
             try:
                 self._brokers[mode] = self.broker_factory(mode)
                 self._attach_auth(self._brokers[mode])
@@ -78,8 +84,15 @@ class Engine:
                     exc.broker_init = True      # 분류용 표시 (quote_health: SYSTEM 'broker_init')
                 except Exception:
                     pass
+                for api, count in (getattr(exc, "http_counts", None) or {}).items():
+                    if count:
+                        self._stat("http_requests", str(api), count)     # 실패한 최초 발급도 실제 HTTP 요청
+                if getattr(exc, "token_issue", False) and not getattr(exc, "deferred", False):
+                    self._auth.issue_failed(ISSUE_TARGET, exc)
                 self._broker_errors[mode] = exc
                 raise
+            finally:
+                ISSUE_GATE.reset(gate_token)
         return self._brokers[mode]
 
     def _new_auth(self):
@@ -97,6 +110,13 @@ class Engine:
         attach = getattr(broker, "attach_auth", None)
         if attach:
             attach(self._auth)
+        configure = getattr(broker, "configure_reads", None)
+        if configure:
+            configure(self.read_budget())
+
+    def read_budget(self) -> float:
+        """읽기 조회 하나의 시간 예산 (settings.read_budget_sec, lease 의 1/3 이하)."""
+        return float(min(self.settings.read_budget_sec, max(5, self.settings.lease_sec // 3)))
 
     def _persist_token_events(self):
         """프로세스 토큰 발급 기록(web.kiwoom_holdings._get_token)을 저널 runtime·일별 통계로 옮긴다 (토큰 원문 없음)."""
@@ -108,7 +128,11 @@ class Engine:
         kept = list(self.store.runtime_get("auth_token_events") or []) + events
         self.store.runtime_set("auth_token_events", kept[-50:], now)
         for e in events:
-            self._stat("token_issue", f"{e.get('kind')}:{'ok' if e.get('ok') else 'fail'}")
+            # 발급 '사건' 수 (HTTP 요청 수는 http_requests 의 token 이 따로 센다: 합산하지 않는다).
+            # 자동 손절 경로(사유 auto_stop_*, auth_error:*)와 다른 기능(계좌 조회 등)의 발급을 구분한다.
+            reason = str(e.get("reason") or "")
+            source = "auto_stop" if reason.startswith(("auto_stop", "auth_error")) else "other"
+            self._stat("token_issue", f"{source}:{e.get('kind')}:{'ok' if e.get('ok') else 'fail'}")
 
     def _renew(self):
         self.store.renew_lease(self.owner, self.now(), self.settings.lease_sec)
@@ -472,6 +496,7 @@ class Engine:
         self._tick_started = now
         self.summary = {"status": "OK", "mode": self.settings.mode, "sent": 0, "cancels": 0, "triggers": 0}
         self._auth = self._new_auth()             # tick 당 강제 재발급 1회 한도는 이 객체 단위
+        self._broker_errors = {}                  # 브로커 생성 실패는 그 tick 안에서만 재시도하지 않는다
         for broker in self._brokers.values():
             self._attach_auth(broker)
         if not self.store.acquire_lease(self.owner, now, self.settings.lease_sec):
@@ -523,9 +548,11 @@ class Engine:
                 self._session_summary(mc)
             self.store.runtime_set("last_tick_ok_at", self.now(), self.now())
         except LeaseLost:
-            # lease 를 잃은 작업자는 heartbeat·알림 전송을 포함한 모든 쓰기를 멈춘다.
+            # lease 를 잃은 작업자는 heartbeat·알림 전송을 포함한 모든 쓰기를 멈춘다. 예외: 이미 보낸 HTTP 요청 수는
+            # 소유권과 무관한 누적 통계(일별 stats 가산)로만 남긴다 (주문·런타임 상태·lease 는 건드리지 않는다).
             self.summary["status"] = "LEASE_LOST"
             log.warning("[자동손절] lease 상실 — 이 작업자는 중단합니다.")
+            self._collect_http_all()
             return self.summary
         except BaseException:
             self._end_tick()
@@ -589,12 +616,15 @@ class Engine:
     def killed(self):
         return self.store.kill_switch()
 
-    def _end_tick(self):
+    def _collect_http_all(self):
         for broker in list(self._brokers.values()):
             try:
                 self._collect_http(broker)
             except Exception:
                 log.warning("[자동손절] HTTP 집계 실패", exc_info=True)
+
+    def _end_tick(self):
+        self._collect_http_all()
         try:
             self._persist_token_events()
         except Exception:
@@ -965,6 +995,8 @@ class Engine:
                 meta["auth"] = diag["auth"]           # 인증 오류 후 재발급·재시도 여부 (성공·실패 모두)
         if err is not None:
             err = {**meta, **err}
+            if err.get("budget_exhausted"):
+                self._stat("read_budget_exhausted", "quote")
         return q, err, meta
 
     def _confirmed_quote(self, pos, mc, purpose="watch"):

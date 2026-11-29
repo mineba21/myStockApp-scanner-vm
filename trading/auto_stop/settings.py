@@ -73,6 +73,10 @@ class Settings:
     # 인증 오류(8005·401) 강제 재발급 실패·지속 시 재발급을 쉬는 시간. 키움 공식 호출 제한이 아니라 반복 발급 방지용
     # 내부 운영 정책이다 (기존 오류 백오프는 종목별 시세 슬롯 단위라 토큰 단위로 쓸 수 없다).
     auth_cooldown_sec: int = 60
+    # 읽기 조회 하나(시세·잔고·주문 상태·주문내역)의 총 시간 예산. HTTP 요청·토큰 재발급·429 백오프·인증 재조회가 함께
+    # 쓴다. 근거: HTTP timeout 기본 15초 요청 1건이 온전히 들어가고, tick(30초) 하나를 넘지 않으며, 감시 시작 상한
+    # (tick 시작 + 1.5×tick = 45초)에 더해도 lease 90초 안(65초)이다. 실제 적용값은 lease 의 1/3 을 넘지 않는다.
+    read_budget_sec: int = 20
     lease_sec: int = 90
     max_order_qty: int = 1000
     max_order_notional_usd: Decimal = Decimal("20000")
@@ -126,6 +130,7 @@ class Settings:
             quote_jump_pct=_int("AUTO_STOP_US_QUOTE_JUMP_PCT", 25, 5, 90),
             max_consecutive_errors=_int("AUTO_STOP_US_MAX_CONSECUTIVE_ERRORS", 5, 1, 100),
             auth_cooldown_sec=_int("AUTO_STOP_US_AUTH_COOLDOWN_SEC", 60, 30, 3600),
+            read_budget_sec=_int("AUTO_STOP_US_READ_BUDGET_SEC", 20, 10, 60),
             lease_sec=_int("AUTO_STOP_US_LEASE_SEC", 90, 30, 600),
             max_order_qty=_int("AUTO_STOP_US_MAX_ORDER_QTY", 1000, 1, 1_000_000),
             max_order_notional_usd=_dec("AUTO_STOP_US_MAX_ORDER_NOTIONAL_USD", "20000"),

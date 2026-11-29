@@ -36,12 +36,16 @@ def load_snapshot():
         config = configs[profile]
         client = KiwoomReadOnlyClient(config)
         fetch = client.get_overseas_account_balance if market == 'US' else client.get_account_balance
+        token = _get_token(profile, config, client)
         try:
-            report = fetch(_get_token(profile, config, client))
+            report = fetch(token)
         except KiwoomError as exc:
             if not _is_invalid_token_error(exc):
                 raise
-            report = fetch(_get_token(profile, config, client, force=True))
+            # 실패한 토큰의 세대를 넘겨, 다른 기능이 이미 갱신했으면 다시 발급하지 않는다.
+            from web.kiwoom_holdings import token_generation
+            report = fetch(_get_token(profile, config, client, force=True,
+                                      stale_gen=token_generation(profile, config, token)))
         if report.get('complete') is not True or not isinstance(report.get('holdings'), list):
             raise ValueError('broker snapshot holdings missing')
         mapper = map_kiwoom_overseas_holding if market == 'US' else map_kiwoom_holding
