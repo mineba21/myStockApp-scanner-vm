@@ -306,9 +306,11 @@ def test_error_hold_after_5_errors(env):
     out = env.tick(at(TUE, 9, 36))
     assert out["status"] == "ERROR_HOLD"
     assert len([c for c in env.market.calls if c[1] == "quote"]) == n + 1
-    assert {o["state"] for o in env.orders()} == {"PLANNED"}
+    # 보류 중 유효 시세를 받은 PLANNED 는 BLOCKED(ERROR_HOLD), 나머지는 그대로
+    assert {(o["state"], o["end_reason"]) for o in env.orders(ticker="AAA")} == {("BLOCKED", "ERROR_HOLD")}
+    assert {o["state"] for o in env.orders(ticker="BBB")} == {"PLANNED"}
     assert env.tick(at(TUE, 9, 37))["status"] == "OK"
-    assert {o["state"] for o in env.orders()} == {"WORKING"}
+    assert {o["state"] for o in env.orders(ticker="BBB")} == {"WORKING"}
 
 
 def test_429_skips_rest_of_tick(env):
@@ -654,3 +656,41 @@ def test_needs_review_positions_are_priced_but_never_acted_on(env):
     with env.store.tx() as db:
         perf = report.close_day(db, "2026-11-25", at(WED, 16, 1))
     assert {r["status"] for r in perf} == {"COMPLETE"}
+
+
+# ── I8: BLOCKED 전이 ─────────────────────────────────────────────────
+def test_kill_switch_blocks_planned_at_expiry_without_calls(env):
+    env.plan_monday(("AAA",))
+    n = len(env.market.calls)
+    eng = env.new_engine("A", dataclasses.replace(env.settings, kill=True))
+    assert env.tick(at(TUE, 9, 45), eng)["status"] == "KILLED"
+    assert {o["state"] for o in env.orders()} == {"PLANNED"}          # 30분 기한 전에는 그대로
+    assert env.tick(at(TUE, 10, 0), eng)["status"] == "KILLED"
+    assert {(o["state"], o["end_reason"]) for o in env.orders()} == {("BLOCKED", "KILLED")}
+    assert len(env.market.calls) == n
+
+
+def test_kill_switch_blocks_planned_at_session_close(env, monkeypatch):
+    env.plan_monday(("AAA",))
+    eng = env.new_engine("A", dataclasses.replace(env.settings, kill=True))
+    # 30분 처리 없이 마감까지 간 PLANNED (예: 30분 시점 쓰기 실패)
+    monkeypatch.setattr(eng, "_expire_not_started", lambda *a, **k: None)
+    env.tick(at(TUE, 16, 1), eng)
+    assert {(o["state"], o["end_reason"]) for o in env.orders()} == {("BLOCKED", "KILLED")}
+
+
+def test_insufficient_sleeve_cash_blocks_before_start(env):
+    from trading.auto_buy_us import ledger
+    from trading.auto_buy_us.sizing import unit_cost
+    env.plan_monday(("AAA", "BBB"))
+    b00 = {o["ticker"]: o for o in env.orders(strategy="B00")}
+    need = {t: ledger._cents(o["qty"] * ledger._per_unit(unit_cost, D(o["limit_price"]))) for t, o in b00.items()}
+    with env.store.tx() as db:      # AAA 는 시작 가능, BBB 는 AAA 예약분을 빼면 부족
+        db.execute("UPDATE abu_sleeves SET cash=? WHERE strategy='B00'", (str(need["AAA"] + need["BBB"] - D("0.01")),))
+    env.market.set_price("AAA", 105)
+    env.market.set_price("BBB", 105)
+    env.tick(at(TUE, 9, 31))
+    st = {o["ticker"]: (o["state"], o["end_reason"]) for o in env.orders(strategy="B00")}
+    assert st == {"AAA": ("WORKING", None), "BBB": ("BLOCKED", "INSUFFICIENT_CASH")}
+    assert {o["state"] for o in env.orders(strategy="B01")} == {"WORKING"}
+    assert env.events("LEDGER_ERROR") == []

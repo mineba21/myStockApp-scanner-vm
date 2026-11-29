@@ -188,6 +188,16 @@ def end_buy(db, order_id: int, to: Literal["EXPIRED", "EXPIRED_UNOBSERVED", "NOT
     _move(db, order_id, frm, to, now, {"end_reason": reason}, {"reason": reason})
 
 
+def buy_cash_short(db, order_id: int) -> bool:
+    """시작 전 가상 현금 확인: 슬리브 현금 − 같은 전략의 다른 WORKING BUY 예약분 < 이 주문 qty×unit_cost(지정가)."""
+    o = _order(db, order_id, "BUY", "PLANNED")
+    cash = Decimal(_sleeve_cash(db, o["strategy"])["cash"])
+    reserved = sum((_cents(r["qty"] * _per_unit(unit_cost, Decimal(r["limit_price"]))) for r in db.execute(
+        "SELECT qty, limit_price FROM abu_orders WHERE strategy=? AND side='BUY' AND state='WORKING' AND id!=?",
+        (o["strategy"], order_id))), Decimal(0))
+    return cash - reserved < _cents(o["qty"] * _per_unit(unit_cost, Decimal(o["limit_price"])))
+
+
 def record_buy_fill(db, order_id: int, price: Decimal, q_id: int, now: float) -> int:
     o = _order(db, order_id, "BUY", "WORKING")
     dec = db.execute("SELECT stop_price FROM abu_decisions WHERE id=?", (o["decision_id"],)).fetchone()

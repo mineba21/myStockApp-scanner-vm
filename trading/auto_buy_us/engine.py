@@ -75,6 +75,7 @@ class Engine:
         try:
             if s.kill:
                 out["status"] = "KILLED"
+                self._expire_killed(now, clk)          # DB 전용 (호출 없음): 기한이 지난 PLANNED → BLOCKED(KILLED)
             else:
                 self.budget.start_tick()
                 out["status"] = self._work(now, clk)
@@ -205,7 +206,12 @@ class Engine:
         return next_session(day, extra_closed=s.extra_closed_dates, extra_early=s.extra_early_close_dates)
 
     # ── 만료 처리 (DB 전용) ───────────────────────────────────────
-    def _expire_due(self, now):
+    def _expire_killed(self, now, clk):
+        self._expire_due(now, killed=True)
+        if clk.is_open and clk.session.open_ts + self.settings.open_check_wait_min * 60 <= now:
+            self._expire_not_started(now, clk.session.day.isoformat(), killed=True)
+
+    def _expire_due(self, now, killed: bool = False):
         """expires_at 이 지난 BUY 를 종료한다. closed_day 와 무관하게 매 tick 실행하며 실패한 쓰기는 같은 tick 에 재시도하지 않는다."""
         s = self.settings
         with self.store.read() as db:
@@ -224,6 +230,9 @@ class Engine:
                             gap = has_gap(valid, o["created_at"], close_ts, s.gap_max_sec)
                             to = "EXPIRED_UNOBSERVED" if gap else "EXPIRED"
                             ledger.end_buy(db, o["id"], to, "SESSION_CLOSE", now)
+                        elif killed:
+                            to = "BLOCKED"
+                            ledger.end_buy(db, o["id"], to, "KILLED", now)
                         else:
                             to = "NOT_STARTED"
                             ledger.end_buy(db, o["id"], to, "NO_VALID_QUOTE", now)
@@ -487,13 +496,14 @@ class Engine:
             if new != cur:
                 Store.set_runtime(db, RT_ERRORS, new)
 
-    def _expire_not_started(self, now, today: str):
+    def _expire_not_started(self, now, today: str, killed: bool = False):
+        to, reason = ("BLOCKED", "KILLED") if killed else ("NOT_STARTED", "NO_VALID_QUOTE_30M")
         with self.store.tx() as db:
             for o in db.execute("SELECT id, ticker FROM abu_orders WHERE side='BUY' AND state='PLANNED' "
                                 "AND session_day=?", (today,)).fetchall():
                 with self._guard(db, "not_started", order_id=o["id"], ticker=o["ticker"]):
-                    ledger.end_buy(db, o["id"], "NOT_STARTED", "NO_VALID_QUOTE_30M", now)
-                    self.actions["not_started"] += 1
+                    ledger.end_buy(db, o["id"], to, reason, now)
+                    self.actions[to.lower()] += 1
 
     def _process_ticker(self, market, ticker, ex, q, clk, held: bool):
         now = self.clock()
@@ -530,10 +540,16 @@ class Engine:
                 continue            # 이전 세션 BUY 는 만료 처리 몫이다 (다음 세션 시세로 시작·체결 금지)
             with self._guard(db, "buy", order_id=o["id"], ticker=ticker):
                 if o["state"] == "PLANNED":
-                    if held:
+                    if held:            # 오류 보류 중 유효 시세: 시작하지 않고 BLOCKED
+                        ledger.end_buy(db, o["id"], "BLOCKED", "ERROR_HOLD", now)
+                        self.actions["blocked"] += 1
                         continue
                     verdict = open_check(Decimal(o["dec_stop"]), q.price)
                     ref = ""
+                    if verdict.ok and ledger.buy_cash_short(db, o["id"]):
+                        ledger.end_buy(db, o["id"], "BLOCKED", "INSUFFICIENT_CASH", now)
+                        self.actions["blocked"] += 1
+                        continue
                     if verdict.ok:
                         res = ex.submit(o)
                         if res.status != "ACCEPTED":
