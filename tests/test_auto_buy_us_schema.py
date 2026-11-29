@@ -193,16 +193,33 @@ def test_s01_journal_untouched(tmp_path):
     db.close()
 
 
-def test_upgrade_in_shared_file_keeps_other_objects(tmp_path):
+def _shared_file(tmp_path):
     p = str(tmp_path / "s.sqlite")
     db = sqlite3.connect(p)
     db.execute("CREATE TABLE scanner_buy_orders(id TEXT PRIMARY KEY)")
     db.execute("INSERT INTO scanner_buy_orders VALUES('o1')")
     db.commit()
     db.close()
-    upgrade_journal(p)
+    return p
+
+
+def test_upgrade_refuses_file_with_foreign_objects(tmp_path):
+    p = _shared_file(tmp_path)
+    before = Path(p).read_bytes()
+    with pytest.raises(ValueError, match="scanner_buy_orders"):
+        upgrade_journal(p)
+    assert Path(p).read_bytes() == before
     db = sqlite3.connect(p)
-    assert db.execute("SELECT id FROM scanner_buy_orders").fetchall() == [("o1",)]
+    assert not db.execute("SELECT name FROM sqlite_master WHERE name GLOB 'abu_*'").fetchall()
+    db.close()
+
+
+def test_upgrade_refuses_s01_journal_path(tmp_path, monkeypatch):
+    p = tmp_path / "s01.sqlite"
+    monkeypatch.setenv("SCANNER_ORDER_JOURNAL_PATH", str(p))
+    with pytest.raises(ValueError, match="SCANNER_ORDER_JOURNAL_PATH"):
+        upgrade_journal(str(p), allow_create=True)
+    assert not p.exists()
 
 
 # ── 배포 스크립트 ───────────────────────────────────────────────
@@ -253,3 +270,24 @@ def test_migrate_script_failure_exit3_rolls_back(tmp_path, monkeypatch):
     assert run_script("--journal", str(p), "--backup-dir", str(tmp_path / "bk")) == 3
     db = sqlite3.connect(p)
     assert VERSION_TABLE not in {r[0] for r in db.execute("SELECT name FROM sqlite_master")}
+
+
+def test_migrate_script_refuses_shared_file_exit2(tmp_path):
+    p = _shared_file(tmp_path)
+    before = Path(p).read_bytes()
+    assert run_script("--journal", p, "--backup-dir", str(tmp_path / "bk")) == 2
+    assert run_script("--journal", p, "--backup-dir", str(tmp_path / "bk"), "--check") == 2
+    assert Path(p).read_bytes() == before and not (tmp_path / "bk").exists()
+
+
+def test_migrate_script_refuses_s01_journal_path_exit2(tmp_path, monkeypatch):
+    p = tmp_path / "sub" / ".." / "s01.sqlite"
+    monkeypatch.setenv("SCANNER_ORDER_JOURNAL_PATH", str(tmp_path / "s01.sqlite"))
+    assert run_script("--journal", str(p), "--backup-dir", str(tmp_path / "bk"), "--allow-create") == 2
+    assert not (tmp_path / "s01.sqlite").exists()
+
+
+def test_migrate_script_backup_failure_exit2(tmp_path):
+    p = str(tmp_path / "n.sqlite")
+    assert run_script("--journal", p, "--backup-dir", str(tmp_path / "bk"), "--allow-create") == 0
+    assert run_script("--journal", p, "--backup-dir", str(tmp_path)) == 2      # 백업 폴더 = 저널 폴더

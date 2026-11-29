@@ -95,12 +95,38 @@ def schema_status(path: str | None) -> dict:
     return st
 
 
+def target_problem(path: str) -> str | None:
+    """Migration 대상 거부 사유 (None = 진행 가능). S01 주문 저널 경로이거나 abu_ 가 아닌 사용자 객체가 있으면 거부."""
+    target = Path(path).expanduser().resolve()
+    s01 = os.getenv("SCANNER_ORDER_JOURNAL_PATH", "").strip()
+    if s01 and Path(s01).expanduser().resolve() == target:
+        return f"대상 경로가 S01 주문 저널(SCANNER_ORDER_JOURNAL_PATH)과 같습니다: {target}"
+    if not target.is_file():
+        return None
+    try:
+        db = _ro_connect(str(target))
+        try:
+            foreign = sorted(f"{kind} {name}" for kind, name in db.execute(
+                "SELECT type, name FROM sqlite_master WHERE name NOT LIKE 'sqlite\\_%' ESCAPE '\\'")
+                if not name.startswith(OWNED_PREFIX))
+        finally:
+            db.close()
+    except sqlite3.Error as exc:
+        return f"대상 파일을 SQLite 로 읽지 못했습니다: {exc}"
+    if foreign:
+        return "대상 파일에 abu_ 가 아닌 객체가 있습니다 (별도 저널 파일만 허용): " + ", ".join(foreign)
+    return None
+
+
 def upgrade_journal(path: str, *, allow_create: bool = False) -> str:
     """저널 전용 Alembic upgrade head. 배포 스크립트·테스트에서만 부른다 (런타임 자동 실행 금지)."""
     from alembic import command
     from alembic.config import Config
 
     path = str(Path(path).resolve())
+    problem = target_problem(path)
+    if problem:
+        raise ValueError(problem)
     if not os.path.isfile(path) and not allow_create:
         raise FileNotFoundError(f"자동매수 저널이 없습니다: {path} (새로 만들려면 --allow-create)")
     cfg = Config()

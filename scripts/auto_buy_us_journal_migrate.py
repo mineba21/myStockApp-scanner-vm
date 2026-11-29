@@ -8,7 +8,7 @@
 기존 데이터 보존·신규 객체 확인. 앱을 멈춘 상태에서 실행한다. 실패해도 백업으로 자동 복원하지 않는다.
 보고서에는 테이블 이름·건수·해시·스키마만 남기고 행 내용은 남기지 않는다.
 
-종료 코드: 0 성공 · 2 사전 점검 실패 · 3 Migration 실패(롤백) · 4 사후 검증 실패
+종료 코드: 0 성공 · 2 사전 점검 실패(대상 거부·백업 실패 포함) · 3 Migration 실패(롤백) · 4 사후 검증 실패
 """
 from __future__ import annotations
 
@@ -23,7 +23,7 @@ from pathlib import Path
 
 from scripts.auto_stop_journal_backup import backup
 from trading.auto_buy_us.schema import (EXPECTED_SCHEMA_VERSION, VERSION_TABLE, expected_objects, schema_status,
-                                        structure_diff, upgrade_journal)
+                                        structure_diff, target_problem, upgrade_journal)
 
 
 class Abort(Exception):
@@ -63,6 +63,9 @@ def run(journal, backup_dir, *, allow_create=False, check=False, report_dir=None
     if not journal:
         raise Abort(2, "AUTO_BUY_US_RT_JOURNAL_PATH 또는 --journal 이 필요합니다.")
     journal = str(Path(journal).resolve())
+    problem = target_problem(journal)
+    if problem:
+        raise Abort(2, problem)
     exists = os.path.isfile(journal)
     rep["journal_exists"] = exists
     if not exists and not allow_create:
@@ -78,7 +81,10 @@ def run(journal, backup_dir, *, allow_create=False, check=False, report_dir=None
         rep["result"] = "CHECK_ONLY"
         return rep
     if exists:
-        rep["backup"] = str(backup(journal, backup_dir))
+        try:
+            rep["backup"] = str(backup(journal, backup_dir))
+        except SystemExit as exc:          # 공용 백업 함수는 SystemExit 으로 실패를 알린다
+            raise Abort(2, f"백업 실패: {exc}") from None
     try:
         rep["schema_version"] = upgrade_journal(journal, allow_create=allow_create)
     except Exception as exc:
