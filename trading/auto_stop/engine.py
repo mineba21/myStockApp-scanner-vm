@@ -741,10 +741,14 @@ class Engine:
         return row
 
     def _guard_manual_resolved(self) -> int:
-        """이전 버전 부분 저장 차단: 수동 UNKNOWN 해제가 주문 최종 상태만 커밋하고 NEEDS_REVIEW 저장 전에 중단된 경우,
-        자동 이월·재주문(_rollover·_advance)보다 먼저 사람 확인 상태로 되돌린다.
+        """이전 버전 부분 저장 차단: 수동 UNKNOWN 해제가 주문 상태(최종 또는 접수·부분체결)만 커밋하고 NEEDS_REVIEW 저장
+        전에 중단된 경우, 자동 이월·재주문·재주문 목적 취소(_rollover·_advance)보다 먼저 사람 확인 상태로 되돌린다.
 
-        증거는 그 주문 자체의 수동 해제 기록만 쓴다: details.final 의 source=manual_resolve(현재 상태와 같은 상태),
+        미해결(SUBMITTED·PARTIAL_FILLED) 주문은 그 주문의 체결 원장 source=manual_resolve, 또는 target 이 그 주문인
+        비최종(OPEN·PARTIAL) resolve_unknown 감사 기록이 있으면 차단한다 (접수 해제 뒤 체결로 상태가 바뀔 수 있어
+        정확한 상태 일치로 판정하지 않는다). 체결 0주 접수 해제가 감사 전에 중단된 경우는 증거가 없어 대상이 아니다.
+
+        최종 상태 주문의 증거는 그 주문 자체의 수동 해제 기록만 쓴다: details.final 의 source=manual_resolve(현재 상태와 같은 상태),
         target 이 그 주문인 resolve_unknown 감사 기록(증권사 상태가 현재 상태와 같음), 또는 그 주문의 체결 원장 증거
         source=manual_resolve (9차 이전 버전도 남김). 주문의 모드·티커·계좌가 이벤트·포지션과 맞지 않으면 대응을 입증하지
         못하므로 증거 불충분으로 보고 역시 확인 필요로 둔다 (사유에 표시). 기존 정책상 사람 확인 완료의 명시 증거는 관리 해제(이벤트 DONE)뿐이므로, OPEN·CARRY_OVER
@@ -756,18 +760,26 @@ class Engine:
         resolved = {}
         for a in self.store.audits("resolve_unknown", 0, self.now() + 1):
             resolved.setdefault(str(a["target"]), set()).add((a["details"] or {}).get("broker_state"))
+        live_resolved = {"OPEN", "PARTIAL"}       # 비최종(접수·부분체결) 해제: 그 뒤 체결 반영으로 상태가 바뀔 수 있다
         blocked = 0
         for ev in events:
             pos = self.store.position(ev["position_id"])
             if not pos or pos["remaining_managed_qty"] <= 0:
                 continue
-            orders = self.store.orders(event_id=ev["id"], states=("FILLED", "CANCELLED", "REJECTED"))
+            orders = self.store.orders(event_id=ev["id"],
+                                       states=("FILLED", "CANCELLED", "REJECTED", "SUBMITTED", "PARTIAL_FILLED"))
             ledger_manual = {r["order_id"] for r in self.store.fill_ledger([o["id"] for o in orders])
                              if (json.loads(r["evidence"] or "{}") or {}).get("source") == "manual_resolve"}
             for o in orders:
-                finals = json.loads(o["details"] or "{}").get("final") or []
-                manual = any(f.get("source") == "manual_resolve" and f.get("state") == o["state"] for f in finals) \
-                    or o["state"] in resolved.get(str(o["id"]), ()) or o["id"] in ledger_manual
+                audit_states = resolved.get(str(o["id"]), set())
+                if o["state"] in ("SUBMITTED", "PARTIAL_FILLED"):
+                    # 미해결 주문: 수동 해제 체결 반영 또는 비최종 해제 감사가 있으면 사람 확인 없이 재주문 목적 취소·
+                    # 자동 매도를 이어가지 않는다 (주문 대조는 이벤트 상태와 무관하게 계속된다).
+                    manual = o["id"] in ledger_manual or bool(audit_states & live_resolved)
+                else:
+                    finals = json.loads(o["details"] or "{}").get("final") or []
+                    manual = any(f.get("source") == "manual_resolve" and f.get("state") == o["state"]
+                                 for f in finals) or o["state"] in audit_states or o["id"] in ledger_manual
                 if not manual:
                     continue
                 linked = (o["mode"] == ev["mode"] and o["ticker"] == pos["ticker"]
