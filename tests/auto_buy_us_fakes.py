@@ -134,3 +134,68 @@ class FakeKiwoomAdapter(BaseAdapter):
 
     def count(self, api_id: str | None = None) -> int:
         return sum(1 for _, a, _ in self.calls if api_id is None or a == api_id)
+
+
+# ---------------------------------------------------------------------------
+# 엔진 테스트 대역 (Task 11): 종목별 시세 대본 시장 + Engine 조립.
+# ---------------------------------------------------------------------------
+from decimal import Decimal
+
+
+class FakeMarket:
+    """KiwoomMarketData 대역. 모든 조회는 실제 CallBudget 을 거친다(호출 수·429·피크 시간 검증용).
+
+    prices[ticker] 는 Decimal·None(무효 시세)·callable(now)->Decimal|None. rate_limited 종목은 429.
+    calls 에 (시각, 종류, 종목)을 남기고 hook(kind, ticker) 로 호출 중 개입할 수 있다.
+    """
+
+    def __init__(self, clock, budget):
+        self.clock, self.budget = clock, budget
+        self.prices: dict = {}
+        self.exchanges: dict = {}
+        self.rate_limited: set = set()
+        self.snapshot = None
+        self.calls: list = []
+        self.hook = None
+        self.token_invalid = False
+
+    def set_price(self, ticker, value):
+        self.prices[ticker] = value if callable(value) or value is None else Decimal(str(value))
+
+    def _spend(self, kind, ticker, api, n=1, rate_limit=False):
+        self.calls.append((self.clock(), kind, ticker))
+        if self.hook:
+            self.hook(kind, ticker)
+        for _ in range(n):
+            self.budget.acquire(api)
+            self.budget.on_response(api, 429 if rate_limit else 200)
+
+    def quote(self, ticker, exchange):
+        from trading.auto_buy_us.market import QuoteEvidence
+        requested = self.clock()
+        self._spend("quote", ticker, "usa20101", rate_limit=ticker in self.rate_limited)
+        received = self.clock()
+        spec = self.prices.get(ticker)
+        price = spec(received) if callable(spec) else spec
+        if price is None:
+            return QuoteEvidence(ticker, exchange, requested, received, None, None, "FAKE", False, "no price")
+        return QuoteEvidence(ticker, exchange, requested, received, received - received % 60,
+                             Decimal(str(price)), "FAKE", True, None)
+
+    def resolve_exchange(self, ticker):
+        self._spend("resolve", ticker, "usa20101", n=3)
+        return self.exchanges.get(ticker)
+
+    def account_snapshot(self):
+        from trading.auto_buy_us.market import AccountSnapshot
+        self._spend("snapshot", None, "ust21110", n=3)
+        snap = self.snapshot or AccountSnapshot(0.0, Decimal("100000"), Decimal("50000"), 0, True, None)
+        return AccountSnapshot(self.clock(), snap.net_asset_usd, snap.orderable_cash_usd, snap.holdings_count,
+                               snap.complete, snap.reason)
+
+
+def make_engine(store, settings, clock, market, budget, session_factory, *, owner="A", notifier=None,
+                reporter=None, executor=None):
+    from trading.auto_buy_us.engine import Engine
+    return Engine(store, lambda b, force: market, settings, session_factory=session_factory, budget=budget,
+                  clock=clock, owner=owner, executor=executor, notifier=notifier, reporter=reporter)

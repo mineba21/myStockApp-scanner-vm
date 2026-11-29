@@ -1,0 +1,629 @@
+"""자동매수 SHADOW 엔진: 단일 작업자 30초 tick (설계 §8.2).
+
+- 모든 키움 호출은 DB 트랜잭션 밖에서 하고, 호출 전후로 lease 를 갱신한다 (잃으면 즉시 중단·쓰기 없음).
+- 종목당 시세는 tick 안에서 한 번만 조회하고, 그 종목의 모든 주문·포지션을 한 트랜잭션에서 처리한다.
+- 원장 오류(StaleState·IntegrityError·ValueError 등)는 항목 단위 SAVEPOINT 로 격리하고 URGENT 이벤트를 남긴다 (R10).
+"""
+from __future__ import annotations
+
+import logging
+import time
+from collections import Counter
+from contextlib import contextmanager
+from datetime import timedelta
+from decimal import Decimal
+from typing import Callable
+
+from trading.auto_buy_us import ledger, strategy
+from trading.auto_buy_us.decision import confirm_stop, exit_limit, open_check, plan_entries, stop_check
+from trading.auto_buy_us.executor import ShadowExecutor
+from trading.auto_buy_us.fill_model import has_gap
+from trading.auto_buy_us.limiter import BudgetExhausted, CallBudget, RateLimited
+from trading.auto_buy_us.market import AccountSnapshot
+from trading.auto_buy_us.settings import STRATEGIES
+from trading.auto_buy_us.signals import capture_day
+from trading.auto_buy_us.sizing import sleeve_state
+from trading.auto_buy_us.store import LeaseLost, Store
+from trading.auto_stop.us_calendar import market_clock, next_session, ny_date, session_for
+
+log = logging.getLogger(__name__)
+
+QUOTE_JITTER_SEC = 5          # 30초 tick 지터로 60초 간격 조회가 한 tick 밀리지 않게 하는 여유
+SNAPSHOT_RETRY_SEC = 300      # 불완전한 계좌 스냅샷 재시도 간격
+ERROR_DEDUPE_SEC = 3600       # 같은 원장 오류 알림 반복 억제
+NOTIFY_BATCH = 20
+RT_ERRORS, RT_CLOSED, RT_EXCHANGES = "consecutive_errors", "closed_day", "exchanges"
+RT_TOKEN, RT_HEARTBEAT, RT_PENDING_DAY = "token_invalid", "heartbeat", "sleeve_pending_day"
+
+
+def _dec(v) -> Decimal | None:
+    return None if v is None else Decimal(str(v))
+
+
+class Engine:
+    def __init__(self, store: Store, market_factory: Callable[[CallBudget, bool], object], settings, *,
+                 session_factory, budget: CallBudget, clock=time.time, owner: str, executor=None, notifier=None,
+                 reporter=None):
+        self.store, self.market_factory, self.settings = store, market_factory, settings
+        self.session_factory, self.budget, self.clock, self.owner = session_factory, budget, clock, owner
+        self.executor = executor or ShadowExecutor()
+        self.notifier, self.reporter = notifier, reporter
+        self._reset()
+
+    def _reset(self):
+        self._market = None
+        self._market_failed = False
+        self._forced = False
+        self._errors: list = []
+        self.actions: Counter = Counter()
+
+    # ── tick ─────────────────────────────────────────────────────
+    def tick(self) -> dict:
+        s = self.settings
+        if s.mode != "SHADOW":
+            return {"status": "OFF", "phase": "CLOSED", "calls": 0, "actions": {}}
+        self._reset()
+        now = self.clock()
+        clk = market_clock(now, s)
+        phase = "REGULAR" if clk.is_open else ("AFTER_CLOSE" if clk.after_close else "CLOSED")
+        out = {"status": "OK", "phase": phase, "calls": 0, "actions": {}}
+        if not self.store.acquire_lease(self.owner, now, s.lease_sec):
+            out["status"] = "LEASE_BUSY"
+            return out
+        lost = False
+        try:
+            if s.kill:
+                out["status"] = "KILLED"
+            else:
+                self.budget.start_tick()
+                out["status"] = self._work(now, clk)
+        except LeaseLost:
+            lost = True
+            out["status"] = "LEASE_LOST"
+        out["calls"] = self.budget.calls_this_tick
+        out["actions"] = dict(self.actions)
+        if not lost:
+            try:
+                self._finish()
+            except LeaseLost:
+                out["status"] = "LEASE_LOST"
+            else:
+                self.store.release_lease(self.owner)
+        return out
+
+    def _renew(self):
+        self.store.renew_lease(self.owner, self.clock(), self.settings.lease_sec)
+
+    def _work(self, now, clk) -> str:
+        s = self.settings
+        with self.store.read() as db:
+            errors = Store.get_runtime(db, RT_ERRORS) or 0
+        held = errors >= s.max_consecutive_errors
+        last = self._last_closed_session(now)
+        if last is not None:
+            self._close_session(last, now)
+        if clk.is_open:
+            self._regular(now, clk, held)
+        elif last is not None:
+            self._after_close(now, last)
+        self._save_token_flag()
+        return "ERROR_HOLD" if held and clk.is_open else "OK"
+
+    # ── 오류 격리 ────────────────────────────────────────────────
+    def _note_error(self, step: str, ctx: dict, exc: BaseException):
+        log.error("[자동매수 SHADOW] %s 오류 %s: %r", step, ctx, exc, exc_info=exc)
+        self._errors.append((step, ctx, f"{type(exc).__name__}: {exc}"))
+
+    @contextmanager
+    def _guard(self, db, step: str, **ctx):
+        """항목 단위 SAVEPOINT. 실패하면 그 항목만 되돌리고 오류를 모은다 (같은 tick 에 재시도하지 않는다)."""
+        db.execute("SAVEPOINT abu_guard")
+        try:
+            yield
+        except LeaseLost:
+            raise
+        except Exception as exc:
+            db.execute("ROLLBACK TO abu_guard")
+            db.execute("RELEASE abu_guard")
+            self._note_error(step, ctx, exc)
+        else:
+            db.execute("RELEASE abu_guard")
+
+    def _flush_errors(self, now):
+        if not self._errors:
+            return
+        errors, self._errors = self._errors, []
+        with self.store.tx() as db:
+            for step, ctx, text in errors:
+                key, sig = f"last_error:{step}", f"{sorted(ctx.items())}|{text}"
+                prev = Store.get_runtime(db, key)
+                if prev and prev.get("sig") == sig and now - prev.get("at", 0) < ERROR_DEDUPE_SEC:
+                    continue
+                Store.set_runtime(db, key, {"sig": sig, "at": now})
+                Store.event(db, "URGENT", "LEDGER_ERROR", now, step=step, error=text, **ctx)
+
+    # ── 시장 어댑터 (tick 당 지연 생성) ───────────────────────────
+    def _mkt(self):
+        if self._market is not None or self._market_failed:
+            return self._market
+        with self.store.read() as db:
+            force = bool(Store.get_runtime(db, RT_TOKEN))
+        self._renew()
+        try:
+            self._market = self.market_factory(self.budget, force)
+            self._forced = force
+        except (BudgetExhausted, RateLimited):
+            self._market_failed = True
+        except LeaseLost:
+            raise
+        except Exception as exc:
+            self._market_failed = True
+            self._note_error("market_build", {}, exc)
+        else:
+            self._renew()
+        return self._market
+
+    def _save_token_flag(self):
+        m = self._market
+        if m is None:
+            return
+        flag = bool(getattr(m, "token_invalid", False))
+        if flag or self._forced:
+            with self.store.tx() as db:
+                Store.set_runtime(db, RT_TOKEN, flag)
+
+    def _call(self, fn, *args):
+        """키움 호출 1건: 전후 lease 갱신. Budget/RateLimited 는 호출자가 처리."""
+        self._renew()
+        result = fn(*args)
+        self._renew()
+        return result
+
+    # ── 세션 계산 ────────────────────────────────────────────────
+    def _session(self, day):
+        s = self.settings
+        return session_for(day, extra_closed=s.extra_closed_dates, extra_early=s.extra_early_close_dates)
+
+    def _last_closed_session(self, now):
+        today = ny_date(now)
+        for i in range(11):
+            sess = self._session(today - timedelta(days=i))
+            if sess is not None and sess.close_ts <= now:
+                return sess
+        return None
+
+    def _next_session(self, day):
+        s = self.settings
+        return next_session(day, extra_closed=s.extra_closed_dates, extra_early=s.extra_early_close_dates)
+
+    # ── 세션 마감 처리 (DB 전용) ──────────────────────────────────
+    def _close_session(self, sess, now):
+        day = sess.day.isoformat()
+        s = self.settings
+        with self.store.read() as db:
+            if Store.get_runtime(db, RT_CLOSED) == day:
+                return
+            buys = [dict(r) for r in db.execute(
+                "SELECT * FROM abu_orders WHERE side='BUY' AND state IN ('PLANNED','WORKING') AND session_day<=? "
+                "ORDER BY id", (day,))]
+            sell_days = [r[0] for r in db.execute(
+                "SELECT DISTINCT session_day FROM abu_orders WHERE side='SELL' AND state='WORKING' "
+                "AND session_day<=? ORDER BY session_day", (day,))]
+            has_sleeves = db.execute("SELECT 1 FROM abu_sleeves LIMIT 1").fetchone() is not None
+        for o in buys:
+            try:
+                with self.store.tx() as db:
+                    with self._guard(db, "session_close", order_id=o["id"], ticker=o["ticker"]):
+                        close_ts = o["expires_at"] or sess.close_ts
+                        if o["state"] == "WORKING":
+                            valid = [r[0] for r in db.execute(
+                                "SELECT received_at FROM abu_quotes WHERE ticker=? AND valid=1 "
+                                "AND received_at BETWEEN ? AND ?", (o["ticker"], o["created_at"], close_ts))]
+                            gap = has_gap(valid, o["created_at"], close_ts, s.gap_max_sec)
+                            to = "EXPIRED_UNOBSERVED" if gap else "EXPIRED"
+                            ledger.end_buy(db, o["id"], to, "SESSION_CLOSE", now)
+                        else:
+                            to = "NOT_STARTED"
+                            ledger.end_buy(db, o["id"], to, "NO_VALID_QUOTE", now)
+                        self.actions[to.lower()] += 1
+            except LeaseLost:
+                raise
+            except Exception as exc:
+                self._note_error("session_close_tx", {"order_id": o["id"]}, exc)
+        for d in sell_days:
+            try:
+                with self.store.tx() as db:
+                    with self._guard(db, "carry_over", session_day=d):
+                        ids = ledger.carry_over(db, d, now, max_carry_over=s.max_carry_over_sessions)
+                        self.actions["carry_over"] += len(ids)
+            except Exception as exc:
+                self._note_error("carry_over_tx", {"session_day": d}, exc)
+        if self.reporter is not None and has_sleeves:
+            try:
+                with self.store.tx() as db:
+                    with self._guard(db, "reporter", session_day=day):
+                        self.reporter(db, day, now)
+            except Exception as exc:
+                self._note_error("reporter_tx", {"session_day": day}, exc)
+        with self.store.tx() as db:
+            Store.set_runtime(db, RT_CLOSED, day)
+
+    # ── 마감 후 / 휴장: 신호 수집·계획 ────────────────────────────
+    def _after_close(self, now, last):
+        day = last.day.isoformat()
+        nxt = self._next_session(last.day)
+        if nxt is None or now >= nxt.open_ts:
+            return
+        with self.store.read() as db:
+            row = db.execute("SELECT status FROM abu_signal_days WHERE session_day=?", (day,)).fetchone()
+            status = row["status"] if row else None
+            planned = db.execute("SELECT 1 FROM abu_decisions WHERE session_day=? LIMIT 1",
+                                 (nxt.day.isoformat(),)).fetchone()
+        if status is None:
+            try:
+                status = capture_day(self.store, self.session_factory, last.day, now, self.settings)
+            except Exception as exc:
+                self._note_error("capture", {"session_day": day}, exc)
+                return
+            if status == "CAPTURED":
+                self.actions["captured"] += 1
+        if status != "CAPTURED" or planned:
+            return
+        try:
+            self._plan(now, last, nxt)
+        except (BudgetExhausted, RateLimited):
+            self.actions["plan_deferred"] += 1
+
+    def _snapshot_row(self, last):
+        with self.store.read() as db:
+            r = db.execute("SELECT * FROM abu_account_snapshots WHERE at>=? ORDER BY id DESC LIMIT 1",
+                           (last.close_ts,)).fetchone()
+            sleeves = db.execute("SELECT COUNT(*) FROM abu_sleeves").fetchone()[0]
+        return (dict(r) if r else None), sleeves
+
+    @staticmethod
+    def _as_snapshot(r) -> AccountSnapshot:
+        return AccountSnapshot(r["at"], _dec(r["net_asset_usd"]), _dec(r["orderable_cash_usd"]),
+                               r["holdings_count"], bool(r["complete"]), r["reason"])
+
+    def _plan(self, now, last, nxt):
+        s = self.settings
+        pday = nxt.day.isoformat()
+        snap, sleeves = self._snapshot_row(last)
+        stale = snap is not None and not snap["complete"] and not sleeves and now - snap["at"] >= SNAPSHOT_RETRY_SEC
+        if snap is None or stale:
+            market = self._mkt()
+            if market is None:
+                return
+            fresh = self._call(market.account_snapshot)
+            with self.store.tx() as db:
+                ledger.record_account_snapshot(db, fresh)
+            snap, sleeves = self._snapshot_row(last)
+        if not sleeves:
+            ok = False
+            if snap["complete"]:
+                try:
+                    with self.store.tx() as db:
+                        ledger.init_sleeves(db, self._as_snapshot(snap), now)
+                    ok = True
+                except ValueError:
+                    ok = False
+            if not ok:
+                with self.store.tx() as db:
+                    if Store.get_runtime(db, RT_PENDING_DAY) != pday:
+                        Store.set_runtime(db, RT_PENDING_DAY, pday)
+                        Store.event(db, "WARN", "SLEEVE_INIT_PENDING", now, session_day=pday,
+                                    reason=snap["reason"])
+                return
+        with self.store.read() as db:
+            signals = [dict(r) for r in db.execute(
+                "SELECT * FROM abu_signals WHERE session_day=? ORDER BY id", (last.day.isoformat(),))]
+            exchanges = dict(Store.get_runtime(db, RT_EXCHANGES) or {})
+        eligible = sorted({sig["ticker"] for sig in signals
+                           if any(strategy.evaluate(sig)[pool][0] for pool in ("B00", "B01"))})
+        missing = [t for t in eligible if t not in exchanges]
+        if missing:
+            market = self._mkt()
+            if market is None:
+                return
+            try:
+                for t in missing:
+                    exchanges[t] = self._call(market.resolve_exchange, t)
+            finally:
+                with self.store.tx() as db:
+                    Store.set_runtime(db, RT_EXCHANGES, exchanges)
+        all_plans = []
+        with self.store.read() as db:
+            for name in STRATEGIES:
+                state, held = self._sleeve(db, name)
+                plans = plan_entries(signals, name, state, held, exchanges, pday)
+                all_plans.extend(plans)
+        live_block = self._live_block(all_plans, snap)
+        with self.store.tx() as db:
+            ledger.save_plans(db, all_plans, now, live_block, expires_at=nxt.close_ts)
+            Store.set_runtime(db, RT_EXCHANGES, {t: e for t, e in exchanges.items() if e is not None})
+        self.actions["plans_saved"] += sum(1 for p in all_plans if p.verdict == "PLANNED")
+
+    @staticmethod
+    def _live_block(plans, snap) -> dict:
+        block = {}
+        if not snap["complete"]:
+            return {(p.strategy, p.ticker): "LIVE_ACCOUNT_SNAPSHOT_INCOMPLETE" for p in plans
+                    if p.verdict == "PLANNED"}
+        orderable = _dec(snap["orderable_cash_usd"])
+        if orderable is None:
+            return block
+        cum: dict = {}
+        for p in plans:
+            if p.verdict != "PLANNED":
+                continue
+            cum[p.strategy] = cum.get(p.strategy, 0.0) + p.reserved_cash
+            if Decimal(str(cum[p.strategy])) > orderable:
+                block[(p.strategy, p.ticker)] = "LIVE_INSUFFICIENT_ORDERABLE_CASH"
+        return block
+
+    @staticmethod
+    def _sleeve(db, name):
+        sl = db.execute("SELECT cash FROM abu_sleeves WHERE strategy=?", (name,)).fetchone()
+        positions, held = [], set()
+        for p in db.execute("SELECT * FROM abu_positions WHERE strategy=? AND state!='CLOSED'", (name,)):
+            sec = db.execute(
+                "SELECT s.sector_name FROM abu_orders o JOIN abu_decisions d ON d.id=o.decision_id "
+                "JOIN abu_signals s ON s.id=d.signal_id WHERE o.strategy=? AND o.ticker=? AND o.side='BUY' "
+                "AND o.state='FILLED' ORDER BY o.id DESC LIMIT 1", (name, p["ticker"])).fetchone()
+            positions.append({"ticker": p["ticker"], "qty": p["qty"], "entry_price": float(p["entry_price"]),
+                              "initial_stop": float(p["initial_stop"]),
+                              "last_price": None if p["last_valid_price"] is None else float(p["last_valid_price"]),
+                              "sector": sec["sector_name"] if sec else None})
+            held.add(p["ticker"])
+        buys = []
+        for o in db.execute(
+                "SELECT o.ticker, s.sector_name, d.reserved_cash, d.planned_risk FROM abu_orders o "
+                "JOIN abu_decisions d ON d.id=o.decision_id JOIN abu_signals s ON s.id=d.signal_id "
+                "WHERE o.strategy=? AND o.side='BUY' AND o.state IN ('PLANNED','WORKING')", (name,)):
+            buys.append({"sector": o["sector_name"], "reserved_cash": o["reserved_cash"] or 0.0,
+                         "planned_risk": o["planned_risk"] or 0.0})
+            held.add(o["ticker"])
+        return sleeve_state(float(Decimal(sl["cash"])), positions, buys), held
+
+    # ── 정규장 ───────────────────────────────────────────────────
+    def _watch(self, now, today: str, held: bool) -> list:
+        s = self.settings
+        with self.store.read() as db:
+            rows = []
+            for sql, args in (
+                ("SELECT ticker, exchange FROM abu_orders WHERE side='SELL' AND state='WORKING' ORDER BY id", ()),
+                ("SELECT ticker, exchange FROM abu_positions WHERE state IN ('OPEN','EXITING') ORDER BY id", ()),
+                ("SELECT ticker, exchange FROM abu_orders WHERE side='BUY' AND state='WORKING' ORDER BY id", ()),
+                ("SELECT ticker, exchange FROM abu_orders WHERE side='BUY' AND state='PLANNED' AND session_day=? "
+                 "ORDER BY id", (today,))):
+                rows.extend((r["ticker"], r["exchange"]) for r in db.execute(sql, args))
+            seen, watch = set(), []
+            for ticker, ex in rows:
+                if ex is None or ticker in seen:
+                    continue
+                seen.add(ticker)
+                last = db.execute("SELECT MAX(requested_at) FROM abu_quotes WHERE ticker=?", (ticker,)).fetchone()[0]
+                if held or last is None or now - last >= s.quote_interval_sec - QUOTE_JITTER_SEC:
+                    watch.append((ticker, ex))
+        return watch[:1] if held else watch[:s.max_watch]
+
+    def _regular(self, now, clk, held: bool):
+        s = self.settings
+        today = clk.session.day.isoformat()
+        watch = self._watch(now, today, held)
+        valid_n = invalid_n = 0
+        rate_limited = False
+        market = self._mkt() if watch else None
+        for ticker, ex in watch if market is not None else ():
+            try:
+                self._renew()
+                q = market.quote(ticker, ex)
+                self._renew()
+            except RateLimited:
+                rate_limited = True
+                self.actions["rate_limited"] += 1
+                break
+            except BudgetExhausted:
+                self.actions["budget_skip"] += 1
+                break
+            if q.valid:
+                valid_n += 1
+            else:
+                invalid_n += 1
+            try:
+                self._process_ticker(market, ticker, ex, q, clk, held)
+            except (RateLimited, BudgetExhausted) as exc:
+                rate_limited = rate_limited or isinstance(exc, RateLimited)
+                break
+            if held and q.valid:
+                break
+        if clk.session.open_ts + s.open_check_wait_min * 60 <= now:
+            self._expire_not_started(now, today)
+        if valid_n:
+            self._set_errors(0)
+        elif invalid_n or rate_limited:
+            self._set_errors(None)
+
+    def _set_errors(self, value):
+        with self.store.tx() as db:
+            cur = Store.get_runtime(db, RT_ERRORS) or 0
+            new = 0 if value == 0 else cur + 1
+            if new != cur:
+                Store.set_runtime(db, RT_ERRORS, new)
+
+    def _expire_not_started(self, now, today: str):
+        with self.store.tx() as db:
+            for o in db.execute("SELECT id, ticker FROM abu_orders WHERE side='BUY' AND state='PLANNED' "
+                                "AND session_day=?", (today,)).fetchall():
+                with self._guard(db, "not_started", order_id=o["id"], ticker=o["ticker"]):
+                    ledger.end_buy(db, o["id"], "NOT_STARTED", "NO_VALID_QUOTE_30M", now)
+                    self.actions["not_started"] += 1
+
+    def _process_ticker(self, market, ticker, ex, q, clk, held: bool):
+        now = self.clock()
+        confirms: list = []
+        try:
+            with self.store.tx() as db:
+                q_id = ledger.record_quote(db, q)
+                self.actions["quotes"] += 1
+                if q.valid:
+                    confirms = self._apply_quote(db, ticker, q, q_id, now, clk, held)
+        except LeaseLost:
+            raise
+        except Exception as exc:
+            self._note_error("ticker_tx", {"ticker": ticker}, exc)
+            return
+        if confirms:
+            self._confirm(market, ticker, ex, confirms, clk)
+
+    def _apply_quote(self, db, ticker, q, q_id, now, clk, held: bool) -> list:
+        s, ex = self.settings, self.executor
+        orders = [dict(r) for r in db.execute(
+            "SELECT o.*, d.stop_price AS dec_stop FROM abu_orders o LEFT JOIN abu_decisions d "
+            "ON d.id=o.decision_id WHERE o.ticker=? AND o.state IN ('PLANNED','WORKING') ORDER BY o.id", (ticker,))]
+        positions = [dict(r) for r in db.execute(
+            "SELECT * FROM abu_positions WHERE ticker=? AND state IN ('OPEN','EXITING') ORDER BY id", (ticker,))]
+        pos_by_id = {p["id"]: p for p in positions}
+        sell_open = {o["position_id"] for o in orders if o["side"] == "SELL"}
+        confirms: list = []
+
+        for o in orders:
+            if o["side"] != "BUY":
+                continue
+            with self._guard(db, "buy", order_id=o["id"], ticker=ticker):
+                if o["state"] == "PLANNED":
+                    if held:
+                        continue
+                    verdict = open_check(Decimal(o["dec_stop"]), q.price)
+                    ref = ""
+                    if verdict.ok:
+                        res = ex.submit(o)
+                        if res.status != "ACCEPTED":
+                            ledger.end_buy(db, o["id"], "BLOCKED", f"SUBMIT_{res.status}", now)
+                            self.actions["blocked"] += 1
+                            continue
+                        ref = res.ref
+                    self.actions["buy_" + ledger.start_buy(db, o["id"], q_id, q, verdict, ref, now).lower()] += 1
+                else:
+                    obs = ex.observe(o, q)
+                    if obs.state == "FILLED":
+                        ledger.record_buy_fill(db, o["id"], obs.price, q_id, now)
+                        self.actions["buy_filled"] += 1
+
+        for p in positions:
+            with self._guard(db, "position", position_id=p["id"], ticker=ticker):
+                prev = _dec(p["last_valid_price"])
+                if p["state"] == "OPEN":
+                    v = stop_check(Decimal(p["initial_stop"]), q.price, prev, s)
+                    if v.action == "CONFIRM":
+                        if not held:
+                            confirms.append((p["id"], q.price))
+                        continue
+                    ledger.set_last_price(db, p["id"], q.price, now)
+                    if v.action == "TRIGGER" and not held:
+                        if clk.before_cutoff:
+                            self._trigger(db, p, q_id, q, "ORIGINAL", now, clk)
+                        else:
+                            ledger.defer_stop(db, p["id"], now)
+                            self.actions["stop_deferred"] += 1
+                else:
+                    ledger.set_last_price(db, p["id"], q.price, now)
+                    if p["id"] not in sell_open and clk.before_cutoff and not held:
+                        self._trigger(db, p, q_id, q, "CARRY_OVER", now, clk)
+
+        for o in orders:
+            if o["side"] != "SELL":
+                continue
+            with self._guard(db, "sell", order_id=o["id"], ticker=ticker):
+                obs = ex.observe(o, q)
+                if obs.state == "FILLED":
+                    ledger.record_sell_fill(db, o["id"], obs.price, q_id, now)
+                    self.actions["sell_filled"] += 1
+                    continue
+                pos = pos_by_id.get(o["position_id"])
+                if (pos is not None and not held and clk.before_cutoff
+                        and now - o["created_at"] >= s.replace_after_sec
+                        and pos["session_replace_count"] < s.max_replaces_per_session):
+                    try:
+                        limit = exit_limit(q.price, s)
+                    except ValueError as exc:
+                        ledger.needs_review(db, pos["id"], str(exc), now)
+                        self.actions["needs_review"] += 1
+                        continue
+                    ledger.reprice_sell(db, o["id"], limit, q_id, q.as_of, now)
+                    self.actions["sell_repriced"] += 1
+        return confirms
+
+    def _trigger(self, db, pos, q_id, q, kind, now, clk):
+        try:
+            limit = exit_limit(q.price, self.settings)
+        except ValueError as exc:
+            ledger.needs_review(db, pos["id"], str(exc), now)
+            self.actions["needs_review"] += 1
+            return
+        ledger.trigger_stop(db, pos["id"], q_id, limit, q.as_of, kind, now, session_day=clk.session.day.isoformat())
+        self.actions["stop_" + kind.lower()] += 1
+
+    def _confirm(self, market, ticker, ex, items: list, clk):
+        """급변 시세 확인: 같은 tick 안에서 종목당 1회 재조회 (호출은 tx 밖, 두 번째 시세는 별도 tx 로 기록)."""
+        s = self.settings
+        self._renew()
+        q2 = market.quote(ticker, ex)
+        self._renew()
+        now = self.clock()
+        try:
+            with self.store.tx() as db:
+                q2_id = ledger.record_quote(db, q2)
+                self.actions["quotes"] += 1
+                if not q2.valid:
+                    return
+                for pos_id, first in items:
+                    with self._guard(db, "confirm", position_id=pos_id, ticker=ticker):
+                        pos = db.execute("SELECT * FROM abu_positions WHERE id=?", (pos_id,)).fetchone()
+                        if pos is None or pos["state"] != "OPEN":
+                            continue
+                        v = confirm_stop(first, q2.price, Decimal(pos["initial_stop"]), s)
+                        if v.action == "REVIEW":
+                            ledger.needs_review(db, pos_id, v.reason, now)
+                            self.actions["needs_review"] += 1
+                            continue
+                        ledger.set_last_price(db, pos_id, q2.price, now)
+                        if v.action == "TRIGGER":
+                            if clk.before_cutoff:
+                                self._trigger(db, pos, q2_id, q2, "ORIGINAL", now, clk)
+                            else:
+                                ledger.defer_stop(db, pos_id, now)
+                                self.actions["stop_deferred"] += 1
+        except LeaseLost:
+            raise
+        except Exception as exc:
+            self._note_error("confirm_tx", {"ticker": ticker}, exc)
+
+    # ── tick 마무리 ──────────────────────────────────────────────
+    def _finish(self):
+        now = self.clock()
+        stats = self.budget.drain_stats()
+        self._flush_errors(now)
+        with self.store.tx() as db:
+            for (api_id, outcome), n in stats.items():
+                Store.count_api(db, now, api_id, outcome, n)
+            Store.set_runtime(db, RT_HEARTBEAT, now)
+        self._notify()
+
+    def _notify(self):
+        if self.notifier is None:
+            return
+        with self.store.read() as db:
+            rows = [dict(r) for r in db.execute(
+                "SELECT id, level, kind, details_json FROM abu_system_events "
+                "WHERE notified=0 AND level IN ('WARN','URGENT') ORDER BY id LIMIT ?", (NOTIFY_BATCH,))]
+        for r in rows:
+            try:
+                sent = self.notifier(r["level"], f"{r['kind']} {r['details_json'] or ''}".strip())
+            except Exception:
+                log.warning("[자동매수 SHADOW] 알림 전송 실패", exc_info=True)
+                continue
+            if sent:
+                with self.store.tx() as db:
+                    db.execute("UPDATE abu_system_events SET notified=1 WHERE id=? AND notified=0", (r["id"],))

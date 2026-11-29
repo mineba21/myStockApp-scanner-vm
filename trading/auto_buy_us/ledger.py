@@ -242,6 +242,14 @@ def trigger_stop(db, position_id: int, q_id: int, limit: Decimal, quote_as_of: f
     return _new_sell(db, pos, kind, q_id, limit, quote_as_of, session_day, now)
 
 
+def defer_stop(db, position_id: int, now: float) -> None:
+    """마감 컷오프 뒤 손절 조건: 가상 매도 없이 EXITING 으로 두고 다음 세션 첫 시세에서 CARRY_OVER 매도를 낸다."""
+    pos = _position(db, position_id)
+    _position_move(db, position_id, ("OPEN",), "EXITING")
+    Store.event(db, "INFO", "STOP_AFTER_CUTOFF", now, position_id=position_id, ticker=pos["ticker"],
+                strategy=pos["strategy"])
+
+
 def record_sell_fill(db, order_id: int, price: Decimal, q_id: int, now: float) -> None:
     o = _order(db, order_id, "SELL", "WORKING")
     pos = _position(db, o["position_id"])
