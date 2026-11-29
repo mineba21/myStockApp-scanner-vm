@@ -128,6 +128,8 @@ def test_sell_fill_closes_and_realizes(store):
     assert D(sl["cash"]) == D("14498.25") + proceeds
     assert D(sl["realized_pnl"]) == proceeds - cost
     assert sl["realized_pnl"].count(".") == 1 and len(sl["realized_pnl"].split(".")[1]) == 2
+    fill = one(store, "SELECT basis FROM abu_fills WHERE order_id=?", sid)
+    assert fill["basis"] == "CUR_V1:price>=limit"            # 매도는 지정가 이상
 
 
 def test_stop_trigger_and_fill_events_sequence(store):

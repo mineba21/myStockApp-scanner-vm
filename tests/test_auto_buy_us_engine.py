@@ -748,3 +748,13 @@ def test_lease_lost_before_finish_skips_finish_writes(env):
     with env.store.read() as db:
         assert Store.get_runtime(db, "heartbeat") is None
         assert Store.get_runtime(db, "lease")["owner"] == "X"
+
+
+# ── T8: 주문가능금액 불명 → LIVE 차단 표시 ────────────────────────────
+def test_unknown_orderable_cash_marks_live_block(env):
+    env.market.snapshot = AccountSnapshot(0.0, D("100000"), None, 0, True, "fc_ord_alowa 없음")
+    env.plan_monday()
+    assert env.q("SELECT * FROM abu_sleeves")
+    blocks = {d["live_block_reason"] for d in env.q("SELECT live_block_reason FROM abu_decisions "
+                                                     "WHERE verdict='PLANNED'")}
+    assert blocks == {"LIVE_ORDERABLE_CASH_UNKNOWN"}

@@ -149,16 +149,17 @@ class KiwoomMarketData:
             reasons.append("ust21110 USD 예수금(fc_entra)이 없습니다.")
         if evaluation is None:
             reasons.append("ust21120 USD 평가금액(evlt_amt)이 없습니다.")
+        net = cash + evaluation if cash is not None and evaluation is not None else None
+        # complete 는 순자산 필드만 본다. 주문가능금액·보유 종목 수는 참고값이라 사유에만 남긴다.
         if orderable is None:
             reasons.append("ust21110 USD 주문가능금액(fc_ord_alowa)이 없습니다.")
-        net = cash + evaluation if cash is not None and evaluation is not None else None
         try:
             holdings_count = len(self.reader.holdings())
         except (BalanceUnavailable, requests.RequestException) as exc:
             holdings_count = None
             reasons.append(self._note(exc))
         return AccountSnapshot(self.clock(), net, orderable, holdings_count,
-                               not reasons, " / ".join(reasons) or None)
+                               net is not None, " / ".join(reasons) or None)
 
 
 def build_market_data(settings, budget: CallBudget, *, force_token: bool = False) -> KiwoomMarketData:

@@ -288,7 +288,17 @@ def test_account_snapshot_balance_unavailable(fake):
     script["ust21070"] = (500, {"return_code": -1})
     rig = fake(script=script)
     snap = rig.market.account_snapshot()
-    assert snap.complete is False and snap.holdings_count is None
+    # complete 는 순자산 필드만 본다: 보유 종목 수는 참고값 (사유에는 남긴다)
+    assert snap.complete is True and snap.holdings_count is None and snap.reason
+    assert snap.net_asset_usd == Decimal("1001.50")
+
+
+def test_account_snapshot_missing_orderable_cash_still_complete(fake):
+    deposit = [{"crnc_code": "USD", "fc_entra": "1,000.50"}]
+    rig = fake(script=_account_script([{"crnc_code": "USD", "evlt_amt": "500"}], deposit_items=deposit))
+    snap = rig.market.account_snapshot()
+    assert snap.complete is True and snap.orderable_cash_usd is None
+    assert snap.net_asset_usd == Decimal("1500.50") and "fc_ord_alowa" in snap.reason
 
 
 # --- 격리 -------------------------------------------------------------------

@@ -398,8 +398,8 @@ class Engine:
             return {(p.strategy, p.ticker): "LIVE_ACCOUNT_SNAPSHOT_INCOMPLETE" for p in plans
                     if p.verdict == "PLANNED"}
         orderable = _dec(snap["orderable_cash_usd"])
-        if orderable is None:
-            return block
+        if orderable is None:                       # 순자산은 확인됐지만 주문가능금액(fc_ord_alowa)을 모름
+            return {(p.strategy, p.ticker): "LIVE_ORDERABLE_CASH_UNKNOWN" for p in plans if p.verdict == "PLANNED"}
         cum: dict = {}
         for p in plans:
             if p.verdict != "PLANNED":

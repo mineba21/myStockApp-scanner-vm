@@ -301,7 +301,7 @@ def record_sell_fill(db, order_id: int, price: Decimal, q_id: int, now: float) -
     cost = _cents(qty * _per_unit(unit_cost, Decimal(pos["entry_price"])))
     _move(db, order_id, "WORKING", "FILLED", now, None, {"price": str(price), "quote_id": q_id})
     db.execute("INSERT INTO abu_fills(order_id,cum_qty,qty,price,at,quote_id,model,basis) VALUES(?,?,?,?,?,?,?,?)",
-               (order_id, qty, qty, str(price), now, q_id, FILL_MODEL, "CUR_V1:price<=limit"))
+               (order_id, qty, qty, str(price), now, q_id, FILL_MODEL, "CUR_V1:price>=limit"))
     _position_move(db, o["position_id"], ("EXITING",), "CLOSED",
                    {"exit_reason": "STOP", "exit_price": str(price), "closed_at": now})
     _sleeve_set(db, o["strategy"], Decimal(sl["cash"]) + proceeds,
