@@ -145,6 +145,9 @@ def capture_day(store: Store, session_factory, day: date, now: float, settings) 
         db.execute("INSERT INTO abu_signal_days(session_day,status,scan_log_id,captured_at) VALUES(?,?,?,?)",
                    (day.isoformat(), status, log_id, now))
         if status != "CAPTURED":
+            # 수집 실패는 행을 넣는 이 tx 에서 한 번만 알린다 (다음 날 신규 매수 없음)
+            Store.event(db, "WARN", "SIGNAL_DAY_MISSED" if status == "MISSED" else "NO_SIGNAL_SCAN", now,
+                        session_day=day.isoformat(), scan_log_id=log_id)
             return status
         start = Store.get_runtime(db, COLLECTION_START)
         if start is None:

@@ -219,3 +219,68 @@ def test_report_does_not_use_private_engine_sleeve():
     src = inspect.getsource(report)
     assert "Engine._sleeve" not in src and "from trading.auto_buy_us.engine" not in src
     assert callable(ledger.sleeve_inputs)
+
+
+# ── I5: 계획 근거·URGENT 플래그·보고 누락, 보고 이벤트 중복 방지 ─────────
+def _signal(db, day, ticker):
+    cur = db.execute("INSERT INTO abu_signals(session_day,scan_log_id,ticker,signal_key,is_first_detection,raw_json,"
+                     "strategy_version,captured_at) VALUES(?,?,?,?,?,?,?,?)",
+                     (day, 1, ticker, f"US:{ticker}", 0, "{}", "RT1", 1.0))
+    return cur.lastrowid
+
+
+def _decision(db, strategy, day, sig, ticker, verdict):
+    db.execute("INSERT INTO abu_decisions(strategy,session_day,signal_id,ticker,verdict,strategy_version,created_at) "
+               "VALUES(?,?,?,?,?,?,?)", (strategy, day, sig, ticker, verdict, "RT1", 1.0))
+
+
+def test_report_plan_basis_and_verdict_counts(store):
+    with store.tx() as db:
+        db.execute("INSERT INTO abu_signal_days(session_day,status) VALUES('2026-11-23','CAPTURED')")
+        for t, v in (("A", "PLANNED"), ("B", "SIZE_ZERO"), ("C", "SIZE_ZERO")):
+            _decision(db, "B00", DAY, _signal(db, "2026-11-23", t), t, v)
+        report.close_day(db, DAY, NOW)
+    with store.read() as db:
+        text = report.daily_report(db, DAY)
+    assert "신호일 2026-11-23 CAPTURED" in text
+    assert "B00 PLANNED 1, SIZE_ZERO 2" in text and "B01 판단 없음" in text
+
+
+def test_report_shows_missing_signal_day(store):
+    with store.tx() as db:
+        db.execute("INSERT INTO abu_signal_days(session_day,status) VALUES('2026-11-23','MISSED')")
+        report.close_day(db, DAY, NOW)
+    with store.read() as db:
+        assert "신호일 2026-11-23 MISSED" in report.daily_report(db, DAY)
+    with store.read() as db:
+        assert "신호일 2026-11-24 기록 없음" in report.daily_report(db, "2026-11-25")
+
+
+def test_report_flags_urgent_event(store):
+    with store.tx() as db:
+        report.close_day(db, DAY, NOW)
+        Store.event(db, "URGENT", "LEDGER_ERROR", ny_ts(2026, 11, 24, 11, 0), step="x", error="y")
+    with store.read() as db:
+        assert report.daily_report(db, DAY).startswith("⚠ 미완료 데이터 포함")
+
+
+def test_report_lists_skipped_session_days(store):
+    with store.tx() as db:
+        for s in ("B00", "B00N", "B01"):
+            perf(db, s, "2026-11-20", "15000")
+        report.close_day(db, "2026-11-25", NOW)
+    with store.read() as db:
+        text = report.daily_report(db, "2026-11-25")
+    assert "보고 누락: 2026-11-23, 2026-11-24" in text
+    with store.read() as db:
+        assert "보고 누락" not in report.daily_report(db, "2026-11-20")
+
+
+def test_session_reporter_does_not_duplicate_daily_report(store):
+    with store.tx() as db:
+        report.session_reporter(db, DAY, NOW)
+    with store.tx() as db:
+        report.session_reporter(db, DAY, NOW + 60)
+    with store.read() as db:
+        assert db.execute("SELECT COUNT(*) FROM abu_system_events WHERE kind='DAILY_REPORT'").fetchone()[0] == 1
+        assert db.execute("SELECT COUNT(*) FROM abu_daily_perf").fetchone()[0] == 3

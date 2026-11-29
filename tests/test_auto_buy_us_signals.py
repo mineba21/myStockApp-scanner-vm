@@ -228,3 +228,21 @@ def test_first_pass_detected_after_day_unknown(env):
     env.capture(D1)
     r = env.q("SELECT first_strict_pass, first_pass_basis FROM abu_signals")[0]
     assert r["first_strict_pass"] is None and r["first_pass_basis"] == "DETECTED_AFTER_DAY"
+
+
+# ── I5: 수집 실패는 WARN 이벤트 (하루 한 번) ───────────────────────────
+def test_missed_day_writes_warn_event_once(env):
+    env.scan(D1, [{"ticker": "AAA"}])
+    env.scan(D1, [{"ticker": "AAA"}], start=(17, 0), end=(17, 10), triggered_by="manual")
+    assert env.capture(D1) == "MISSED"
+    assert env.capture(D1) == "MISSED"
+    ev = env.q("SELECT level, kind, details_json FROM abu_system_events")
+    assert [(e["level"], e["kind"]) for e in ev] == [("WARN", "SIGNAL_DAY_MISSED")]
+    assert json.loads(ev[0]["details_json"])["session_day"] == D1.isoformat()
+
+
+def test_no_signal_scan_writes_warn_event_once(env):
+    assert env.capture(D1) == "NO_SIGNAL_SCAN"
+    assert env.capture(D1) == "NO_SIGNAL_SCAN"
+    ev = env.q("SELECT level, kind FROM abu_system_events")
+    assert [(e["level"], e["kind"]) for e in ev] == [("WARN", "NO_SIGNAL_SCAN")]

@@ -12,7 +12,7 @@ from trading.auto_buy_us.ledger import sleeve_inputs
 from trading.auto_buy_us.settings import STRATEGIES
 from trading.auto_buy_us.sizing import unit_cost, unit_proceeds
 from trading.auto_buy_us.store import Store
-from trading.auto_stop.us_calendar import NEW_YORK, ny_date
+from trading.auto_stop.us_calendar import NEW_YORK, ny_date, session_for
 
 MILESTONE_DAYS = (5, 20, 60, 120)
 UNOBSERVED_STATES = ("EXPIRED_UNOBSERVED", "NOT_STARTED")
@@ -162,6 +162,48 @@ def milestones(db, strategy: str) -> dict:
 
 
 # ── 운영 보고 ────────────────────────────────────────────────
+def _sessions_between(lo: str, hi: str) -> list[str]:
+    """lo < 세션일 < hi (기본 거래 달력, 추가 휴장일 env 는 모름)."""
+    d, end, out = date.fromisoformat(lo) + timedelta(days=1), date.fromisoformat(hi), []
+    while d < end:
+        if session_for(d) is not None:
+            out.append(d.isoformat())
+        d += timedelta(days=1)
+    return out
+
+
+def _prev_session(day: str) -> str | None:
+    d = date.fromisoformat(day)
+    for i in range(1, 11):
+        if session_for(d - timedelta(days=i)) is not None:
+            return (d - timedelta(days=i)).isoformat()
+    return None
+
+
+def _plan_basis(db, session_day: str, strats: list[str]) -> list[str]:
+    """그날 계획의 근거: 신호일 수집 상태와 전략별 판단 verdict 건수."""
+    row = db.execute("SELECT DISTINCT s.session_day FROM abu_decisions d JOIN abu_signals s ON s.id=d.signal_id "
+                     "WHERE d.session_day=? ORDER BY s.session_day DESC LIMIT 1", (session_day,)).fetchone()
+    sig_day = row[0] if row else _prev_session(session_day)
+    st = db.execute("SELECT status FROM abu_signal_days WHERE session_day=?", (sig_day,)).fetchone() if sig_day else None
+    lines = [f"신호일 {sig_day or '불명'} {st['status'] if st else '기록 없음'}"]
+    for s in strats:
+        cnt = db.execute("SELECT verdict, COUNT(*) n FROM abu_decisions WHERE strategy=? AND session_day=? "
+                         "GROUP BY verdict ORDER BY verdict='PLANNED' DESC, verdict", (s, session_day)).fetchall()
+        lines.append(f"{s} " + (", ".join(f"{r['verdict']} {r['n']}" for r in cnt) or "판단 없음"))
+    return lines
+
+
+def _skipped_days(db, session_day: str) -> list[str]:
+    """직전 보고일과 이 날 사이에 abu_daily_perf 행이 없는 세션일."""
+    last = db.execute("SELECT MAX(day) FROM abu_daily_perf WHERE day<?", (session_day,)).fetchone()[0]
+    if last is None:
+        return []
+    have = {r[0] for r in db.execute("SELECT DISTINCT day FROM abu_daily_perf WHERE day>? AND day<?",
+                                     (last, session_day))}
+    return [d for d in _sessions_between(last, session_day) if d not in have]
+
+
 def _pct(x) -> str:
     return "불명" if x is None else f"{x * 100:.2f}%"
 
@@ -177,10 +219,17 @@ def daily_report(db, session_day: str) -> str:
     unobserved = db.execute(
         "SELECT COUNT(*) FROM abu_orders WHERE side='BUY' AND session_day=? AND state IN (?,?)",
         (session_day, *UNOBSERVED_STATES)).fetchone()[0]
-    flagged = (unobserved > 0 or any(s not in perf or perf[s]["status"] != "COMPLETE" for s in strats))
+    urgent = db.execute("SELECT COUNT(*) FROM abu_system_events WHERE level='URGENT' AND at>=? AND at<?",
+                        (lo, hi)).fetchone()[0]
+    flagged = (unobserved > 0 or urgent > 0
+               or any(s not in perf or perf[s]["status"] != "COMPLETE" for s in strats))
 
     lines = [FLAG_LINE] if flagged else []
     lines.append(f"[자동매수 SHADOW 일일 보고] {session_day}")
+    skipped = _skipped_days(db, session_day)
+    if skipped:
+        lines.append("보고 누락: " + ", ".join(skipped))
+    lines += ["", "■ 계획 근거", *_plan_basis(db, session_day, strats)]
 
     q = [dict(r) for r in db.execute("SELECT ticker, valid, received_at, as_of FROM abu_quotes "
                                      "WHERE received_at>=? AND received_at<?", (lo, hi))]
@@ -238,4 +287,7 @@ def daily_report(db, session_day: str) -> str:
 def session_reporter(db, session_day: str, now: float) -> None:
     """Engine 마감 단계용: 일 마감 + 보고서를 시스템 이벤트 한 건으로 남긴다 (알림 전송은 엔진 몫)."""
     close_day(db, session_day, now)
+    if db.execute("SELECT 1 FROM abu_system_events WHERE kind='DAILY_REPORT' "
+                  "AND json_extract(details_json,'$.day')=? LIMIT 1", (session_day,)).fetchone():
+        return                                      # 그날 보고는 이미 있다 (재호출 시 중복 없음)
     Store.event(db, "INFO", "DAILY_REPORT", now, day=session_day, text=daily_report(db, session_day))
