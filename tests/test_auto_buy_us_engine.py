@@ -1,0 +1,503 @@
+"""자동매수 SHADOW 엔진 tick (Task 11): 가짜 시계·가짜 시장·임시 운영 DB·임시 저널."""
+import dataclasses
+from datetime import date, datetime, timedelta
+from decimal import Decimal
+
+import pytest
+
+from tests.auto_buy_us_fakes import FakeClock, FakeMarket, make_engine, ny_ts, seed_scan, utc_naive
+from trading.auto_buy_us.limiter import CallBudget
+from trading.auto_buy_us.market import AccountSnapshot
+from trading.auto_buy_us.schema import upgrade_journal
+from trading.auto_buy_us.settings import Settings
+from trading.auto_buy_us.store import Store
+from trading.auto_stop.us_calendar import NEW_YORK
+
+D = Decimal
+MON, TUE, WED, FRI = date(2026, 11, 23), date(2026, 11, 24), date(2026, 11, 25), date(2026, 11, 27)
+
+
+def at(day, hh, mm=0, ss=0):
+    return ny_ts(day.year, day.month, day.day, hh, mm, ss)
+
+
+class Env:
+    def __init__(self, tmp_path):
+        from sqlalchemy import create_engine
+        from sqlalchemy.orm import sessionmaker
+        from database.models import Base
+
+        self.eng = create_engine("sqlite:///" + str(tmp_path / "op.db"))
+        Base.metadata.create_all(self.eng)
+        self.factory = sessionmaker(bind=self.eng, autocommit=False, autoflush=False)
+        self.session = self.factory()
+        self.path = str(tmp_path / "j.sqlite")
+        upgrade_journal(self.path, allow_create=True)
+        self.store = Store(self.path)
+        self.settings = dataclasses.replace(Settings.from_env(), mode="SHADOW", journal_path=self.path,
+                                            calls_per_sec=1000.0, per_tr_per_sec=1000.0)
+        self.clock = FakeClock(at(MON, 17))
+        self.budget = CallBudget(self.settings, self.clock, self.clock.sleep)
+        self.market = FakeMarket(self.clock, self.budget)
+        self.notes: list = []
+        self.reports: list = []
+        self.engine = self.new_engine("A")
+
+    def new_engine(self, owner, settings=None, market=None):
+        return make_engine(self.store, settings or self.settings, self.clock, market or self.market, self.budget,
+                           self.factory, owner=owner, notifier=lambda sev, text: self.notes.append((sev, text)) or True,
+                           reporter=lambda db, day, now: self.reports.append(day))
+
+    def scan(self, day, tickers, **extra):
+        rows = [{"ticker": t, "strict_filter_passed": True, "first_detected_at": utc_naive(
+            datetime(day.year, day.month, day.day, 16, 31, tzinfo=NEW_YORK)), "market_condition": "BULL",
+            "grade": "A", "signal_quality": "STRONG", "sector_name": "Tech", **extra} for t in tickers]
+        seed_scan(self.session, utc_naive(datetime(day.year, day.month, day.day, 16, 30, tzinfo=NEW_YORK)),
+                  utc_naive(datetime(day.year, day.month, day.day, 16, 40, tzinfo=NEW_YORK)), rows)
+
+    def tick(self, t, engine=None):
+        self.clock.set(t)
+        return (engine or self.engine).tick()
+
+    def run(self, day, start, end, step=3, engine=None):
+        """start~end(분 단위 (hh,mm)) 를 step 분 간격으로 tick."""
+        t, last = at(day, *start), at(day, *end)
+        while t <= last:
+            self.tick(t, engine)
+            t += step * 60
+
+    def q(self, sql, *a):
+        with self.store.read() as db:
+            return [dict(r) for r in db.execute(sql, a).fetchall()]
+
+    def orders(self, **where):
+        sql = "SELECT * FROM abu_orders" + "".join(
+            f"{' AND' if i else ' WHERE'} {k}=?" for i, k in enumerate(where)) + " ORDER BY id"
+        return self.q(sql, *where.values())
+
+    def events(self, kind):
+        return self.q("SELECT * FROM abu_system_events WHERE kind=? ORDER BY id", kind)
+
+    def plan_monday(self, tickers=("AAA", "BBB")):
+        self.scan(MON, list(tickers))
+        for t in tickers:
+            self.market.exchanges[t] = "NAS"
+        return self.tick(at(MON, 17))
+
+
+@pytest.fixture
+def env(tmp_path):
+    e = Env(tmp_path)
+    yield e
+    e.session.close()
+    e.eng.dispose()
+
+
+# ── OFF / kill / lease ───────────────────────────────────────────────
+def test_off_mode_does_nothing(env):
+    eng = env.new_engine("A", dataclasses.replace(env.settings, mode="OFF"))
+    out = env.tick(at(TUE, 9, 31), eng)
+    assert out["status"] == "OFF"
+    assert env.market.calls == []
+    assert env.q("SELECT * FROM abu_runtime") == [] and env.orders() == []
+
+
+def test_kill_switch(env):
+    env.plan_monday()
+    n = len(env.market.calls)
+    eng = env.new_engine("A", dataclasses.replace(env.settings, kill=True))
+    out = env.tick(at(TUE, 9, 31), eng)
+    assert out["status"] == "KILLED" and len(env.market.calls) == n
+    with env.store.read() as db:
+        assert Store.get_runtime(db, "heartbeat") == pytest.approx(at(TUE, 9, 31))
+    assert all(o["state"] == "PLANNED" for o in env.orders())
+
+
+def test_two_engines_same_tick_no_duplicates(env):
+    env.plan_monday()
+    env.market.set_price("AAA", 100)
+    env.market.set_price("BBB", 100)
+    other = env.new_engine("B")
+    seen = []
+    def hook(kind, ticker):
+        if not seen:
+            seen.append(other.tick())
+    env.market.hook = hook
+    env.tick(at(TUE, 9, 31))
+    assert seen[0]["status"] == "LEASE_BUSY"
+    buys = env.orders(side="BUY")
+    assert len(buys) == len({(o["strategy"], o["ticker"]) for o in buys})
+    assert env.q("SELECT order_id, COUNT(*) n FROM abu_order_events WHERE to_state='WORKING' "
+                 "GROUP BY order_id HAVING n > 1") == []
+    assert env.q("SELECT * FROM abu_fills") == []
+
+
+def test_lease_lost_stops_writes(env):
+    env.plan_monday()
+    env.market.set_price("AAA", 100)
+    env.market.set_price("BBB", 100)
+    def steal(kind, ticker):
+        with env.store.tx() as db:
+            Store.set_runtime(db, "lease", {"owner": "X", "until": env.clock() + 1000})
+    env.market.hook = steal
+    n_events = len(env.q("SELECT * FROM abu_system_events"))
+    out = env.tick(at(TUE, 9, 31))
+    assert out["status"] == "LEASE_LOST"
+    assert env.q("SELECT * FROM abu_quotes") == []
+    assert all(o["state"] == "PLANNED" for o in env.orders())
+    assert len(env.q("SELECT * FROM abu_system_events")) == n_events
+
+
+# ── 계획 ─────────────────────────────────────────────────────────────
+def test_unresolved_exchange_not_planned(env):
+    env.scan(MON, ["AAA", "BBB"])
+    env.market.exchanges.update({"AAA": "NAS", "BBB": None})
+    env.tick(at(MON, 17))
+    dec = {(d["strategy"], d["ticker"]): d for d in env.q("SELECT * FROM abu_decisions")}
+    assert dec[("B00", "BBB")]["verdict"] == "EXCHANGE_UNRESOLVED"
+    assert dec[("B00", "AAA")]["verdict"] == "PLANNED"
+    assert all(o["ticker"] == "AAA" for o in env.orders())
+
+
+def test_sleeve_init_pending_blocks_planning(env):
+    env.scan(MON, ["AAA"])
+    env.market.exchanges["AAA"] = "NAS"
+    env.market.snapshot = AccountSnapshot(0.0, None, None, None, False, "ust21110 없음")
+    env.tick(at(MON, 17))
+    env.tick(at(MON, 17, 1))
+    assert env.q("SELECT * FROM abu_decisions") == [] and env.q("SELECT * FROM abu_sleeves") == []
+    assert len(env.events("SLEEVE_INIT_PENDING")) == 1
+
+
+def test_plans_and_live_block(env):
+    env.market.snapshot = AccountSnapshot(0.0, D("100000"), D("1000"), 0, True, None)
+    env.plan_monday()
+    sleeves = env.q("SELECT strategy, initial_cash FROM abu_sleeves ORDER BY strategy")
+    assert [(s["strategy"], s["initial_cash"]) for s in sleeves] == [
+        ("B00", "30000.00"), ("B00N", "30000.00"), ("B01", "30000.00")]
+    per = {s: [o for o in env.orders(strategy=s)] for s in ("B00", "B00N", "B01")}
+    assert [len(v) for v in per.values()] == [2, 2, 2]
+    blocks = env.q("SELECT strategy, ticker, live_block_reason FROM abu_decisions WHERE verdict='PLANNED' "
+                   "ORDER BY id")
+    assert any(b["live_block_reason"] == "LIVE_INSUFFICIENT_ORDERABLE_CASH" for b in blocks)
+    assert all(o["expires_at"] == pytest.approx(at(TUE, 16)) for o in env.orders())
+
+
+# ── 하루 흐름 ────────────────────────────────────────────────────────
+def test_full_day_fill_and_stop(env):
+    from trading.auto_buy_us import ledger
+    from trading.auto_buy_us.sizing import unit_cost, unit_proceeds
+    out = env.plan_monday()
+    assert out["status"] == "OK" and out["phase"] == "AFTER_CLOSE"
+    assert [len(env.orders(strategy=s)) for s in ("B00", "B00N", "B01")] == [2, 2, 2]
+    env.market.set_price("AAA", lambda t: D(91) if t >= at(TUE, 11) else D(100))
+    env.market.set_price("BBB", 105)
+
+    assert env.tick(at(TUE, 9, 31))["phase"] == "REGULAR"
+    aaa = [o for o in env.orders(ticker="AAA", side="BUY")]
+    assert {o["state"] for o in aaa} == {"WORKING"}
+    env.tick(at(TUE, 9, 33))
+    assert {o["state"] for o in env.orders(ticker="AAA", side="BUY")} == {"FILLED"}
+    pos = env.q("SELECT * FROM abu_positions WHERE ticker='AAA' AND strategy='B00'")[0]
+    assert pos["state"] == "OPEN" and pos["entry_price"] == "101.00"
+    env.tick(at(TUE, 11))
+    pos = env.q("SELECT * FROM abu_positions WHERE id=?", pos["id"])[0]
+    assert pos["state"] == "EXITING"
+    sell = env.orders(side="SELL", strategy="B00")[0]
+    assert sell["state"] == "WORKING" and sell["kind"] == "ORIGINAL" and sell["limit_price"] == "90.54"
+    env.tick(at(TUE, 11, 1))
+    pos = env.q("SELECT * FROM abu_positions WHERE id=?", pos["id"])[0]
+    assert pos["state"] == "CLOSED" and pos["exit_price"] == "90.54"
+    assert len(env.orders(side="SELL", strategy="B00")) == 1
+
+    qty = env.orders(side="BUY", ticker="AAA", strategy="B00")[0]["qty"]
+    cost = ledger._cents(qty * ledger._per_unit(unit_cost, D("101.00")))
+    proceeds = ledger._cents(qty * ledger._per_unit(unit_proceeds, D("90.54")))
+    cash = env.q("SELECT cash FROM abu_sleeves WHERE strategy='B00'")[0]["cash"]
+    assert D(cash) == D("30000.00") - cost + proceeds
+    for o in env.orders(ticker="AAA"):
+        seqs = [e["seq"] for e in env.q("SELECT seq FROM abu_order_events WHERE order_id=? ORDER BY seq", o["id"])]
+        assert seqs == list(range(1, len(seqs) + 1))
+    assert len(env.q("SELECT * FROM abu_fills")) == 6      # 세 전략 × (매수 + 매도)
+
+    env.tick(at(TUE, 16, 1))
+    env.tick(at(TUE, 16, 2))
+    assert env.reports == ["2026-11-24"]
+    assert {o["state"] for o in env.orders(ticker="BBB")} <= {"EXPIRED", "EXPIRED_UNOBSERVED"}
+
+
+def test_expired_vs_unobserved(env):
+    env.plan_monday()
+    env.market.set_price("AAA", 105)
+    env.market.set_price("BBB", lambda t: None if at(TUE, 11) <= t < at(TUE, 11, 10) else D(105))
+    env.run(TUE, (9, 31), (15, 58))
+    env.tick(at(TUE, 16, 1))
+    assert {o["state"] for o in env.orders(ticker="AAA")} == {"EXPIRED"}
+    assert {o["state"] for o in env.orders(ticker="BBB")} == {"EXPIRED_UNOBSERVED"}
+
+
+def test_not_started_without_quote(env):
+    env.plan_monday(("AAA",))
+    env.market.set_price("AAA", None)
+    env.tick(at(TUE, 9, 31))
+    env.tick(at(TUE, 9, 45))
+    assert {o["state"] for o in env.orders()} == {"PLANNED"}
+    env.tick(at(TUE, 10))
+    assert {o["state"] for o in env.orders()} == {"NOT_STARTED"}
+    assert {o["end_reason"] for o in env.orders()} == {"NO_VALID_QUOTE_30M"}
+
+
+def test_skipped_open(env):
+    env.plan_monday(("AAA",))
+    env.market.set_price("AAA", 91)
+    env.tick(at(TUE, 9, 31))
+    assert {o["state"] for o in env.orders()} == {"SKIPPED_OPEN"}
+    assert {o["end_reason"] for o in env.orders()} == {"OPEN_BELOW_STOP"}
+
+
+def test_shared_ticker_queried_once_per_tick(env):
+    env.plan_monday(("AAA",))
+    env.market.set_price("AAA", 100)
+    env.tick(at(TUE, 9, 31))
+    assert [c[1:] for c in env.market.calls if c[1] == "quote"] == [("quote", "AAA")]
+    orders = env.orders()
+    assert len(orders) == 3 and {o["state"] for o in orders} == {"WORKING"}
+    assert len({o["created_quote_id"] for o in orders}) == 1
+
+
+def test_early_close_day_expires_at_1300(env):
+    env.scan(WED, ["AAA", "BBB"])
+    env.market.exchanges.update({"AAA": "NAS", "BBB": "NAS"})
+    env.tick(at(WED, 17))
+    assert {o["session_day"] for o in env.orders()} == {"2026-11-27"}
+    env.market.set_price("AAA", 105)
+    env.market.set_price("BBB", lambda t: D(91) if t >= at(FRI, 12, 55) else D(100))
+    env.run(FRI, (9, 31), (12, 58))
+    pos = env.q("SELECT * FROM abu_positions WHERE ticker='BBB'")
+    assert pos and env.orders(side="SELL") == []
+    assert env.events("STOP_AFTER_CUTOFF")
+    env.tick(at(FRI, 13, 0, 30))
+    assert {o["state"] for o in env.orders(ticker="AAA")} == {"EXPIRED"}
+    assert env.reports[-1] == "2026-11-27"
+
+
+def test_restart_gap_marks_unobserved(env):
+    env.plan_monday(("AAA",))
+    env.market.set_price("AAA", 105)
+    env.run(TUE, (9, 31), (10, 0), engine=env.engine)
+    assert {o["state"] for o in env.orders()} == {"WORKING"}
+    with env.store.tx() as db:            # A 가 죽은 상황: lease 가 10:05 에 만료
+        Store.set_runtime(db, "lease", {"owner": "A", "until": at(TUE, 10, 5)})
+    other = env.new_engine("B")
+    env.run(TUE, (10, 20), (15, 58), engine=other)
+    env.tick(at(TUE, 16, 1), other)
+    assert {o["state"] for o in env.orders()} == {"EXPIRED_UNOBSERVED"}
+
+
+def test_error_hold_after_5_errors(env):
+    env.plan_monday()
+    env.market.set_price("AAA", None)
+    env.market.set_price("BBB", None)
+    for m in range(31, 36):
+        assert env.tick(at(TUE, 9, m))["status"] == "OK"
+    n = len([c for c in env.market.calls if c[1] == "quote"])
+    env.market.set_price("AAA", 100)
+    env.market.set_price("BBB", 100)
+    out = env.tick(at(TUE, 9, 36))
+    assert out["status"] == "ERROR_HOLD"
+    assert len([c for c in env.market.calls if c[1] == "quote"]) == n + 1
+    assert {o["state"] for o in env.orders()} == {"PLANNED"}
+    assert env.tick(at(TUE, 9, 37))["status"] == "OK"
+    assert {o["state"] for o in env.orders()} == {"WORKING"}
+
+
+def test_429_skips_rest_of_tick(env):
+    env.plan_monday(("AAA", "BBB", "CCC"))
+    for t in ("AAA", "BBB", "CCC"):
+        env.market.set_price(t, 100)
+    env.market.rate_limited = {"BBB"}
+    n = len(env.market.calls)
+    out = env.tick(at(TUE, 9, 31))
+    assert [c[2] for c in env.market.calls[n:]] == ["AAA", "BBB"]
+    assert out["status"] == "OK"
+    rows = env.q("SELECT SUM(n) n FROM abu_api_calls WHERE outcome='http_429'")
+    assert rows[0]["n"] == 1
+
+
+def test_gap_down_does_not_assume_stop_price(env):
+    env.plan_monday(("AAA",))
+    env.market.set_price("AAA", lambda t: D(80) if t >= at(TUE, 9, 35) else D(100))
+    for m in (31, 33, 35):
+        env.tick(at(TUE, 9, m))
+    sell = env.orders(side="SELL", strategy="B00")[0]
+    assert sell["limit_price"] == "79.60"
+    env.tick(at(TUE, 9, 37))
+    fills = env.q("SELECT f.price FROM abu_fills f JOIN abu_orders o ON o.id=f.order_id "
+                  "WHERE o.side='SELL' AND o.strategy='B00'")
+    assert [f["price"] for f in fills] == ["79.60"]
+    assert env.q("SELECT exit_price FROM abu_positions WHERE strategy='B00'")[0]["exit_price"] == "79.60"
+
+
+def test_cutoff_trigger_carries_to_next_session(env):
+    env.plan_monday(("AAA",))
+    env.market.set_price("AAA", lambda t: D(91) if t >= at(TUE, 15, 57) else D(100))
+    for m in (31, 34):
+        env.tick(at(TUE, 9, m))
+    env.tick(at(TUE, 15, 57))
+    assert env.orders(side="SELL") == []
+    env.tick(at(TUE, 16, 1))
+    assert env.q("SELECT state FROM abu_positions WHERE strategy='B00'")[0]["state"] == "EXITING"
+    env.market.set_price("AAA", 91)
+    env.tick(at(WED, 9, 31))
+    sells = env.orders(side="SELL", strategy="B00")
+    assert [(s["kind"], s["state"]) for s in sells] == [("CARRY_OVER", "WORKING")]
+
+
+def test_sell_reprice_and_carry_over_limit(env):
+    env.plan_monday(("AAA",))
+    prices = {"v": D(100)}
+    env.market.set_price("AAA", lambda t: prices["v"])
+    for m in (31, 34):
+        env.tick(at(TUE, 9, m))
+    prices["v"] = D(91)
+    env.tick(at(TUE, 10, 0))
+    prices["v"] = D(85)                       # 매도 지정가 90.54 에 못 미침 → 재가격
+    env.tick(at(TUE, 10, 6))
+    sells = env.orders(side="SELL", strategy="B00")
+    assert [(s["kind"], s["state"]) for s in sells] == [("ORIGINAL", "CANCELLED"), ("REPLACE", "WORKING")]
+    assert sells[1]["limit_price"] == "84.57"
+
+
+def _open_position(env):
+    env.plan_monday(("AAA",))
+    env.market.set_price("AAA", 100)
+    for m in (31, 34):
+        env.tick(at(TUE, 9, m))
+
+
+def test_quote_jump_is_confirmed_in_same_tick(env):
+    _open_position(env)
+    seq = iter([D(60), D(60)])                 # 100 → 60 급변, 재조회 60 일치
+    env.market.set_price("AAA", lambda t: next(seq))
+    n = len([c for c in env.market.calls if c[1] == "quote"])
+    env.tick(at(TUE, 10, 0))
+    assert len([c for c in env.market.calls if c[1] == "quote"]) == n + 2
+    assert [(s["kind"], s["state"]) for s in env.orders(side="SELL", strategy="B00")] == [("ORIGINAL", "WORKING")]
+
+
+def test_quote_jump_unconfirmed_needs_review(env):
+    _open_position(env)
+    seq = iter([D(60), D(99)])                 # 재조회가 불일치
+    env.market.set_price("AAA", lambda t: next(seq))
+    env.tick(at(TUE, 10, 0))
+    assert env.orders(side="SELL") == []
+    assert env.q("SELECT state FROM abu_positions WHERE strategy='B00'")[0]["state"] == "NEEDS_REVIEW"
+    assert env.events("POSITION_NEEDS_REVIEW")
+
+
+def test_token_invalid_forces_next_build(env):
+    env.plan_monday(("AAA",))
+    env.market.set_price("AAA", 100)
+    forced = []
+    def factory(budget, force):
+        forced.append(force)
+        return env.market
+    from trading.auto_buy_us.engine import Engine
+    eng = Engine(env.store, factory, env.settings, session_factory=env.factory, budget=env.budget,
+                 clock=env.clock, owner="A")
+    env.market.token_invalid = True
+    env.tick(at(TUE, 9, 31), eng)
+    env.market.token_invalid = False
+    env.tick(at(TUE, 9, 33), eng)
+    env.tick(at(TUE, 9, 35), eng)
+    assert forced == [False, True, False]
+
+
+# ── 장애 격리 ────────────────────────────────────────────────────────
+def test_ledger_error_is_isolated_and_urgent(env, monkeypatch):
+    from trading.auto_buy_us import engine as eng_mod
+    env.plan_monday()
+    env.market.set_price("AAA", 100)
+    env.market.set_price("BBB", 100)
+    real = eng_mod.ledger.start_buy
+    def boom(db, order_id, *a, **k):
+        o = db.execute("SELECT ticker FROM abu_orders WHERE id=?", (order_id,)).fetchone()
+        if o["ticker"] == "AAA":
+            raise ValueError("corrupt")
+        return real(db, order_id, *a, **k)
+    monkeypatch.setattr(eng_mod.ledger, "start_buy", boom)
+    env.tick(at(TUE, 9, 31))
+    states = {o["ticker"]: {x["state"] for x in env.orders(ticker=o["ticker"])} for o in env.orders()}
+    assert states == {"AAA": {"PLANNED"}, "BBB": {"WORKING"}}
+    ev = env.events("LEDGER_ERROR")
+    assert ev and ev[0]["level"] == "URGENT"
+    assert any(sev == "URGENT" for sev, _ in env.notes)
+    assert env.q("SELECT COUNT(*) n FROM abu_system_events WHERE notified=0 AND level!='INFO'")[0]["n"] == 0
+
+
+def test_notifier_failure_keeps_event_pending(env):
+    env.scan(MON, ["AAA"])
+    env.market.exchanges["AAA"] = "NAS"
+    env.market.snapshot = AccountSnapshot(0.0, None, None, None, False, "x")
+    eng = make_engine(env.store, env.settings, env.clock, env.market, env.budget, env.factory,
+                      notifier=lambda *a: (_ for _ in ()).throw(RuntimeError("slack down")))
+    assert env.tick(at(MON, 17), eng)["status"] == "OK"
+    assert env.q("SELECT notified FROM abu_system_events WHERE kind='SLEEVE_INIT_PENDING'")[0]["notified"] == 0
+
+
+# ── 스케줄러·러너 ────────────────────────────────────────────────────
+def test_scheduler_registers_job():
+    import scheduler
+
+    class Fake:
+        def __init__(self):
+            self.jobs = []
+
+        def add_job(self, func, trigger, **kw):
+            self.jobs.append((func, trigger, kw))
+
+    fake = Fake()
+    scheduler._add_auto_buy_us_job(fake)
+    (func, trigger, kw), = fake.jobs
+    assert kw["id"] == scheduler.AUTO_BUY_US_JOB_ID == "auto_buy_us_rt_tick"
+    assert kw["max_instances"] == 1 and kw["coalesce"] is True and kw["replace_existing"] is True
+    assert trigger.interval == timedelta(seconds=30) and str(trigger.timezone) == "America/New_York"
+    assert func is scheduler._run_auto_buy_us
+
+
+def test_runner_schema_not_ready(tmp_path, monkeypatch):
+    from trading.auto_buy_us import runner
+    path = tmp_path / "missing.sqlite"
+    monkeypatch.setenv("AUTO_BUY_US_RT_MODE", "SHADOW")
+    monkeypatch.setenv("AUTO_BUY_US_RT_JOURNAL_PATH", str(path))
+    sent = []
+    monkeypatch.setattr(runner, "notifier", lambda sev, text: sent.append((sev, text)) or True)
+    runner._SCHEMA_NOTICES.clear()
+    assert runner.auto_buy_us_tick()["status"] == "SCHEMA_NOT_READY"
+    assert runner.auto_buy_us_tick()["status"] == "SCHEMA_NOT_READY"
+    assert not path.exists()
+    assert len(sent) == 1 and sent[0][0] == "WARN"
+
+
+def test_runner_off_and_no_journal(monkeypatch):
+    from trading.auto_buy_us import runner
+    monkeypatch.setenv("AUTO_BUY_US_RT_MODE", "OFF")
+    assert runner.auto_buy_us_tick()["status"] == "OFF"
+    monkeypatch.setenv("AUTO_BUY_US_RT_MODE", "SHADOW")
+    monkeypatch.setenv("AUTO_BUY_US_RT_JOURNAL_PATH", "")
+    assert runner.auto_buy_us_tick()["status"] == "NO_JOURNAL"
+
+
+def test_runner_busy_and_error(tmp_path, monkeypatch):
+    from trading.auto_buy_us import runner
+    p = str(tmp_path / "j.sqlite")
+    upgrade_journal(p, allow_create=True)
+    monkeypatch.setenv("AUTO_BUY_US_RT_MODE", "SHADOW")
+    monkeypatch.setenv("AUTO_BUY_US_RT_JOURNAL_PATH", p)
+    monkeypatch.setattr(runner, "Engine", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("x")))
+    assert runner.auto_buy_us_tick()["status"] == "ERROR"
+    assert runner._LOCK.acquire(blocking=False)
+    try:
+        assert runner.auto_buy_us_tick() == {"status": "BUSY"}
+    finally:
+        runner._LOCK.release()

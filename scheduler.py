@@ -81,6 +81,7 @@ def start_scheduler():
         misfire_grace_time=3600,
     )
     _add_auto_stop_job(_sched)
+    _add_auto_buy_us_job(_sched)
     _sched.start()
     logger.info("스케줄러 시작")
 
@@ -109,6 +110,30 @@ def _add_auto_stop_job(scheduler) -> None:
     )
 
 
+AUTO_BUY_US_JOB_ID = "auto_buy_us_rt_tick"
+
+
+def _run_auto_buy_us():
+    from trading.auto_buy_us.runner import auto_buy_us_tick
+    auto_buy_us_tick()
+
+
+def _add_auto_buy_us_job(scheduler) -> None:
+    """account1 미국 자동매수 SHADOW tick. 모드 OFF 면 tick 은 아무것도 하지 않는다."""
+    from apscheduler.triggers.interval import IntervalTrigger
+    from trading.auto_buy_us.settings import Settings
+    scheduler.add_job(
+        _run_auto_buy_us,
+        IntervalTrigger(seconds=Settings.from_env().tick_sec, timezone=NEW_YORK),
+        id=AUTO_BUY_US_JOB_ID,
+        name="미국 자동매수 SHADOW tick (account1)",
+        replace_existing=True,
+        max_instances=1,
+        coalesce=True,
+        misfire_grace_time=20,
+    )
+
+
 def stop_scheduler():
     global _sched
     if _sched and _sched.running:
@@ -120,7 +145,8 @@ def get_next_run_times() -> list:
         return []
     result = []
     jobs = sorted(
-        (job for job in _sched.get_jobs() if job.next_run_time and job.id != AUTO_STOP_JOB_ID),
+        (job for job in _sched.get_jobs()
+         if job.next_run_time and job.id not in (AUTO_STOP_JOB_ID, AUTO_BUY_US_JOB_ID)),
         key=lambda job: job.next_run_time,
     )
     for job in jobs:
