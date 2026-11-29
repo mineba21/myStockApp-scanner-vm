@@ -23,7 +23,6 @@ from trading.auto_buy_us.limiter import BudgetExhausted, CallBudget, RateLimited
 from trading.auto_buy_us.market import AFTER_CLOSE, AccountSnapshot, ReadBlocked, close_guard
 from trading.auto_buy_us.settings import STRATEGIES
 from trading.auto_buy_us.signals import capture_day
-from trading.auto_buy_us.sizing import sleeve_state
 from trading.auto_buy_us.store import LeaseLost, Store
 from trading.auto_stop.us_calendar import market_clock, next_session, ny_date, session_for
 
@@ -375,7 +374,7 @@ class Engine:
         all_plans = []
         with self.store.read() as db:
             for name in STRATEGIES:
-                state, held = self._sleeve(db, name)
+                state, held = ledger.sleeve_inputs(db, name)
                 plans = plan_entries(signals, name, state, held, exchanges, pday)
                 all_plans.extend(plans)
         live_block = self._live_block(all_plans, snap)
@@ -409,30 +408,6 @@ class Engine:
             if Decimal(str(cum[p.strategy])) > orderable:
                 block[(p.strategy, p.ticker)] = "LIVE_INSUFFICIENT_ORDERABLE_CASH"
         return block
-
-    @staticmethod
-    def _sleeve(db, name):
-        sl = db.execute("SELECT cash FROM abu_sleeves WHERE strategy=?", (name,)).fetchone()
-        positions, held = [], set()
-        for p in db.execute("SELECT * FROM abu_positions WHERE strategy=? AND state!='CLOSED'", (name,)):
-            sec = db.execute(
-                "SELECT s.sector_name FROM abu_orders o JOIN abu_decisions d ON d.id=o.decision_id "
-                "JOIN abu_signals s ON s.id=d.signal_id WHERE o.strategy=? AND o.ticker=? AND o.side='BUY' "
-                "AND o.state='FILLED' ORDER BY o.id DESC LIMIT 1", (name, p["ticker"])).fetchone()
-            positions.append({"ticker": p["ticker"], "qty": p["qty"], "entry_price": float(p["entry_price"]),
-                              "initial_stop": float(p["initial_stop"]),
-                              "last_price": None if p["last_valid_price"] is None else float(p["last_valid_price"]),
-                              "sector": sec["sector_name"] if sec else None})
-            held.add(p["ticker"])
-        buys = []
-        for o in db.execute(
-                "SELECT o.ticker, s.sector_name, d.reserved_cash, d.planned_risk FROM abu_orders o "
-                "JOIN abu_decisions d ON d.id=o.decision_id JOIN abu_signals s ON s.id=d.signal_id "
-                "WHERE o.strategy=? AND o.side='BUY' AND o.state IN ('PLANNED','WORKING')", (name,)):
-            buys.append({"sector": o["sector_name"], "reserved_cash": o["reserved_cash"] or 0.0,
-                         "planned_risk": o["planned_risk"] or 0.0})
-            held.add(o["ticker"])
-        return sleeve_state(float(Decimal(sl["cash"])), positions, buys), held
 
     # ── 정규장 ───────────────────────────────────────────────────
     def _watch(self, now, today: str, held: bool) -> list:

@@ -8,13 +8,13 @@ from __future__ import annotations
 
 import json
 from decimal import ROUND_FLOOR, ROUND_HALF_UP, Decimal
-from typing import Literal
+from typing import Callable, Literal
 
 from trading.auto_buy_us.decision import EntryPlan, OpenVerdict
 from trading.auto_buy_us.market import AccountSnapshot, QuoteEvidence
 from trading.auto_buy_us.settings import (FILL_MODEL, OPEN_CHECK_BASIS, SLEEVE_PCT, STRATEGIES,
                                           STRATEGY_VERSION)
-from trading.auto_buy_us.sizing import unit_cost, unit_proceeds
+from trading.auto_buy_us.sizing import SleeveState, sleeve_state, unit_cost, unit_proceeds
 from trading.auto_buy_us.store import Store
 
 CENT = Decimal("0.01")
@@ -141,6 +141,38 @@ def init_sleeves(db, snapshot: AccountSnapshot, now: float) -> Decimal:
 def set_last_price(db, position_id: int, price: Decimal, at: float) -> None:
     db.execute("UPDATE abu_positions SET last_valid_price=?, last_valid_at=? WHERE id=? AND state!='CLOSED'",
                (str(price), at, position_id))
+
+
+def sleeve_inputs(db, strategy: str, *, priced: Callable[[dict], bool] | None = None) -> tuple[SleeveState, set]:
+    """전략 슬리브 상태와 보유·진행 중 종목 (계획·보고 공용, 읽기 전용).
+
+    priced 가 주어지면 priced(position) 가 거짓인 포지션은 last_price=None(미평가)으로 넘긴다 (보고용).
+    """
+    sl = db.execute("SELECT cash FROM abu_sleeves WHERE strategy=?", (strategy,)).fetchone()
+    positions, held = [], set()
+    for p in db.execute("SELECT * FROM abu_positions WHERE strategy=? AND state!='CLOSED'", (strategy,)):
+        p = dict(p)
+        sec = db.execute(
+            "SELECT s.sector_name FROM abu_orders o JOIN abu_decisions d ON d.id=o.decision_id "
+            "JOIN abu_signals s ON s.id=d.signal_id WHERE o.strategy=? AND o.ticker=? AND o.side='BUY' "
+            "AND o.state='FILLED' ORDER BY o.id DESC LIMIT 1", (strategy, p["ticker"])).fetchone()
+        last = p["last_valid_price"]
+        if last is not None and priced is not None and not priced(p):
+            last = None
+        positions.append({"ticker": p["ticker"], "qty": p["qty"], "entry_price": float(p["entry_price"]),
+                          "initial_stop": float(p["initial_stop"]),
+                          "last_price": None if last is None else float(last),
+                          "sector": sec["sector_name"] if sec else None})
+        held.add(p["ticker"])
+    buys = []
+    for o in db.execute(
+            "SELECT o.ticker, s.sector_name, d.reserved_cash, d.planned_risk FROM abu_orders o "
+            "JOIN abu_decisions d ON d.id=o.decision_id JOIN abu_signals s ON s.id=d.signal_id "
+            "WHERE o.strategy=? AND o.side='BUY' AND o.state IN ('PLANNED','WORKING')", (strategy,)):
+        buys.append({"sector": o["sector_name"], "reserved_cash": o["reserved_cash"] or 0.0,
+                     "planned_risk": o["planned_risk"] or 0.0})
+        held.add(o["ticker"])
+    return sleeve_state(float(Decimal(sl["cash"])), positions, buys), held
 
 
 # ── 매수 ────────────────────────────────────────────────────

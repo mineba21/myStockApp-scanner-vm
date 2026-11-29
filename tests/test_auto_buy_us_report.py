@@ -75,13 +75,13 @@ def test_close_day_idempotent(store):
 
 def test_mdd_excludes_incomplete_flagged(store):
     with store.tx() as db:
-        for d, eq, st in (("2026-11-20", "100", "COMPLETE"), ("2026-11-23", "120", "COMPLETE"),
-                          ("2026-11-24", "60", "INCOMPLETE"), ("2026-11-25", "90", "COMPLETE")):
+        for d, eq, st in (("2026-11-20", "15500", "COMPLETE"), ("2026-11-23", "16000", "COMPLETE"),
+                          ("2026-11-24", "12000", "INCOMPLETE"), ("2026-11-25", "15200", "COMPLETE")):
             perf(db, "B00", d, eq, st)
     with store.read() as db:
         m = report.metrics(db, "B00")
-    assert m["mdd"] == pytest.approx(0.25) and m["mdd_status"] == "INCOMPLETE_DAYS:1"
-    assert m["cum_return"] == pytest.approx((90 - 15000) / 15000)
+    assert m["mdd"] == pytest.approx(800 / 16000) and m["mdd_status"] == "INCOMPLETE_DAYS:1"
+    assert m["cum_return"] == pytest.approx((15200 - 15000) / 15000)
     with store.read() as db:
         assert report.metrics(db, "B01")["cum_return"] is None
 
@@ -92,7 +92,7 @@ def test_avg_r_split(store):
         pos(db, ticker="OPN", entry="100", stop="90", last="120", last_at=PRICED)
         pos(db, ticker="UNP", entry="100", stop="90")                       # 시세 없음 → 제외
     with store.read() as db:
-        m = report.metrics(db, "B00")
+        m = report.metrics(db, "B00", day=DAY)
     assert m["avg_r_closed"] == pytest.approx(-1.0)
     assert m["avg_r_incl_open"] == pytest.approx(0.5) and m["avg_r_unpriced_excluded"] == 1
     assert m["entries"] == 3 and m["closed"] == 1
@@ -180,3 +180,42 @@ def test_runner_surfaces_mode_block(monkeypatch):
     assert r["status"] == "OFF" and "LIVE" in r["reason"]
     runner.auto_buy_us_tick()
     assert len(sent) == 1 and sent[0][0] == "WARN"
+
+
+# ── I4·MDD: 보고일 기준 평가, 초기 자금 기준 MDD ──────────────────────
+def test_mdd_peak_starts_at_initial_cash(store):
+    with store.tx() as db:                       # initial_cash = 15000
+        perf(db, "B00", "2026-11-23", "14000")
+        perf(db, "B00", "2026-11-24", "13500")
+    with store.read() as db:
+        assert report.metrics(db, "B00")["mdd"] == pytest.approx(1500 / 15000)
+
+
+def test_metrics_prior_day_price_is_unpriced(store):
+    with store.tx() as db:
+        pos(db, ticker="NEW", entry="100", stop="90", last="120", last_at=PRICED)
+        pos(db, ticker="OLD", entry="100", stop="90", last="110", last_at=STALE)    # 전일 가격
+        perf(db, "B00", DAY, "15000", "INCOMPLETE")                                  # 최신 보고일 = DAY
+    with store.read() as db:
+        m = report.metrics(db, "B00")
+    assert m["avg_r_incl_open"] == pytest.approx(2.0) and m["avg_r_unpriced_excluded"] == 1
+    assert m["current_heat"] is None and m["current_heat_status"] == "UNPRICED"
+    with store.read() as db:                      # 같은 날 체결가로만 평가된 포지션도 다음 날에는 미평가
+        m2 = report.metrics(db, "B00", day="2026-11-25")
+    assert m2["avg_r_unpriced_excluded"] == 2 and m2["current_heat_status"] == "UNPRICED"
+
+
+def test_metrics_priced_today_gives_current_heat(store):
+    with store.tx() as db:
+        pos(db, ticker="NEW", entry="100", stop="90", last="120", last_at=PRICED)
+    with store.read() as db:
+        m = report.metrics(db, "B00", day=DAY)
+    assert m["avg_r_unpriced_excluded"] == 0 and m.get("current_heat_status") is None
+    assert m["current_heat"] is not None and m["current_heat"] > 0
+
+
+def test_report_does_not_use_private_engine_sleeve():
+    import inspect
+    src = inspect.getsource(report)
+    assert "Engine._sleeve" not in src and "from trading.auto_buy_us.engine" not in src
+    assert callable(ledger.sleeve_inputs)

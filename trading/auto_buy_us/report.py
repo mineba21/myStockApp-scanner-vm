@@ -8,6 +8,7 @@ import json
 from datetime import date, datetime, time as dtime, timedelta, timezone
 from decimal import ROUND_HALF_EVEN, Decimal
 
+from trading.auto_buy_us.ledger import sleeve_inputs
 from trading.auto_buy_us.settings import STRATEGIES
 from trading.auto_buy_us.sizing import unit_cost, unit_proceeds
 from trading.auto_buy_us.store import Store
@@ -34,6 +35,12 @@ def _strategies(db) -> list[str]:
     return [s for s in STRATEGIES if s in have]
 
 
+def priced_on(p, day: str | None) -> bool:
+    """보고 공용 정의: 포지션은 그날(뉴욕 날짜) 유효 시세가 있을 때만 그날 평가된 것이다 (전일값 대입 금지)."""
+    return (day is not None and p["last_valid_price"] is not None and p["last_valid_at"] is not None
+            and ny_date(p["last_valid_at"]).isoformat() == day)
+
+
 # ── 일 마감 ──────────────────────────────────────────────────
 def close_day(db, session_day: str, now: float) -> list[dict]:
     """전략별 abu_daily_perf 한 행. 이미 있으면 쓰지 않고 기존 행을 돌려준다."""
@@ -47,8 +54,7 @@ def close_day(db, session_day: str, now: float) -> list[dict]:
         open_value, unpriced = Decimal(0), 0
         for p in db.execute("SELECT * FROM abu_positions WHERE strategy=? AND state!='CLOSED' AND opened_day<=?",
                             (strat, session_day)):
-            if (p["last_valid_price"] is not None and p["last_valid_at"] is not None
-                    and ny_date(p["last_valid_at"]).isoformat() == session_day):
+            if priced_on(p, session_day):
                 open_value += p["qty"] * Decimal(p["last_valid_price"])
             else:
                 unpriced += 1                       # 평가가 없는 포지션은 0 도 진입가도 대입하지 않는다
@@ -84,17 +90,18 @@ def _p95(xs):
     return xs[min(len(xs) - 1, int(0.95 * len(xs) + 0.999999) - 1)]
 
 
-def metrics(db, strategy: str) -> dict:
-    from trading.auto_buy_us.engine import Engine
-
+def metrics(db, strategy: str, day: str | None = None) -> dict:
+    """day: 평가 기준일 (기본 = 그 전략의 최신 abu_daily_perf 날, 장중이면 호출 측이 오늘 세션을 넘긴다)."""
     sl = db.execute("SELECT initial_cash FROM abu_sleeves WHERE strategy=?", (strategy,)).fetchone()
     initial = float(Decimal(sl["initial_cash"])) if sl else None
     days = [dict(r) for r in db.execute("SELECT day,equity,status FROM abu_daily_perf WHERE strategy=? ORDER BY day",
                                         (strategy,))]
+    if day is None and days:
+        day = days[-1]["day"]
     complete = [float(d["equity"]) for d in days if d["status"] == "COMPLETE" and d["equity"] is not None]
     n_incomplete = sum(1 for d in days if d["status"] != "COMPLETE")
     cum = (complete[-1] - initial) / initial if complete and initial else None
-    peak, mdd = None, 0.0
+    peak, mdd = initial, 0.0                       # 고점은 초기 자금에서 시작한다
     for e in complete:
         peak = e if peak is None else max(peak, e)
         if peak > 0:
@@ -106,7 +113,7 @@ def metrics(db, strategy: str) -> dict:
     pnls = [p["qty"] * unit_proceeds(p["exit_price"]) - p["qty"] * unit_cost(p["entry_price"]) for p in closed]
     gain, loss = sum(x for x in pnls if x > 0), -sum(x for x in pnls if x < 0)
     r_closed = [x for x in (_r(p["exit_price"], p["entry_price"], p["initial_stop"]) for p in closed) if x is not None]
-    priced = [p for p in opened if p["last_valid_price"] is not None]
+    priced = [p for p in opened if priced_on(p, day)]
     r_open = [x for x in (_r(p["last_valid_price"], p["entry_price"], p["initial_stop"]) for p in priced)
               if x is not None]
 
@@ -115,7 +122,7 @@ def metrics(db, strategy: str) -> dict:
     filled, expired = cnt.get("FILLED", 0), cnt.get("EXPIRED", 0)
     unobs = sum(cnt.get(s, 0) for s in UNOBSERVED_STATES)
 
-    state, _held = Engine._sleeve(db, strategy) if sl else (None, None)
+    state, _held = sleeve_inputs(db, strategy, priced=lambda p: priced_on(p, day)) if sl else (None, None)
     entry_heat = current_heat = None
     heat_status = None
     if state is not None and state.equity > 0:
@@ -209,7 +216,7 @@ def daily_report(db, session_day: str) -> str:
     lines += ["", "■ 오류·이벤트", ", ".join(f"{r['level']} {r['kind']} {r['n']}" for r in ev) or "이벤트 없음"]
 
     for s in strats:
-        m, ms, p = metrics(db, s), milestones(db, s), perf.get(s)
+        m, ms, p = metrics(db, s, day=session_day), milestones(db, s), perf.get(s)
         day_txt = ("기록 없음(불명)" if p is None
                    else "{} 자산 {} 미평가 {}".format(p["status"], p["equity"], p["unpriced"]))
         lines += ["", f"■ {s}",
