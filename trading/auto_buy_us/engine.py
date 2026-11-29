@@ -20,7 +20,7 @@ from trading.auto_buy_us.decision import confirm_stop, exit_limit, open_check, p
 from trading.auto_buy_us.executor import ShadowExecutor
 from trading.auto_buy_us.fill_model import has_gap
 from trading.auto_buy_us.limiter import BudgetExhausted, CallBudget, RateLimited
-from trading.auto_buy_us.market import AFTER_CLOSE, AccountSnapshot, close_guard
+from trading.auto_buy_us.market import AFTER_CLOSE, AccountSnapshot, ReadBlocked, close_guard
 from trading.auto_buy_us.settings import STRATEGIES
 from trading.auto_buy_us.signals import capture_day
 from trading.auto_buy_us.sizing import sleeve_state
@@ -31,10 +31,12 @@ log = logging.getLogger(__name__)
 
 QUOTE_JITTER_SEC = 5          # 30초 tick 지터로 60초 간격 조회가 한 tick 밀리지 않게 하는 여유
 SNAPSHOT_RETRY_SEC = 300      # 불완전한 계좌 스냅샷 재시도 간격
-ERROR_DEDUPE_SEC = 3600       # 같은 원장 오류 알림 반복 억제
+ERROR_DEDUPE_SEC = 3600       # 같은 (step, 오류) 알림 반복 억제
+ERROR_KEY_CHARS = 200
 NOTIFY_BATCH = 20
 RT_ERRORS, RT_CLOSED, RT_EXCHANGES = "consecutive_errors", "closed_day", "exchanges"
 RT_TOKEN, RT_HEARTBEAT, RT_PENDING_DAY = "token_invalid", "heartbeat", "sleeve_pending_day"
+RT_ERROR_DEDUPE = "error_dedupe"
 
 
 def _dec(v) -> Decimal | None:
@@ -83,15 +85,16 @@ class Engine:
             lost = True
             out["status"] = "LEASE_LOST"
         except Exception as exc:
-            log.error("[자동매수 SHADOW] tick 예기치 않은 오류", exc_info=True)
             out["status"] = "ERROR"
-            try:
-                with self.store.tx() as db:
-                    Store.event(db, "URGENT", "TICK_ERROR", self.clock(), error=f"{type(exc).__name__}: {exc}")
-            except Exception:
-                log.error("[자동매수 SHADOW] TICK_ERROR 기록 실패", exc_info=True)
+            self._note_error("tick", {}, exc, kind="TICK_ERROR")   # _finish 에서 중복 억제 후 기록
         out["calls"] = self.budget.calls_this_tick
         out["actions"] = dict(self.actions)
+        if not lost:
+            try:
+                self._renew()                  # 마무리 쓰기 전 lease 확인: 잃었으면 쓰지도 해제하지도 않는다
+            except LeaseLost:
+                lost = True
+                out["status"] = "LEASE_LOST"
         if not lost:
             try:
                 self._finish()
@@ -119,9 +122,11 @@ class Engine:
         return "ERROR_HOLD" if held and clk.is_open else "OK"
 
     # ── 오류 격리 ────────────────────────────────────────────────
-    def _note_error(self, step: str, ctx: dict, exc: BaseException):
+    def _note_error(self, step: str, ctx: dict, exc: BaseException, *, level: str = "URGENT",
+                    kind: str = "LEDGER_ERROR"):
         log.error("[자동매수 SHADOW] %s 오류 %s: %r", step, ctx, exc, exc_info=exc)
-        self._errors.append((step, ctx, f"{type(exc).__name__}: {exc}"))
+        key = f"{step}|{type(exc).__name__}: {str(exc)[:ERROR_KEY_CHARS]}"
+        self._errors.append((level, kind, step, ctx, f"{type(exc).__name__}: {exc}", key))
 
     @contextmanager
     def _guard(self, db, step: str, **ctx):
@@ -143,13 +148,14 @@ class Engine:
             return
         errors, self._errors = self._errors, []
         with self.store.tx() as db:
-            for step, ctx, text in errors:
-                key, sig = f"last_error:{step}", f"{sorted(ctx.items())}|{text}"
-                prev = Store.get_runtime(db, key)
-                if prev and prev.get("sig") == sig and now - prev.get("at", 0) < ERROR_DEDUPE_SEC:
+            seen = {k: t for k, t in (Store.get_runtime(db, RT_ERROR_DEDUPE) or {}).items()
+                    if now - t < ERROR_DEDUPE_SEC}             # 창 밖 항목 정리
+            for level, kind, step, ctx, text, key in errors:
+                if key in seen:
                     continue
-                Store.set_runtime(db, key, {"sig": sig, "at": now})
-                Store.event(db, "URGENT", "LEDGER_ERROR", now, step=step, error=text, **ctx)
+                seen[key] = now
+                Store.event(db, level, kind, now, step=step, error=text, **ctx)
+            Store.set_runtime(db, RT_ERROR_DEDUPE, seen)
 
     # ── 시장 어댑터 (tick 당 지연 생성) ───────────────────────────
     def _mkt(self):
@@ -165,6 +171,9 @@ class Engine:
             self._market_failed = True
         except LeaseLost:
             raise
+        except ReadBlocked as exc:
+            self._market_failed = True
+            self._note_error("market_build", {}, exc, level="WARN", kind="READ_BLOCKED")
         except Exception as exc:
             self._market_failed = True
             self._note_error("market_build", {}, exc)

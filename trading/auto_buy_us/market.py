@@ -51,6 +51,10 @@ class AccountSnapshot:
 AFTER_CLOSE = "AFTER_CLOSE"
 
 
+class ReadBlocked(RuntimeError):
+    """account1 조회 스위치가 꺼져 있음 (운영 설정 상태이지 원장 오류가 아니다)."""
+
+
 def close_guard(q: "QuoteEvidence", session) -> "QuoteEvidence":
     """정규장 마감 시각 이후의 시세(as_of 또는 수신 시각 ≥ close_ts)는 근거로 쓰지 않는다 (invalid AFTER_CLOSE)."""
     if not q.valid or session is None:
@@ -162,7 +166,7 @@ def build_market_data(settings, budget: CallBudget, *, force_token: bool = False
     from trading.auto_stop.settings import read_access_block_reason
     reason = read_access_block_reason()
     if reason:
-        raise RuntimeError(reason)
+        raise ReadBlocked(reason)
     from web.kiwoom_holdings import _get_token      # 무거운 web 모듈은 실제 조립 시에만
     config = KiwoomConfig.from_profile(ACCOUNT_PROFILE)
     client = KiwoomReadOnlyClient(config, session=ThrottledSession(budget))

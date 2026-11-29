@@ -694,3 +694,57 @@ def test_insufficient_sleeve_cash_blocks_before_start(env):
     assert st == {"AAA": ("WORKING", None), "BBB": ("BLOCKED", "INSUFFICIENT_CASH")}
     assert {o["state"] for o in env.orders(strategy="B01")} == {"WORKING"}
     assert env.events("LEDGER_ERROR") == []
+
+
+# ── I6·m8·lease: 알림 중복 억제와 마무리 쓰기 ─────────────────────────
+def test_error_dedupe_per_step_and_message(env):
+    from trading.auto_buy_us.ledger import StaleState
+    e = env.engine
+    t0 = env.clock()
+    for i in range(3):
+        e._note_error("position", {"position_id": 1}, StaleState("x"))
+        e._note_error("position", {"position_id": 2}, StaleState("y"))
+        e._flush_errors(t0 + i * 30)
+    assert len(env.events("LEDGER_ERROR")) == 2
+    e._note_error("position", {"position_id": 1}, StaleState("x"))
+    e._flush_errors(t0 + 3601)                       # 창이 지나면 다시 알림
+    assert len(env.events("LEDGER_ERROR")) == 3
+    with env.store.read() as db:
+        kept = Store.get_runtime(db, "error_dedupe")
+    assert len(kept) == 1                            # 창 밖 항목은 정리된다
+
+
+def test_tick_error_is_deduped(env):
+    env.engine._after_close = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("bug"))
+    assert env.tick(at(MON, 17))["status"] == "ERROR"
+    assert env.tick(at(MON, 17, 1))["status"] == "ERROR"
+    ev = env.events("TICK_ERROR")
+    assert len(ev) == 1 and ev[0]["level"] == "URGENT"
+
+
+def test_read_access_block_is_warn_and_deduped(env, monkeypatch):
+    from trading.auto_buy_us import market as market_mod
+    from trading.auto_stop import settings as s01_settings
+    from trading.auto_buy_us.engine import Engine
+    env.plan_monday(("AAA",))
+    monkeypatch.setattr(s01_settings, "read_access_block_reason", lambda: "조회 스위치 꺼짐")
+    eng = Engine(env.store, lambda b, f: market_mod.build_market_data(env.settings, b), env.settings,
+                 session_factory=env.factory, budget=env.budget, clock=env.clock, owner="A")
+    env.tick(at(TUE, 9, 31), eng)
+    env.tick(at(TUE, 9, 33), eng)
+    assert env.events("LEDGER_ERROR") == []
+    ev = env.events("READ_BLOCKED")
+    assert len(ev) == 1 and ev[0]["level"] == "WARN"
+
+
+def test_lease_lost_before_finish_skips_finish_writes(env):
+    def work(now, clk):
+        with env.store.tx() as db:                  # tick 도중 lease 를 다른 작업자가 가져갔다
+            Store.set_runtime(db, "lease", {"owner": "X", "until": env.clock() + 1000})
+        return "OK"
+    env.engine._work = work
+    out = env.tick(at(MON, 17))
+    assert out["status"] == "LEASE_LOST"
+    with env.store.read() as db:
+        assert Store.get_runtime(db, "heartbeat") is None
+        assert Store.get_runtime(db, "lease")["owner"] == "X"
