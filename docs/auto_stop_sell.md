@@ -208,6 +208,7 @@ UNKNOWN/CANCEL_UNKNOWN ─(주문번호 없음)→ 사람이 주문번호를 입
 | `AUTO_STOP_US_SLIP_BPS` | 50 | 지정가 = 기준가 × (1 − bps) |
 | `AUTO_STOP_US_SESSION_START_OFFSET_MIN` / `_CUTOFF_MIN` | 0 / 5 | |
 | `AUTO_STOP_US_QUOTE_MAX_AGE_SEC` / `_QUOTE_JUMP_PCT` | 120 / 25 | |
+| `AUTO_STOP_US_AUTH_COOLDOWN_SEC` | 60 | 인증 오류(8005·401) 강제 재발급이 실패하거나 재발급 후에도 인증 오류가 이어지면 이 시간 동안 다시 발급하지 않는다. 키움 공식 호출 제한이 아니라 반복 발급 방지용 내부 정책 (30~3600) |
 | `AUTO_STOP_US_MAX_CONSECUTIVE_ERRORS` | 5 | 연속 오류 임계값. 잔고/주문상태/주문내역/시세 공통 카운터는 도달하면 전체 신규 진입 보류, 종목별 시세 카운터는 도달하면 그 종목만 장애(FAULT) |
 | `AUTO_STOP_US_LEASE_SEC` | 90 | |
 | `AUTO_STOP_US_MAX_ORDER_QTY` / `_MAX_ORDER_NOTIONAL_USD` | 1000 / 20000 | 초과하면 NEEDS_REVIEW |
@@ -584,6 +585,56 @@ RECOVERING ──(오류)──> FAULT          RECOVERING ──(같은·더 �
     - 9차 이전 버전에서 해제 중 중단된 주문 가운데 체결이 0주인 경우는 `details.final`·감사·체결 원장 증거가 모두 없어 일반 취소와 구분할 수 없다. 체결이 있었다면 체결 원장의 `manual_resolve` 증거로 차단한다.
     - 9차 버전의 외부 취소 부분 저장은 `details.final` 출처가 `status`라 우리 취소 확정이나 마감 소멸과 구분할 수 없다.
     - 이 경우들은 자동 판정하지 않는다. 운영 저널을 직접 조회·변경하지 않았다.
+
+### 인증 오류 자동 복구와 토큰 기록 (2026-11-29, M1·M2)
+
+배경: 11/25 첫날 시세 실패는 곧바로 돌아온 키움 오류(HTTP 오류 또는 업무 응답 코드)까지만 좁혀졌다. 재시작 없이 저절로 정상화됐고, 당시 자동 손절 경로는 토큰이 무효여도 다시 발급하지 않았다.
+
+- **대상:** 읽기 전용 API만 대상이다. 주문(`ust20001`)·취소(`ust20003`)는 자동 재시도하지 않는다. 결과 불명은 기존 UNKNOWN/CANCEL_UNKNOWN 정책을 따른다.
+  - 시세 `usa20101`: 일반 감시·회복 조회·주문 직전·취소 전 확인
+  - 잔고 `ust21070`
+  - 주문 상태 대조, 미체결·주문내역 `ust21150`
+- **판정 (`auth_recovery.token_invalid`):** 키움 업무 응답 코드 8005, HTTP 401만 토큰 무효로 본다.
+  - 구조화 속성(`kind/http_status/return_code`)을 우선한다. 속성이 없는 기존 형식은 `(8005)`·`Token이 유효하지 않` 문구만 인정한다.
+  - HTTP 403·그 밖의 권한 오류는 토큰 만료로 보지 않는다.
+- **복구 순서:**
+  1. 인증 오류를 기록한다.
+  2. `web.kiwoom_holdings._get_token(force=True)`로 재발급한다.
+  3. 브로커 토큰을 갱신한다. 시세·잔고(`self.token`), 주문내역·상태(`ExecutionEvidence.token`), 이후 신규 주문(호출마다 `self.token`)이 같은 토큰을 쓴다.
+  4. 실패한 조회를 1회 다시 부른다.
+  5. 실제 시세·잔고·주문내역이 돌아와야 복구로 기록한다. 시세는 이후 기존 검증(종목·가격·신선도·회복 확인 횟수)을 그대로 거친다.
+  6. 토큰이 발급됐다는 사실만으로는 복구로 보지 않는다.
+- **브로커는 다시 만들지 않는다.** HTTP 집계, 가상 체결 상태, 주문 추적이 유지되고, SHADOW(조회 전용 reader)에 주문 클라이언트가 생기지 않는다.
+- **재발급 제한:**
+  - 한 tick·한 인증 프로필(account1)당 강제 재발급은 1회다. LIVE·SHADOW 브로커는 tick 하나의 복구 상태를 공유한다.
+  - 다른 경로(다른 모드 브로커·화면 조회)가 이미 캐시 토큰을 갱신했으면 새로 발급하지 않고 그 토큰으로 재시도한다.
+  - 재발급 실패나 재발급 후 인증 오류 지속이면 `AUTO_STOP_US_AUTH_COOLDOWN_SEC`(기본 60초) 동안 재발급하지 않는다. 생략 횟수를 센다.
+  - 같은 토큰이 재반환돼도 실제 조회 결과로만 복구를 판단한다.
+  - 인증이 계속 실패하는 토큰은 장애가 열린 상태로 남는다. 정상으로 보지 않고, cooldown 이후 다시 재발급한다.
+- **토큰 발급 잠금:** `_get_token`에 프로세스 안 발급 잠금(`_TOKEN_LOCK`)을 두어 자동 손절·화면 조회 경로 모두에 적용한다. 기존 계좌 조회 `_LOCK`은 계좌 조회 경로만 직렬화했다. 프로세스 간 토큰 공유는 만들지 않았다.
+- **토큰 기록 (`_get_token`, 저널 runtime `auth_token_events` 최근 50건, 로그 `[키움 토큰]`):**
+  - 기록 항목: 프로필, 일반/강제, 발급 사유, 요청 시각, 응답 시각, 응답 `expires_dt`, 캐시 만료 예정 시각, 남은 유효 시간, 직전 토큰과 같은지(메모리 비교 boolean), 실패 시 HTTP 상태·업무 응답 코드
+  - 키움이 기존 토큰을 재반환해도 최초 발급 시각은 추정하지 않는다(응답 시각만 기록한다).
+- **인증 장애 기록:**
+  - 저널 runtime `auth_state:account1`: 열림 여부, 최초 오류 시각·내용, 오류 횟수, 강제 재발급 횟수, cooldown 종료 시각·생략 횟수, 마지막 결과, 실제 해제 시각, 직전 장애 요약(지속 시간 포함)
+  - 저널 runtime `auth_events`: 최초 오류, 다른 경로 갱신, 발급 실패, 인증 지속, 다른 오류, 복구
+  - 로그 `[자동손절 인증]`
+  - `/api/auto-stop/health`의 `auth_state`
+- **민감정보:** 토큰 원문, App Key, Secret, Authorization 헤더, 인증 응답 전문은 기록하지 않는다.
+- **일별 통계 (`auto_stop_daily_stats`, 기존 표·DDL 없음):**
+
+  | 지표 | 내용 |
+  |---|---|
+  | `http_requests` | 실제 HTTP 요청 수. 토큰 발급 포함, 브로커를 바꾸지 않으므로 누락 없음 |
+  | `auth_error` | 최초 인증 오류 수 (재시도로 복구돼도 남는다) |
+  | `token_issue` | 토큰 발급 요청 수 (`normal:ok`·`force:fail` 등) |
+  | `token_force` | 강제 재발급 수 |
+  | `auth_recovery_ok` / `auth_recovery_fail` / `auth_issue_fail` | 인증 복구 성공, 재발급 후 인증 지속, 발급 실패 |
+  | `read_retry` | 실제 조회 재시도 수 |
+  | `auth_skip_cooldown` / `auth_skip_tick` | cooldown·tick 한도로 재발급을 생략한 수 |
+  | `auth_outage_sec` | 최대 인증 장애 지속 시간 |
+  | `pos_auth_recovered_{watch,recovery,order,...}` | 재발급·재시도 후 유효 시세로 성공한 슬롯 (기존 슬롯 정의상 정상이지만 오류 없던 성공과 구분) |
+  | `http_429`, 호출 소요 초(시세 오류 기록의 `duration_sec`), `max_tick_gap_sec`, 최대 감시 공백 | 기존과 같다 |
 
 ### 감시 슬롯 (P2)
 

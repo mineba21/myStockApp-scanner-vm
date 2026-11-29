@@ -70,6 +70,9 @@ class Settings:
     quote_jump_pct: int = 25
     quote_confirm_tolerance_pct: int = 2
     max_consecutive_errors: int = 5
+    # 인증 오류(8005·401) 강제 재발급 실패·지속 시 재발급을 쉬는 시간. 키움 공식 호출 제한이 아니라 반복 발급 방지용
+    # 내부 운영 정책이다 (기존 오류 백오프는 종목별 시세 슬롯 단위라 토큰 단위로 쓸 수 없다).
+    auth_cooldown_sec: int = 60
     lease_sec: int = 90
     max_order_qty: int = 1000
     max_order_notional_usd: Decimal = Decimal("20000")
@@ -122,6 +125,7 @@ class Settings:
             quote_max_age_sec=_int("AUTO_STOP_US_QUOTE_MAX_AGE_SEC", 120, 30, 600),
             quote_jump_pct=_int("AUTO_STOP_US_QUOTE_JUMP_PCT", 25, 5, 90),
             max_consecutive_errors=_int("AUTO_STOP_US_MAX_CONSECUTIVE_ERRORS", 5, 1, 100),
+            auth_cooldown_sec=_int("AUTO_STOP_US_AUTH_COOLDOWN_SEC", 60, 30, 3600),
             lease_sec=_int("AUTO_STOP_US_LEASE_SEC", 90, 30, 600),
             max_order_qty=_int("AUTO_STOP_US_MAX_ORDER_QTY", 1000, 1, 1_000_000),
             max_order_notional_usd=_dec("AUTO_STOP_US_MAX_ORDER_NOTIONAL_USD", "20000"),

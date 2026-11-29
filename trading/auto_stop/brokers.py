@@ -81,7 +81,10 @@ class LiveStopSellBroker:
             raise KiwoomError("account1 자동 손절은 실계좌 설정에서만 동작합니다.")
         if allow_orders and not 0 < float(config.timeout_seconds) <= MAX_ORDER_HTTP_TIMEOUT_SEC:
             raise KiwoomError(f"주문 HTTP timeout 은 {MAX_ORDER_HTTP_TIMEOUT_SEC:.0f}초 이하여야 합니다 (KIWOOM_TIMEOUT_SECONDS).")
+        self.config = config
         self.client = client or KiwoomReadOnlyClient(config)
+        self._auth = None                # AuthRecovery (엔진이 tick 마다 붙인다). 없으면 인증 오류 복구 없이 기존 동작
+        self.last_auth = None            # 직전 읽기 호출의 인증 복구 결과 {where, recovered}
         self.http_429 = 0
         self.http_requests = {}          # api-id → 실제 HTTP 요청 수 (감시 슬롯·조회 시도와 구분)
         self.last_quote_diag = None
@@ -115,41 +118,87 @@ class LiveStopSellBroker:
         out, self.http_requests = dict(self.http_requests), {}
         return out
 
+    # ── 인증 오류 복구 (읽기 전용 API 만) ────────────────────────
+    def attach_auth(self, recovery):
+        self._auth = recovery
+
+    def _set_token(self, token):
+        """토큰 갱신: 시세·잔고 조회(self.token), 주문내역·상태 조회(ExecutionEvidence), 이후 신규 주문이 모두 같은 토큰을
+        쓴다 (주문 클라이언트는 호출마다 self.token 을 받는다). 브로커를 새로 만들지 않으므로 HTTP 집계·가상 체결
+        상태가 유지되고, 조회 전용(SHADOW) 브로커에 주문 클라이언트가 생기지 않는다."""
+        self.token = str(token)
+        if getattr(self, "evidence", None) is not None and hasattr(self.evidence, "token"):
+            self.evidence.token = self.token
+
+    def _auth_read(self, where, call):
+        """읽기 전용 호출. 토큰 무효(8005·401)면 재발급 토큰으로 1회만 다시 부르고, 실제 응답이 와야 복구로 기록한다."""
+        from trading.auto_stop.auth_recovery import token_invalid
+        auth = getattr(self, "_auth", None)        # 복구 객체가 없으면 기존 동작 그대로
+        self.last_auth = None
+        try:
+            out = call()
+        except Exception as exc:
+            if auth is None or not token_invalid(exc):
+                raise
+            token = auth.recover(self, where, exc)
+            if not token:
+                self.last_auth = {"where": where, "recovered": False, "retried": False}
+                raise
+            self._set_token(token)
+            auth.retried(where)
+            try:
+                out = call()
+            except Exception as exc2:
+                auth.result(where, False if token_invalid(exc2) else None)
+                self.last_auth = {"where": where, "recovered": False, "retried": True}
+                raise
+            auth.result(where, True)
+            self.last_auth = {"where": where, "recovered": True, "retried": True}
+            return out
+        if auth is not None:
+            auth.note_success(where)
+        return out
+
     def quote(self, ticker, exchange) -> Quote:
-        """usa20101 1회 조회 (429 만 2/4/8초 백오프 재시도). 실패는 원인 정보를 담은 QuoteUnavailable."""
+        """usa20101 1회 조회 (429 만 2/4/8초 백오프 재시도, 토큰 무효면 재발급 후 1회 재시도). 실패는 원인 정보를 담은
+        QuoteUnavailable."""
         diag = {"ticker": ticker, "request_exchange": exchange, "started_at": self.clock(), "attempts": 0,
                 "retries": 0, "http_429": 0}
         self.last_quote_diag = diag
         try:
-            raw, last = None, None
-            for delay in (0, 2, 4, 8):
-                if delay:
-                    self.sleep(delay)
-                    diag["retries"] += 1
-                diag["attempts"] += 1
-                try:
-                    raw = self.client.get_overseas_orderbook(self.token, exchange=exchange, ticker=ticker)["quote"]
-                    break
-                except KiwoomError as exc:
-                    if getattr(exc, "http_status", None) == 429 or "HTTP 오류: 429" in str(exc):
-                        diag["http_429"] += 1
-                        last = exc
-                        continue
-                    raise QuoteUnavailable(f"{ticker}: 시세 조회 실패", info=self._diag_info(diag)) from exc
-                except Exception as exc:      # requests 네트워크·timeout 등 (KiwoomError 로 감싸지지 않음)
-                    raise QuoteUnavailable(f"{ticker}: 시세 조회 실패", info=self._diag_info(diag)) from exc
-            if raw is None:
-                info = self._diag_info(diag)
-                info["category"] = "rate_limit"
-                raise QuoteUnavailable(f"{ticker}: 시세 조회 호출 제한(429) 재시도 소진", info=info) from last
-            try:
-                return _parse_orderbook(raw, ticker, exchange)
-            except QuoteUnavailable as exc:
-                exc.info = {**self._diag_info(diag), **exc.info}
-                raise
+            return self._auth_read("quote", lambda: self._quote_once(ticker, exchange, diag))
         finally:
+            diag["auth"] = self.last_auth
             diag["finished_at"] = self.clock()
             diag["duration_sec"] = round(diag["finished_at"] - diag["started_at"], 3)
+
+    def _quote_once(self, ticker, exchange, diag) -> Quote:
+        raw, last = None, None
+        for delay in (0, 2, 4, 8):
+            if delay:
+                self.sleep(delay)
+                diag["retries"] += 1
+            diag["attempts"] += 1
+            try:
+                raw = self.client.get_overseas_orderbook(self.token, exchange=exchange, ticker=ticker)["quote"]
+                break
+            except KiwoomError as exc:
+                if getattr(exc, "http_status", None) == 429 or "HTTP 오류: 429" in str(exc):
+                    diag["http_429"] += 1
+                    last = exc
+                    continue
+                raise QuoteUnavailable(f"{ticker}: 시세 조회 실패", info=self._diag_info(diag)) from exc
+            except Exception as exc:      # requests 네트워크·timeout 등 (KiwoomError 로 감싸지지 않음)
+                raise QuoteUnavailable(f"{ticker}: 시세 조회 실패", info=self._diag_info(diag)) from exc
+        if raw is None:
+            info = self._diag_info(diag)
+            info["category"] = "rate_limit"
+            raise QuoteUnavailable(f"{ticker}: 시세 조회 호출 제한(429) 재시도 소진", info=info) from last
+        try:
+            return _parse_orderbook(raw, ticker, exchange)
+        except QuoteUnavailable as exc:
+            exc.info = {**self._diag_info(diag), **exc.info}
+            raise
 
     @staticmethod
     def _diag_info(diag) -> dict:
@@ -176,6 +225,9 @@ class LiveStopSellBroker:
         return found[0]
 
     def holdings(self) -> dict:
+        return self._auth_read("balance", self._holdings_once)
+
+    def _holdings_once(self) -> dict:
         try:
             balance = self._retry(lambda: self.client.get_overseas_account_balance(self.token))
         except KiwoomError as exc:
@@ -202,6 +254,9 @@ class LiveStopSellBroker:
         return out
 
     def day_orders(self, ticker) -> list:
+        return self._auth_read("orders", lambda: self._day_orders_once(ticker))
+
+    def _day_orders_once(self, ticker) -> list:
         now = datetime.fromtimestamp(self.clock(), KST)
         rows = []
         for offset in (0, 1):
@@ -224,11 +279,12 @@ class LiveStopSellBroker:
     def status(self, order: dict):
         if not order.get("order_number"):
             return None
-        return self.evidence.lookup({
+        intent = {
             "id": order["id"], "order_number": order["order_number"], "ticker": order["ticker"],
             "side": "SELL", "quantity": order["requested_qty"], "price": order["limit_price"],
             "sent_at": order["sent_at"], "created_at": order["created_at"],
-        })
+        }
+        return self._auth_read("status", lambda: self.evidence.lookup(intent))
 
 
 class ShadowBroker:
@@ -238,6 +294,11 @@ class ShadowBroker:
         if model not in ("IMMEDIATE", "NEXT_QUOTE", "STRESS"):
             raise ValueError(model)
         self.reader, self.model, self.clock = reader, model, clock
+
+    def attach_auth(self, recovery):
+        attach = getattr(self.reader, "attach_auth", None)       # 조회 전용 reader 의 토큰만 갱신 (주문 클라이언트 없음)
+        if attach:
+            attach(recovery)
 
     def pop_429(self):
         pop = getattr(self.reader, "pop_429", None)

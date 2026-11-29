@@ -342,6 +342,8 @@ def health(store, settings=None, now=None) -> dict:
             for a in ((store.runtime_get("quote_global_hold") or {}).get("affected") or {}).values()
             if not a.get("resolved")],
         "quote_health": _quote_health_view(store, settings.mode),
+        # 인증 장애 상태 (M1·M2): 열림 여부·최초 오류·강제 재발급·cooldown·직전 장애 요약. 토큰 원문 없음.
+        "auth_state": store.runtime_get(f"auth_state:{S.ACCOUNT_PROFILE}") or {},
         "recent_quote_errors": (store.runtime_get("quote_errors_recent", []) or [])[-10:],
         "unresolved_orders": len(unresolved),
         "unknown_orders": sum(o["state"] in ("UNKNOWN", "CANCEL_UNKNOWN") for o in unresolved),

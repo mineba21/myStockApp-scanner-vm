@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import collections
 import hashlib
+import json
+import logging
 import math
 import os
 import threading
@@ -21,6 +24,12 @@ from trading.kiwoom_readonly import (
 _LOCK = threading.Lock()
 _BALANCE_CACHE: dict[str, Any] = {"expires_at": 0.0, "rows": [], "accounts": []}
 _TOKEN_CACHE: dict[str, tuple[float, str]] = {}
+# 토큰 발급 직렬화 (프로세스 안). 계좌 조회 _LOCK 과 별개라 자동 손절 경로에도 적용된다. 프로세스 간 공유는 하지 않는다.
+_TOKEN_LOCK = threading.Lock()
+_LAST_TOKEN: dict[str, str] = {}          # 직전에 받은 토큰 (재반환 여부 비교용, 메모리에만 둔다)
+# 발급 기록 (토큰·App Key·Secret·응답 전문 없음). 자동 손절 tick 이 꺼내 저널 runtime 에 남긴다.
+_TOKEN_EVENTS: "collections.deque[dict[str, Any]]" = collections.deque(maxlen=200)
+_log = logging.getLogger(__name__)
 
 ACCOUNT_NAMES = {
     "account1": "자유투자",
@@ -208,22 +217,74 @@ def _get_token(
     client: KiwoomReadOnlyClient,
     *,
     force: bool = False,
+    reason: str | None = None,
 ) -> str:
+    """프로필별 토큰. 캐시가 유효하면 그대로, 아니면(또는 force) 발급한다.
+
+    발급할 때마다 기록을 남긴다: 프로필, 일반/강제, 요청 사유, 요청·응답 시각, 응답 expires_dt, 캐시 만료 예정 시각,
+    남은 유효 시간, 직전 토큰과 같은지(메모리 비교 boolean), 실패 시 HTTP 상태·업무 응답 코드. 키움이 기존 토큰을
+    재반환해도 최초 발급 시각은 추정하지 않는다 (응답 시각만 남긴다). 토큰 원문·App Key·Secret 은 남기지 않는다."""
     key = _token_key(profile, config)
-    now = time.monotonic()
     if not force:
         cached = _TOKEN_CACHE.get(key)
-        if cached and cached[0] > now:
+        if cached and cached[0] > time.monotonic():
             return cached[1]
-    token_data = client.issue_token()
-    token = str(token_data["token"])
-    ttl = _token_ttl_seconds(token_data)
-    if ttl > 0:
-        _TOKEN_CACHE[key] = (now + ttl, token)
-    else:
-        # 이미 만료됐거나 여유분도 안 남았다 — 캐시하지 않는다.
-        _TOKEN_CACHE.pop(key, None)
-    return token
+    with _TOKEN_LOCK:
+        now = time.monotonic()
+        if not force:
+            cached = _TOKEN_CACHE.get(key)          # 잠금을 기다리는 동안 다른 스레드가 발급했을 수 있다
+            if cached and cached[0] > now:
+                return cached[1]
+        previous = _LAST_TOKEN.get(key)
+        event: dict[str, Any] = {"profile": profile, "kind": "force" if force else "normal",
+                                 "reason": reason, "requested_at": time.time()}
+        try:
+            token_data = client.issue_token()
+        except Exception as exc:
+            event.update(ok=False, responded_at=time.time(), error_type=type(exc).__name__,
+                         http_status=getattr(exc, "http_status", None),
+                         return_code=getattr(exc, "return_code", None))
+            _record_token_event(event)
+            raise
+        token = str(token_data["token"])
+        ttl = _token_ttl_seconds(token_data)
+        responded = time.time()
+        if ttl > 0:
+            _TOKEN_CACHE[key] = (time.monotonic() + ttl, token)
+        else:
+            # 이미 만료됐거나 여유분도 안 남았다 — 캐시하지 않는다.
+            _TOKEN_CACHE.pop(key, None)
+        _LAST_TOKEN[key] = token
+        expires_raw = str(token_data.get("expires_dt") or "").strip() or None
+        remaining = ttl + _TOKEN_EXPIRY_MARGIN_SECONDS if expires_raw and ttl > 0 else None
+        event.update(ok=True, responded_at=responded, expires_dt=expires_raw,
+                     cache_until=(responded + ttl) if ttl > 0 else None,
+                     remaining_sec=round(remaining, 1) if remaining is not None else None,
+                     cached=ttl > 0, same_as_previous=None if previous is None else token == previous)
+        _record_token_event(event)
+        return token
+
+
+def _record_token_event(event: dict[str, Any]) -> None:
+    _TOKEN_EVENTS.append(dict(event))
+    level = logging.INFO if event.get("ok") else logging.WARNING
+    _log.log(level, "[키움 토큰] %s", json.dumps(event, ensure_ascii=False, default=str))
+
+
+def drain_token_events() -> list[dict[str, Any]]:
+    """쌓인 토큰 발급 기록을 꺼낸다 (꺼낸 기록은 지운다)."""
+    out = []
+    while True:
+        try:
+            out.append(_TOKEN_EVENTS.popleft())
+        except IndexError:
+            return out
+
+
+def peek_token(profile: str, config: KiwoomConfig) -> str | None:
+    """발급 없이 캐시의 유효 토큰만 돌려준다 (다른 경로가 이미 갱신했는지 확인용)."""
+    cached = _TOKEN_CACHE.get(_token_key(profile, config))
+    return cached[1] if cached and cached[0] > time.monotonic() else None
 
 
 def _is_invalid_token_error(exc: KiwoomError) -> bool:

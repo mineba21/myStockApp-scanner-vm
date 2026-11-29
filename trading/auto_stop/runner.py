@@ -90,7 +90,7 @@ def live_reader(*, allow_orders=False):
     from web.kiwoom_holdings import _get_token
     config = KiwoomConfig.from_profile(S.ACCOUNT_PROFILE)
     client = KiwoomReadOnlyClient(config)
-    token = _get_token(S.ACCOUNT_PROFILE, config, client)
+    token = _get_token(S.ACCOUNT_PROFILE, config, client, reason="auto_stop_tick")
     return LiveStopSellBroker(config, client=client, token=token, allow_orders=allow_orders)
 
 

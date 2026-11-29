@@ -57,6 +57,7 @@ class Engine:
         self.notifier = notifier
         self._brokers = {}
         self._broker_errors = {}
+        self._auth = None                        # 인증 오류 복구 (tick 마다 새로, 장애 상태는 저널 runtime 에 유지)
         self.summary = {}
         self._tick_started = None
 
@@ -71,6 +72,7 @@ class Engine:
         if mode not in self._brokers:
             try:
                 self._brokers[mode] = self.broker_factory(mode)
+                self._attach_auth(self._brokers[mode])
             except Exception as exc:
                 try:
                     exc.broker_init = True      # 분류용 표시 (quote_health: SYSTEM 'broker_init')
@@ -79,6 +81,34 @@ class Engine:
                 self._broker_errors[mode] = exc
                 raise
         return self._brokers[mode]
+
+    def _new_auth(self):
+        from trading.auto_stop.auth_recovery import AuthRecovery
+        return AuthRecovery(self.store, self.now, profile=S.ACCOUNT_PROFILE, cooldown_sec=self.settings.auth_cooldown_sec,
+                            stat=lambda metric, key: self._stat(metric, key),
+                            stat_max=lambda metric, key, value: self.store.stat_max(
+                                self._day(), self.settings.mode, metric, value, key))
+
+    def _attach_auth(self, broker):
+        """같은 인증 프로필(account1)을 쓰는 모든 모드의 브로커가 tick 하나에서 같은 복구 상태를 공유한다
+        (LIVE·SHADOW 를 함께 조회해도 강제 재발급은 tick 당 1회)."""
+        if self._auth is None:
+            self._auth = self._new_auth()
+        attach = getattr(broker, "attach_auth", None)
+        if attach:
+            attach(self._auth)
+
+    def _persist_token_events(self):
+        """프로세스 토큰 발급 기록(web.kiwoom_holdings._get_token)을 저널 runtime·일별 통계로 옮긴다 (토큰 원문 없음)."""
+        from web.kiwoom_holdings import drain_token_events
+        events = drain_token_events()
+        if not events:
+            return
+        now = self.now()
+        kept = list(self.store.runtime_get("auth_token_events") or []) + events
+        self.store.runtime_set("auth_token_events", kept[-50:], now)
+        for e in events:
+            self._stat("token_issue", f"{e.get('kind')}:{'ok' if e.get('ok') else 'fail'}")
 
     def _renew(self):
         self.store.renew_lease(self.owner, self.now(), self.settings.lease_sec)
@@ -441,6 +471,9 @@ class Engine:
         now = self.now()
         self._tick_started = now
         self.summary = {"status": "OK", "mode": self.settings.mode, "sent": 0, "cancels": 0, "triggers": 0}
+        self._auth = self._new_auth()             # tick 당 강제 재발급 1회 한도는 이 객체 단위
+        for broker in self._brokers.values():
+            self._attach_auth(broker)
         if not self.store.acquire_lease(self.owner, now, self.settings.lease_sec):
             self.summary["status"] = "LEASE_BUSY"
             return self.summary
@@ -562,6 +595,10 @@ class Engine:
                 self._collect_http(broker)
             except Exception:
                 log.warning("[자동손절] HTTP 집계 실패", exc_info=True)
+        try:
+            self._persist_token_events()
+        except Exception:
+            log.warning("[자동손절] 토큰 발급 기록 저장 실패", exc_info=True)
         self.store.runtime_set("heartbeat_at", self.now(), self.now())
         self._flush_alerts()
         self.store.release_lease(self.owner, self.now())
@@ -924,6 +961,8 @@ class Engine:
         if isinstance(diag, dict) and diag.get("ticker") == pos["ticker"]:
             meta.update(attempts=diag.get("attempts"), retries=diag.get("retries"),
                         http_429_in_call=diag.get("http_429"))
+            if diag.get("auth"):
+                meta["auth"] = diag["auth"]           # 인증 오류 후 재발급·재시도 여부 (성공·실패 모두)
         if err is not None:
             err = {**meta, **err}
         return q, err, meta
@@ -961,6 +1000,9 @@ class Engine:
             if holdings is None or fresh["state"] not in ("ACTIVE", "EXITING"):
                 return None, "급변 시 잔고 확인 실패 또는 분할·병합 의심", None
             q = q2
+        if (meta.get("auth") or {}).get("recovered"):
+            # 인증 오류 → 재발급 → 재시도로 얻은 유효 시세: 슬롯은 기존 정의대로 정상이지만 오류 없던 성공과 따로 센다.
+            self._pstat(f"auth_recovered_{purpose}", pos)
         self.store.runtime_set("last_quote_ok_at", self.now(), self.now())
         return q, None, None
 
