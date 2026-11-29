@@ -42,8 +42,10 @@ class HttpMeter:
     """한 세션의 실제 HTTP 전송 시도 집계와 읽기 조회 시간 예산.
 
     - 전송 직전에 api-id(토큰 발급은 'token')별로 센다: 실패·timeout·429 로 끝난 요청도 포함, 캐시 사용은 제외.
-    - deadline 이 걸려 있으면(읽기 조회 중) 요청 timeout 을 '남은 예산'으로 낮춘다. 예산이 넉넉하면 설정값(기본 15초)
-      그대로다. 주문·취소 요청은 읽기 조회 밖에서 보내므로 영향이 없다.
+    - deadline 이 걸려 있으면(읽기 조회 중) 남은 예산이 MIN_HTTP_TIMEOUT_SEC 보다 짧을 때 요청을 보내지 않고
+      ReadBudgetExhausted(not_sent) 를 낸다. 보낼 때는 요청 timeout 을 '남은 예산'으로 낮춘다 (예산이 넉넉하면 설정값
+      기본 15초 그대로). requests timeout 은 연결·읽기 단위라 응답이 조금씩 늦게 오면 전체 시간 상한은 아니다.
+      주문·취소 요청은 읽기 조회 밖에서 보내므로 영향이 없다.
     runner.live_reader 가 토큰 발급 전에 붙이므로 최초 발급 요청도 센다."""
 
     def __init__(self, session, clock=time.time):
@@ -52,10 +54,16 @@ class HttpMeter:
 
         def metered_post(*a, **k):
             api = str((k.get("headers") or {}).get("api-id") or "token")[:16]
-            self.requests[api] = self.requests.get(api, 0) + 1
-            if self.deadline is not None and isinstance(k.get("timeout"), (int, float)):
+            if self.deadline is not None:
                 left = self.deadline - self.clock()
-                k["timeout"] = max(MIN_HTTP_TIMEOUT_SEC, min(float(k["timeout"]), left))
+                if left < MIN_HTTP_TIMEOUT_SEC:
+                    # 남은 예산이 요청 1건보다 짧다: 보내지도 세지도 않는다 (연속조회 페이지·백오프 뒤 재요청·발급 포함)
+                    err = ReadBudgetExhausted("조회 시간 예산 소진: 요청을 보내지 않았습니다.")
+                    err.not_sent = True
+                    raise err
+                if isinstance(k.get("timeout"), (int, float)):
+                    k["timeout"] = min(float(k["timeout"]), left)
+            self.requests[api] = self.requests.get(api, 0) + 1
             response = post(*a, **k)
             # 예외로 끝나는 호출(429 재시도 소진 등)의 429 도 응답 단계에서 센다.
             if getattr(response, "status_code", None) == 429:
@@ -133,6 +141,7 @@ class LiveStopSellBroker:
         self._auth = None                # AuthRecovery (엔진이 tick 마다 붙인다). 없으면 인증 오류 복구 없이 기존 동작
         self.last_auth = None            # 직전 읽기 호출의 인증 복구 결과 {where, recovered}
         self.read_budget_sec = None      # 읽기 조회 하나의 시간 예산 (엔진이 설정, None 이면 예산 없음)
+        self.quote_retry_429 = True      # False: 시세 429 를 조회 안에서 기다리지 않고 바로 실패 (일반 감시·회복 조회)
         self.last_quote_diag = None
         self.sleep = time.sleep
         self.clock = clock
@@ -143,7 +152,9 @@ class LiveStopSellBroker:
             self.token, self.token_gen = str(token), token_gen
         else:
             self.token, self.token_gen = str(self.client.issue_token()["token"]), None
-        self.evidence = evidence or ExecutionEvidence(self.client, self.token, account="account1")
+        # 주문내역·상태 조회의 429 백오프(sleeper)도 조회 시간 예산 안에서만 기다린다 (자동 손절 전용 인스턴스)
+        self.evidence = evidence or ExecutionEvidence(self.client, self.token, account="account1",
+                                                      sleeper=self._budget_sleep)
         self.orders = (orders or KiwoomOrderClient(config, self.client.session)) if allow_orders else None
 
     @property
@@ -166,6 +177,9 @@ class LiveStopSellBroker:
     def pop_http(self) -> dict:
         meter = getattr(self, "_meter", None)
         return meter.pop() if meter is not None else {}
+
+    def set_quote_retry_429(self, enabled):
+        self.quote_retry_429 = bool(enabled)
 
     # ── 읽기 조회 시간 예산 ──────────────────────────────────────
     def configure_reads(self, budget_sec):
@@ -200,6 +214,11 @@ class LiveStopSellBroker:
             meter = getattr(self, "_meter", None)
             if meter is not None:
                 meter.deadline = None
+
+    def _budget_sleep(self, delay):
+        if not self._budget_allows(delay):
+            raise ReadBudgetExhausted("조회 시간 예산 소진 (429 재시도 중단)")
+        getattr(self, "sleep", time.sleep)(delay)
 
     def _read_retry(self, operation):
         """429 만 2/4/8초 백오프 재시도 (기존 정책). 예산이 있으면 남은 예산 안에서만 기다리고 다시 보낸다."""
@@ -298,7 +317,7 @@ class LiveStopSellBroker:
 
     def _quote_once(self, ticker, exchange, diag) -> Quote:
         raw, last = None, None
-        for delay in (0, 2, 4, 8):
+        for delay in ((0, 2, 4, 8) if getattr(self, "quote_retry_429", True) else (0,)):
             if delay:
                 if not self._budget_allows(delay):
                     # 다음 재시도를 기다리면 예산을 넘는다: 이 종목은 여기서 실패로 기록하고 다음 감시 기회를 남긴다
@@ -435,6 +454,11 @@ class ShadowBroker:
         attach = getattr(self.reader, "attach_auth", None)       # 조회 전용 reader 의 토큰만 갱신 (주문 클라이언트 없음)
         if attach:
             attach(recovery)
+
+    def set_quote_retry_429(self, enabled):
+        fn = getattr(self.reader, "set_quote_retry_429", None)
+        if fn:
+            fn(enabled)
 
     def configure_reads(self, budget_sec):
         configure = getattr(self.reader, "configure_reads", None)

@@ -203,10 +203,18 @@ class AuthRecovery:
         st["forced"] = int(st.get("forced") or 0) + 1
         self._stat("token_force", kind)
         reason = f"auth_error:{kind}:{info.get('return_code') or info.get('http_status')}"
+        lock_timeout = None if budget_left is None else max(0.0, budget_left - MIN_RECOVERY_BUDGET_SEC / 2)
         try:
             entry = get_token_entry(self.profile, broker.config, broker.client, force=True, reason=reason,
-                                    stale_gen=used_gen)
+                                    stale_gen=used_gen, lock_timeout=lock_timeout)
         except Exception as e:
+            if getattr(e, "not_sent", False):
+                # 잠금 대기·조회 예산 때문에 발급 요청을 보내지 않았다: 발급 실패가 아니다 (cooldown 없음)
+                self.forced_this_tick = False
+                st["forced"] = max(0, int(st.get("forced") or 0) - 1)
+                self._stat("auth_skip_budget", kind)
+                self._save()
+                return None
             self.issue_failed(target, e, forced=True)
             return None
         if not entry.issued:
@@ -265,6 +273,38 @@ class AuthRecovery:
             self._recovered(target, now)
         else:
             self._save()
+
+    def prune(self, active_targets):
+        """더 이상 조회·대조하지 않는 대상(관리 종료 종목의 시세, 끝난 주문의 상태 조회)을 실패 목록에서 뺀다.
+        실제 복구가 아니라 '관측 종료'다: 복구 통계를 올리지 않고 cooldown 도 풀지 않으며 장애 이력은 남긴다.
+        남은 실패 대상이 없으면 장애를 '관측 종료'로 닫는다 (인증 정상 확인으로 기록하지 않는다)."""
+        st = self._load()
+        failing = st.get("failing")
+        if not st.get("open") or not isinstance(failing, dict):
+            return
+        ended = [t for t in failing if _kind(t) in ("quote", "orders", "status") and t not in active_targets]
+        if not ended:
+            return
+        now = self.clock()
+        history = list(st.get("ended_targets") or [])
+        for t in ended:
+            failing.pop(t, None)
+            history.append({"target": t, "ended_at": now})
+            self._stat("auth_observation_ended", _kind(t))
+        st["ended_targets"] = history[-FAILING_KEEP:]
+        self._event("observation_ended", targets=ended, remaining=sorted(failing)[:10])
+        if failing:
+            self._save()
+            return
+        first = float(st.get("first_error_at") or now)
+        incident = {"first_error_at": first, "closed_at": now, "observed_sec": round(now - first, 3),
+                    "closed_by": "observation_ended", "verified": False, "ended_targets": ended,
+                    "errors": st.get("errors"), "forced": st.get("forced"), "cooldown_skips": st.get("cooldown_skips"),
+                    "first_error": st.get("first_error"), "last_issue_error": st.get("last_issue_error")}
+        self._state = {"open": False, "first_error_at": first, "recovered_at": None, "last_result": "observation_ended",
+                       "cooldown_until": st.get("cooldown_until") or 0, "failing": {},
+                       "ended_targets": st["ended_targets"], "last_incident": incident}
+        self._save()
 
     def _recovered(self, where, now):
         st = self._state

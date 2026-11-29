@@ -16,6 +16,8 @@ import trading.kiwoom_readonly as kr
 import web.kiwoom_holdings as kh
 from tests.auto_stop_fakes import Harness, ts
 from tests.test_auto_stop_review4 import SHADOW_ENV
+from trading.auto_stop import brokers as B
+from trading.auto_stop import quote_health as QH
 from trading.auto_stop import runner
 from trading.auto_stop.us_calendar import NEW_YORK
 from trading.kiwoom_readonly import TOKEN_PATH, KiwoomConfig, KiwoomError, KiwoomReadOnlyClient
@@ -163,7 +165,8 @@ def quote_times(h, ticker):
 
 # ═════════════════════ STEP 4: Codex 92초 반례 ═════════════════════
 def test_codex_92s_first_ticker_does_not_starve_second(tmp_path, monkeypatch):
-    """첫 종목 429×3 → 401 → 재발급 → 429×4, HTTP 1회 8초. 수정 전: 92초 → lease 90초 만료 → 두 번째 종목 0회."""
+    """첫 종목 429×3 → 401 → 재발급 → 429×4, HTTP 1회 8초. 수정 전: 92초 → lease 90초 만료 → 두 번째 종목 0회.
+    일반 감시는 429 를 조회 안에서 기다리지 않는다 (다음 tick 에 재시도): 첫 종목 1회, 두 번째 종목 정상 감시."""
     h = sim_harness(tmp_path, monkeypatch)
     h.sim.cost["usa20101"] = 8.0
     h.sim.queue("usa20101", "CINF", 429, 429, 429, 401, 429, 429, 429, 429)
@@ -172,11 +175,24 @@ def test_codex_92s_first_ticker_does_not_starve_second(tmp_path, monkeypatch):
     assert h.sim.count("usa20101", "EVRG") >= 1                      # 두 번째 정상 종목 감시
     assert stat(h, "quote_ok").get("EVRG") == 1
     cinf = quote_times(h, "CINF")
-    assert cinf[-1] - T0 <= h.st.read_budget_sec                     # 첫 종목의 마지막 요청은 예산 안에서 시작
-    assert len(cinf) <= 3
+    assert len(cinf) == 1 and quote_times(h, "EVRG")[0] - T0 == 8.0  # 429 백오프 sleep 없음
     rec = (h.store.runtime_get("quote_errors_recent") or [])[-1]
-    assert rec["ticker"] == "CINF" and rec.get("budget_exhausted") is True
-    assert rec["duration_sec"] <= h.st.read_budget_sec + 0.001
+    assert rec["ticker"] == "CINF" and rec["category"] == "rate_limit" and rec["attempts"] == 1
+
+
+def test_codex_92s_order_purpose_quote_stays_within_budget(tmp_path, monkeypatch):
+    """주문 직전 필수 시세는 기존 2/4/8초 백오프를 유지하되 조회 예산(20초) 안에서만: 92초 → 18초."""
+    h = sim_harness(tmp_path, monkeypatch, tickers=("CINF",))
+    run(h, 1)
+    b = h.made[-1]
+    h.sim.cost["usa20101"] = 8.0
+    h.sim.queue("usa20101", "CINF", 429, 429, 429, 401, 429, 429, 429, 429)
+    start, before = h.clock(), h.sim.count("usa20101", "CINF")
+    b.set_quote_retry_429(True)
+    with pytest.raises(B.QuoteUnavailable) as e:
+        b.quote("CINF", "ND")
+    assert h.clock() - start == 18.0 and h.sim.count("usa20101", "CINF") - before == 2
+    assert e.value.info["budget_exhausted"] is True and e.value.info["category"] == "rate_limit"
 
 
 # ═════════════════════ STEP 1: 토큰 발급 실패 대응 ═════════════════════
@@ -219,7 +235,7 @@ def test_retry_failure_after_reissue_keeps_cooldown(tmp_path, monkeypatch, retry
     h = sim_harness(tmp_path, monkeypatch, tickers=("CINF",))
     run(h, 2)
     h.sim.valid.clear()
-    h.sim.queue("usa20101", "CINF", "8005", *({"500": [500], "timeout": ["timeout"], "429": [429] * 4}[retry]))
+    h.sim.queue("usa20101", "CINF", "8005", *({"500": [500], "timeout": ["timeout"], "429": [429]}[retry]))
     run(h, 1)                                                       # 60초 슬롯: 8005 → 재발급 → 재조회 실패
     st = auth_state(h)
     assert h.sim.count("token") == 2 and st["open"] is True and st["last_result"] == "unverified"
@@ -441,13 +457,16 @@ def test_repeated_failures_do_not_exclude_healthy_tickers(tmp_path, monkeypatch)
 
 
 def test_query_budget_exceeded_recorded(tmp_path, monkeypatch):
+    """시간 예산 소진은 원인(429)과 함께 기록된다 (주문 직전 시세 경로: 백오프 유지)."""
     h = sim_harness(tmp_path, monkeypatch, tickers=("CINF",))
+    run(h, 1)
+    b = h.made[-1]
     h.sim.cost["usa20101"] = 9.0
     h.sim.queue("usa20101", "CINF", 429, 429, 429, 429)
-    run(h, 1)
-    rec = (h.store.runtime_get("quote_errors_recent") or [])[-1]
-    assert rec["budget_exhausted"] is True and rec["category"] == "rate_limit"
-    assert stat(h, "read_budget_exhausted").get("quote") == 1
+    with pytest.raises(B.QuoteUnavailable) as e:
+        b.quote("CINF", "ND")
+    info = QH.classify(e.value)
+    assert info["budget_exhausted"] is True and info["category"] == "rate_limit" and info["attempts"] == 2
 
 
 def test_lease_lost_mid_query_keeps_http_stats_and_no_writes(tmp_path, monkeypatch):

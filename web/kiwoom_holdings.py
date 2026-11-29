@@ -247,22 +247,24 @@ class TokenIssueSkipped(KiwoomError):
     """발급하지 않음: 잠금 대기 중 다른 호출의 발급이 실패했거나(peer_failed), 호출자가 발급을 막았다(deferred)."""
 
 
+class TokenStr(str):
+    """토큰 문자열 + 그 토큰의 발급 세대(gen). 기존 호출부는 문자열로 그대로 쓰고, 인증 오류를 처리하는 호출부는
+    요청에 실제로 쓴 토큰의 세대(token.gen)를 stale_gen 으로 넘긴다 (나중에 캐시를 다시 읽어 추정하지 않는다)."""
+    __slots__ = ("gen",)
+
+    def __new__(cls, value, gen=None):
+        obj = super().__new__(cls, value)
+        obj.gen = gen
+        return obj
+
+
 def _cached_entry(key: str, now: float) -> TokenEntry | None:
+    # 캐시 항목 하나(만료, 토큰, 세대)를 한 번에 읽는다: 토큰과 세대가 서로 다른 발급에서 오지 않는다.
     cached = _TOKEN_CACHE.get(key)
     if cached and cached[0] > now:
-        return TokenEntry(cached[1], _TOKEN_GEN.get(key, 0), False)
+        gen = cached[2] if len(cached) > 2 else _TOKEN_GEN.get(key, 0)
+        return TokenEntry(cached[1], gen, False)
     return None
-
-
-def token_generation(profile: str, config: KiwoomConfig, token: str | None = None) -> int | None:
-    """캐시에 있는 유효 토큰의 세대 (token 을 주면 그 문자열일 때만). 확인할 수 없으면 None. 예외를 내지 않는다."""
-    try:
-        entry = _cached_entry(_token_key(profile, config), time.monotonic())
-    except Exception:
-        return None
-    if entry is None or (token is not None and entry.token != token):
-        return None
-    return entry.gen
 
 
 def _get_token(
@@ -274,8 +276,9 @@ def _get_token(
     reason: str | None = None,
     stale_gen: int | None = None,
 ) -> str:
-    """프로필별 토큰 문자열 (기존 호출부 호환). 규칙은 get_token_entry."""
-    return get_token_entry(profile, config, client, force=force, reason=reason, stale_gen=stale_gen).token
+    """프로필별 토큰 문자열 (기존 호출부 호환, 발급 세대 .gen 포함). 규칙은 get_token_entry."""
+    entry = get_token_entry(profile, config, client, force=force, reason=reason, stale_gen=stale_gen)
+    return TokenStr(entry.token, entry.gen)
 
 
 def get_token_entry(
@@ -287,11 +290,14 @@ def get_token_entry(
     reason: str | None = None,
     stale_gen: int | None = None,
     gate: Callable[[], None] | None = None,
+    lock_timeout: float | None = None,
 ) -> TokenEntry:
     """프로필별 토큰. 캐시가 유효하면 그대로, 아니면(또는 force) 발급한다.
 
     - stale_gen: 인증 오류를 받은 요청이 쓴 토큰의 세대. force 여도 캐시 세대가 이미 다르면 발급하지 않는다.
     - gate: 실제 HTTP 발급 직전에만 부른다 (예외를 내면 발급하지 않음). 자동 손절의 발급 실패 cooldown 용.
+    - lock_timeout: 발급 잠금 대기 상한(초). 넘기면 발급하지 않고 TokenIssueSkipped(not_sent) (자동 손절 조회 예산).
+    - 클라이언트가 요청을 보내지 않았다고 표시한 예외(not_sent: 조회 예산 소진)는 발급 시도로 기록하지 않는다.
     발급할 때마다 기록을 남긴다: 프로필, 일반/강제, 요청 사유, 요청·응답 시각, 응답 expires_dt, 실제 만료 시각
     (expires_dt 해석 가능할 때만), 캐시 재사용 예정 시각, 남은 유효 시간(실제 만료 시각을 알 때만), 직전 토큰과 같은지
     (메모리 비교 boolean), 세대, 실패 시 HTTP 상태·업무 응답 코드. 토큰 원문·App Key·Secret 은 남기지 않는다."""
@@ -301,68 +307,83 @@ def get_token_entry(
         hit = _cached_entry(key, time.monotonic())
         if hit is not None:
             return hit
-    with _TOKEN_LOCK:
-        now = time.monotonic()
-        hit = _cached_entry(key, now)
-        if _TOKEN_ATTEMPTS.get(key, 0) != attempts_seen:
-            # 잠금을 기다리는 동안 다른 호출이 발급을 시도했다
-            last = _TOKEN_LAST_ATTEMPT.get(key) or {}
-            if last.get("ok") and hit is not None:
-                return hit
-            if not last.get("ok"):
-                err = TokenIssueSkipped(f"OAuth 토큰 발급 생략: 같은 프로필의 직전 발급이 실패했습니다 ({last.get('error_type')})")
-                for k, v in (("kind", "token_skip"), ("http_status", last.get("http_status")),
-                             ("return_code", last.get("return_code")), ("token_issue", True),
-                             ("peer_failed", True), ("token_requested_at", last.get("requested_at"))):
-                    setattr(err, k, v)
-                raise err
-        if hit is not None and (not force or (stale_gen is not None and hit.gen != stale_gen)):
-            return hit                                # 유효 캐시 (force: 다른 경로가 이미 새 세대로 갱신)
-        if gate is not None:
-            gate()
-        previous = _LAST_TOKEN.get(key)
-        requested = time.time()
-        event: dict[str, Any] = {"profile": profile, "kind": "force" if force else "normal",
-                                 "reason": reason, "requested_at": requested}
-        try:
-            token_data = client.issue_token()
-        except Exception as exc:
-            info = {"error_type": type(exc).__name__, "http_status": getattr(exc, "http_status", None),
-                    "return_code": getattr(exc, "return_code", None)}
-            _TOKEN_LAST_ATTEMPT[key] = {"ok": False, "requested_at": requested, **info}
-            _TOKEN_ATTEMPTS[key] = _TOKEN_ATTEMPTS.get(key, 0) + 1    # 끝난 시도만 센다 (대기자가 결과를 본다)
-            event.update(ok=False, responded_at=time.time(), **info)
-            _record_token_event(event)
-            try:
-                exc.token_issue = True                # 분류용 (자동 손절 인증 장애 기록·cooldown)
-                exc.token_requested_at = requested
-            except Exception:
-                pass
-            raise
-        token = str(token_data["token"])
-        ttl = _token_ttl_seconds(token_data)
-        expires_at = _token_expiry(token_data)
-        responded = time.time()
-        gen = _TOKEN_GEN.get(key, 0) + 1
-        _TOKEN_GEN[key] = gen
-        _TOKEN_LAST_ATTEMPT[key] = {"ok": True, "requested_at": requested}
-        _TOKEN_ATTEMPTS[key] = _TOKEN_ATTEMPTS.get(key, 0) + 1
-        if ttl > 0:
-            _TOKEN_CACHE[key] = (time.monotonic() + ttl, token)
-        else:
-            # 이미 만료됐거나 여유분도 안 남았다 — 캐시하지 않는다.
-            _TOKEN_CACHE.pop(key, None)
-        _LAST_TOKEN[key] = token
-        expires_raw = str(token_data.get("expires_dt") or "").strip() or None
-        remaining = (expires_at - datetime.now(timezone.utc)).total_seconds() if expires_at else None
-        event.update(ok=True, responded_at=responded, gen=gen, expires_dt=expires_raw,
-                     expiry_known=expires_at is not None,
-                     token_expires_at=expires_at.timestamp() if expires_at else None,
-                     cache_until=(responded + ttl) if ttl > 0 else None,
-                     remaining_sec=round(remaining, 1) if remaining is not None else None,
-                     cached=ttl > 0, same_as_previous=None if previous is None else token == previous)
+    lock = _TOKEN_LOCK
+    if not lock.acquire(timeout=max(0.0, lock_timeout) if lock_timeout is not None else -1):
+        err = TokenIssueSkipped("OAuth 토큰 발급 생략: 발급 잠금 대기가 조회 시간 예산을 넘었습니다.")
+        err.kind, err.token_issue, err.not_sent = "token_skip", True, True
+        raise err
+    try:
+        return _issue_locked(key, profile, config, client, force=force, reason=reason, stale_gen=stale_gen,
+                             gate=gate, attempts_seen=attempts_seen)
+    finally:
+        lock.release()
+
+
+def _issue_locked(key, profile, config, client, *, force, reason, stale_gen, gate, attempts_seen) -> TokenEntry:
+    """발급 잠금 안에서: 대기 중 다른 호출의 발급 결과 재사용 → 세대 비교 → gate → 실제 발급."""
+    now = time.monotonic()
+    hit = _cached_entry(key, now)
+    if _TOKEN_ATTEMPTS.get(key, 0) != attempts_seen:
+        # 잠금을 기다리는 동안 다른 호출이 발급을 시도했다
+        last = _TOKEN_LAST_ATTEMPT.get(key) or {}
+        if last.get("ok") and hit is not None:
+            return hit
+        if not last.get("ok"):
+            err = TokenIssueSkipped(f"OAuth 토큰 발급 생략: 같은 프로필의 직전 발급이 실패했습니다 ({last.get('error_type')})")
+            for k, v in (("kind", "token_skip"), ("http_status", last.get("http_status")),
+                         ("return_code", last.get("return_code")), ("token_issue", True),
+                         ("peer_failed", True), ("token_requested_at", last.get("requested_at"))):
+                setattr(err, k, v)
+            raise err
+    if hit is not None and (not force or (stale_gen is not None and hit.gen != stale_gen)):
+        return hit                                # 유효 캐시 (force: 다른 경로가 이미 새 세대로 갱신)
+    if gate is not None:
+        gate()
+    previous = _LAST_TOKEN.get(key)
+    requested = time.time()
+    event: dict[str, Any] = {"profile": profile, "kind": "force" if force else "normal",
+                             "reason": reason, "requested_at": requested}
+    try:
+        token_data = client.issue_token()
+    except Exception as exc:
+        if getattr(exc, "not_sent", False):
+            raise                                 # 요청을 보내지 않았다 (조회 예산): 발급 시도·실패로 기록하지 않는다
+        info = {"error_type": type(exc).__name__, "http_status": getattr(exc, "http_status", None),
+                "return_code": getattr(exc, "return_code", None)}
+        _TOKEN_LAST_ATTEMPT[key] = {"ok": False, "requested_at": requested, **info}
+        _TOKEN_ATTEMPTS[key] = _TOKEN_ATTEMPTS.get(key, 0) + 1    # 끝난 시도만 센다 (대기자가 결과를 본다)
+        event.update(ok=False, responded_at=time.time(), **info)
         _record_token_event(event)
-        return TokenEntry(token, gen, True)
+        try:
+            exc.token_issue = True                # 분류용 (자동 손절 인증 장애 기록·cooldown)
+            exc.token_requested_at = requested
+        except Exception:
+            pass
+        raise
+    token = str(token_data["token"])
+    ttl = _token_ttl_seconds(token_data)
+    expires_at = _token_expiry(token_data)
+    responded = time.time()
+    gen = _TOKEN_GEN.get(key, 0) + 1
+    _TOKEN_GEN[key] = gen
+    _TOKEN_LAST_ATTEMPT[key] = {"ok": True, "requested_at": requested}
+    _TOKEN_ATTEMPTS[key] = _TOKEN_ATTEMPTS.get(key, 0) + 1
+    if ttl > 0:
+        _TOKEN_CACHE[key] = (time.monotonic() + ttl, token, gen)
+    else:
+        # 이미 만료됐거나 여유분도 안 남았다 — 캐시하지 않는다.
+        _TOKEN_CACHE.pop(key, None)
+    _LAST_TOKEN[key] = token
+    expires_raw = str(token_data.get("expires_dt") or "").strip() or None
+    remaining = (expires_at - datetime.now(timezone.utc)).total_seconds() if expires_at else None
+    event.update(ok=True, responded_at=responded, gen=gen, expires_dt=expires_raw,
+                 expiry_known=expires_at is not None,
+                 token_expires_at=expires_at.timestamp() if expires_at else None,
+                 cache_until=(responded + ttl) if ttl > 0 else None,
+                 remaining_sec=round(remaining, 1) if remaining is not None else None,
+                 cached=ttl > 0, same_as_previous=None if previous is None else token == previous)
+    _record_token_event(event)
+    return TokenEntry(token, gen, True)
 
 
 def _record_token_event(event: dict[str, Any]) -> None:
@@ -570,7 +591,7 @@ def _load_kiwoom_portfolio(
                 }
 
             token_now = _get_token(profile, config, client)
-            used_gen = token_generation(profile, config, token_now)
+            used_gen = getattr(token_now, "gen", None)       # 이 요청이 실제로 쓴 토큰의 세대 (캐시 재조회 아님)
             try:
                 fetched = _fetch(token_now)
             except KiwoomError as exc:

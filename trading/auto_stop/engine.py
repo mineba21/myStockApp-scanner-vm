@@ -43,6 +43,9 @@ def new_owner() -> str:
     return f"{socket.gethostname()}:{os.getpid()}:{uuid.uuid4().hex[:8]}"
 
 
+RECOVERY_QUOTA_PER_TICK = 1      # 정상 종목이 있는 동안 반복 장애 종목의 tick 당 회복 조회 수
+
+
 class Engine:
     def __init__(self, store, broker_factory, *, settings=None, clock=time.time, owner=None,
                  notifier=None, settings_loader=S.Settings.from_env, schema_block=None):
@@ -71,11 +74,12 @@ class Engine:
             raise self._broker_errors[mode]
         if mode not in self._brokers:
             from trading.auto_stop.auth_recovery import ISSUE_TARGET
-            from trading.auto_stop.runner import ISSUE_GATE
+            from trading.auto_stop.runner import ISSUE_BUDGET, ISSUE_GATE
             if self._auth is None:
                 self._auth = self._new_auth()
-            # 최초 발급(캐시에 유효 토큰이 없을 때)도 강제 재발급과 같은 실패 cooldown 을 따른다.
+            # 최초 발급(캐시에 유효 토큰이 없을 때)도 강제 재발급과 같은 실패 cooldown·조회 시간 예산을 따른다.
             gate_token = ISSUE_GATE.set(self._auth.issue_gate())
+            budget_token = ISSUE_BUDGET.set((self.clock, self.now() + self.read_budget()))
             try:
                 self._brokers[mode] = self.broker_factory(mode)
                 self._attach_auth(self._brokers[mode])
@@ -87,12 +91,15 @@ class Engine:
                 for api, count in (getattr(exc, "http_counts", None) or {}).items():
                     if count:
                         self._stat("http_requests", str(api), count)     # 실패한 최초 발급도 실제 HTTP 요청
-                if getattr(exc, "token_issue", False) and not getattr(exc, "deferred", False):
+                if getattr(exc, "not_sent", False):
+                    self._stat("auth_skip_budget", "token_issue")       # 예산 때문에 발급 요청을 보내지 않음
+                elif getattr(exc, "token_issue", False) and not getattr(exc, "deferred", False):
                     self._auth.issue_failed(ISSUE_TARGET, exc)
                 self._broker_errors[mode] = exc
                 raise
             finally:
                 ISSUE_GATE.reset(gate_token)
+                ISSUE_BUDGET.reset(budget_token)
         return self._brokers[mode]
 
     def _new_auth(self):
@@ -133,6 +140,21 @@ class Engine:
             reason = str(e.get("reason") or "")
             source = "auto_stop" if reason.startswith(("auto_stop", "auth_error")) else "other"
             self._stat("token_issue", f"{source}:{e.get('kind')}:{'ok' if e.get('ok') else 'fail'}")
+
+    def _prune_auth_targets(self):
+        """인증 실패 목록에서 더 이상 조회하지 않는 대상을 뺀다 (관측 종료, 복구로 기록하지 않음). 계속 조회하는 대상:
+        감시 중(ACTIVE·EXITING) 종목 시세, 시세 장애 incident 영향 대상, 미해결 주문의 상태·주문내역."""
+        if self._auth is None:
+            return
+        active = {f"quote:{p['ticker']}" for p in self.store.positions(states=("ACTIVE", "EXITING"))}
+        inc = self.store.runtime_get("quote_global_hold") or {}
+        for pid in (inc.get("affected") or {}):
+            row = self.store.position(int(pid))
+            if row is not None:
+                active.add(f"quote:{row['ticker']}")
+        for o in self.store.orders(states=UNRESOLVED):
+            active.update((f"orders:{o['ticker']}", f"status:{o['id']}"))
+        self._auth.prune(active)
 
     def _renew(self):
         self.store.renew_lease(self.owner, self.now(), self.settings.lease_sec)
@@ -513,6 +535,7 @@ class Engine:
             self._recover_stale()
             self._migrate_quote_health()
             self._reconcile_all()
+            self._prune_auth_targets()
             self._guard_manual_resolved()
             self._reconcile_wait_records()
             self._rollover(mc)
@@ -972,8 +995,14 @@ class Engine:
         started = self.now()
         q, err, broker = None, None, None
         self._renew()
+        set_retry = None
         try:
             broker = self._broker(broker_mode or pos["mode"])
+            # 일반 감시·회복 조회·장애 확인은 429 를 한 조회 안에서 기다려 재시도하지 않는다 (다음 tick·예정 시각에 재시도).
+            # 주문 직전·취소 전 필수 시세는 기존 2/4/8초 백오프를 조회 예산 안에서 그대로 쓴다.
+            set_retry = getattr(broker, "set_quote_retry_429", None)
+            if set_retry:
+                set_retry(purpose in ("order", "cancel_check"))
             q = broker.quote(pos["ticker"], pos["exchange"])
         except LeaseLost:
             raise
@@ -981,6 +1010,9 @@ class Engine:
             err = QH.classify(exc)
             if getattr(exc, "broker_init", False):
                 err.update(category="broker_init", scope=QH.SYSTEM)
+        finally:
+            if set_retry:
+                set_retry(True)
         self._renew()                         # lease 를 잃었으면 여기서 멈춘다 (이후 쓰기 없음)
         if broker is not None:
             self._collect_http(broker)
@@ -1171,9 +1203,13 @@ class Engine:
             health.setdefault(str(p["id"]), QH.new_record(self.now(), p))
         quote_hold = self.store.runtime_get("quote_global_hold")
         affected = set((quote_hold or {}).get("affected", {}).keys())
-        rnd = {"attempts": 0, "system": 0, "errors": 0, "new_ok": [], "skipped": {}, "probed": set()}
+        rnd = {"attempts": 0, "system": 0, "errors": 0, "new_ok": [], "skipped": {}, "probed": set(),
+               "recovery_used": 0, "rl_streak": [], "rate_limited": False}
         budget_end = (self._tick_started or self.now()) + 1.5 * self.settings.tick_sec
-        ordered = sorted(positions, key=lambda p: health[str(p["id"])].get("next_due_at") or 0)
+        # 정상 감시 가능 종목을 먼저, 장애(연속 실패) 종목의 회복 조회를 뒤에 둔다. 장애 종목은 정상 종목이 있는 동안
+        # tick 당 RECOVERY_QUOTA_PER_TICK 회만 조회한다 (가장 오래전에 시도한 종목부터 순환).
+        healthy_exist = any(self._watch_healthy(p, health[str(p["id"])], hold) for p in positions)
+        ordered = sorted(positions, key=lambda p: self._watch_rank(p, health[str(p["id"])], hold))
 
         def skipped(pid, status):
             rnd["skipped"][status] = rnd["skipped"].get(status, 0) + 1
@@ -1208,12 +1244,32 @@ class Engine:
                     skipped(pos["id"], status)
                 continue
             if now > budget_end:
-                self._stat("slot_deferred", ticker)     # 다음 tick 에 가장 먼저 (예정 시각 순)
+                self._stat("slot_deferred", ticker)     # 다음 tick 에 같은 묶음 안에서 가장 먼저
                 self._pstat("deferred", pos)
                 rec["last_observation"] = "skipped_budget"
+                rec["deferred_at"] = now
                 skipped(pos["id"], "skipped_budget")
                 self._health_save(mode, health)
                 continue
+            if rnd["rate_limited"]:
+                # 서로 다른 종목이 연달아 429: 공통 호출 제한으로 보고 이 tick 의 남은 시세 조회를 멈춘다 (다음 tick 우선)
+                self._stat("slot_rate_limit_deferred", ticker)
+                rec["last_observation"] = "skipped_rate_limit"
+                rec["deferred_at"] = now
+                skipped(pos["id"], "skipped_rate_limit")
+                self._health_save(mode, health)
+                continue
+            persistent = self._watch_persistent_fault(rec)
+            if persistent and healthy_exist and not self._watch_healthy(pos, rec, hold):
+                if rnd["recovery_used"] >= RECOVERY_QUOTA_PER_TICK:
+                    self._stat("recovery_quota_deferred", ticker)
+                    rec["last_observation"] = "skipped_recovery_quota"
+                    skipped(pos["id"], "skipped_recovery_quota")
+                    self._health_save(mode, health)
+                    continue
+                rnd["recovery_used"] += 1
+            rec["last_tried_at"] = now
+            rec.pop("deferred_at", None)
             purpose = "watch" if (rec["state"] == QH.OK and not hold and pos["state"] == "ACTIVE") else "recovery"
             flags = rec.setdefault("slot_flags", {})
             attempts = flags.setdefault("attempts", {})
@@ -1234,6 +1290,13 @@ class Engine:
                 self._review_position(pos, problem)
                 continue
             if err:
+                if err.get("category") == "rate_limit":
+                    rnd["rl_streak"].append(ticker)
+                    if len(set(rnd["rl_streak"])) >= 2:
+                        rnd["rate_limited"] = True
+                        self._stat("rate_limit_tick_stop")
+                else:
+                    rnd["rl_streak"] = []
                 transition = self._quote_failed(pos, rec, purpose, err)
                 if purpose == "watch":
                     rec.setdefault("slot_flags", {})["fail"] = "invalid" if err.get("validation") else "watch_fail"
@@ -1250,6 +1313,7 @@ class Engine:
                 if not hold and self.store.runtime_get("quote_global_hold"):
                     hold = ["quote_system"]           # 이 tick 도중 전체 보류 진입: 남은 종목도 트리거 없이 관측만
                 continue
+            rnd["rl_streak"] = []
             result = self._quote_ok(pos, rec, purpose, q)
             key = [pos["id"], q.as_of]
             if quote_hold and key not in (quote_hold.get("seen") or []) and key not in rnd["new_ok"]:
@@ -1303,6 +1367,26 @@ class Engine:
                 self._incident_probe(row, mc, rnd, budget_end)
         self._evaluate_quote_hold(quote_hold, rnd)
 
+    @staticmethod
+    def _watch_healthy(pos, rec, hold) -> bool:
+        """일반 감시를 바로 할 수 있는 종목: ACTIVE·일시중지 아님·전체 보류 없음·종목 정상·직전 조회 실패 없음."""
+        return (pos["state"] == "ACTIVE" and not pos["auto_paused"] and not hold and rec.get("state") == QH.OK
+                and not int(rec.get("consecutive_errors") or 0))
+
+    @staticmethod
+    def _watch_persistent_fault(rec) -> bool:
+        """반복 장애 종목 (장애 상태이거나 2회 이상 연속 실패). 첫 실패는 기존 정책대로 다음 tick 에 1회 다시 본다."""
+        return rec.get("state") != QH.OK or int(rec.get("consecutive_errors") or 0) >= 2
+
+    def _watch_rank(self, pos, rec, hold):
+        """처리 순서. 정상 종목: 직전 tick 에 예산으로 밀린 종목 → 예정 시각 → 마지막 성공이 오래된 순.
+        실패 종목: 첫 실패 → 반복 장애, 같은 묶음은 마지막 시도가 오래된 순 (순환)."""
+        due = rec.get("next_due_at") or 0
+        if self._watch_healthy(pos, rec, hold):
+            return (0, 0 if rec.get("deferred_at") else 1, due, rec.get("last_ok_at") or 0, pos["id"])
+        return (1, 1 if self._watch_persistent_fault(rec) else 0, 0 if rec.get("deferred_at") else 1,
+                rec.get("last_tried_at") or 0, due, pos["id"])
+
     def _incident_probe(self, pos, mc, rnd, budget_end, *, health=None, rec=None):
         """incident 영향 대상의 읽기 전용 회복 조회 (트리거·주문 없음). 일반 감시와 같은 시세 검증(validate_detail:
         종목·거래소·가격·당일 정규장·개장 이후·120초)을 쓴다. 관리가 끝난 포지션은 거래 판단에 쓰이지 않으므로
@@ -1312,6 +1396,10 @@ class Engine:
         # 증거를 다 모은 대상도 incident 가 끝날 때까지 계속 조회한다: 공통 경로의 정상 라운드 근거가 되고,
         # 다시 실패하면 그 대상은 처음부터 재검증된다.
         if a is None or str(pos["id"]) in rnd["probed"]:
+            return
+        if rnd.get("rate_limited"):
+            rnd["skipped"]["skipped_rate_limit"] = rnd["skipped"].get("skipped_rate_limit", 0) + 1
+            self._incident_status(pos["id"], "skipped_rate_limit")
             return
         now, interval = self.now(), self.settings.price_interval_sec
         if not QH.is_due(a, now):

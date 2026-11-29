@@ -42,10 +42,8 @@ def load_snapshot():
         except KiwoomError as exc:
             if not _is_invalid_token_error(exc):
                 raise
-            # 실패한 토큰의 세대를 넘겨, 다른 기능이 이미 갱신했으면 다시 발급하지 않는다.
-            from web.kiwoom_holdings import token_generation
-            report = fetch(_get_token(profile, config, client, force=True,
-                                      stale_gen=token_generation(profile, config, token)))
+            # 실패한 요청이 실제로 쓴 토큰의 세대를 넘겨, 다른 기능이 이미 갱신했으면 다시 발급하지 않는다.
+            report = fetch(_get_token(profile, config, client, force=True, stale_gen=getattr(token, "gen", None)))
         if report.get('complete') is not True or not isinstance(report.get('holdings'), list):
             raise ValueError('broker snapshot holdings missing')
         mapper = map_kiwoom_overseas_holding if market == 'US' else map_kiwoom_holding
