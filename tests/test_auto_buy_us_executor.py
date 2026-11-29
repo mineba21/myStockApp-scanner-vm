@@ -87,3 +87,8 @@ def test_shadow_observe():
     ob = ex.observe(order("SELL", created_quote_as_of=T), q(T + 60, "10.20"))
     assert (ob.state, ob.basis) == ("FILLED", "CUR_V1:price>=limit")
     assert ex.observe(order(), None).state == "WORKING"
+
+
+def test_shadow_cancel_returns_broker_ref():
+    r = ShadowExecutor().cancel({"broker_ref": "Vabc123def456"})
+    assert r.status == "ACCEPTED" and r.ref == "Vabc123def456"

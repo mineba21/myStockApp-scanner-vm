@@ -40,7 +40,7 @@ class ShadowExecutor:
         return Observation("FILLED", price, "CUR_V1:price<=limit" if buy else "CUR_V1:price>=limit")
 
     def cancel(self, order: dict) -> SubmitResult:
-        return SubmitResult("ACCEPTED", order.get("broker_order_ref"), None)
+        return SubmitResult("ACCEPTED", order.get("broker_ref"), None)
 
 
 class LiveExecutor:
