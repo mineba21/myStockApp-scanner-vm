@@ -353,7 +353,7 @@ def test_cutoff_trigger_carries_to_next_session(env):
     assert [(s["kind"], s["state"]) for s in sells] == [("CARRY_OVER", "WORKING")]
 
 
-def test_sell_reprice_and_carry_over_limit(env):
+def test_sell_reprice_after_replace_interval(env):
     env.plan_monday(("AAA",))
     prices = {"v": D(100)}
     env.market.set_price("AAA", lambda t: prices["v"])
@@ -411,6 +411,92 @@ def test_token_invalid_forces_next_build(env):
     env.tick(at(TUE, 9, 33), eng)
     env.tick(at(TUE, 9, 35), eng)
     assert forced == [False, True, False]
+
+
+# ── 이전 세션 BUY 격리 (F1) ──────────────────────────────────────────
+def _fail_end_buy(monkeypatch, flag):
+    from trading.auto_buy_us import engine as eng_mod
+    real = eng_mod.ledger.end_buy
+    def maybe(*a, **k):
+        if flag["on"]:
+            raise ValueError("injected close failure")
+        return real(*a, **k)
+    monkeypatch.setattr(eng_mod.ledger, "end_buy", maybe)
+
+
+def test_stale_working_buy_not_filled_next_session(env, monkeypatch):
+    env.plan_monday(("AAA",))
+    env.market.set_price("AAA", 105)
+    env.tick(at(TUE, 9, 31))
+    assert {o["state"] for o in env.orders()} == {"WORKING"}
+    flag = {"on": True}
+    _fail_end_buy(monkeypatch, flag)
+    env.tick(at(TUE, 16, 1))
+    assert {o["state"] for o in env.orders()} == {"WORKING"}         # 마감 만료 실패
+    env.market.set_price("AAA", 100)                                 # 지정가 이하 시세
+    env.tick(at(WED, 9, 31))
+    assert {o["state"] for o in env.orders()} == {"WORKING"}
+    assert env.q("SELECT * FROM abu_fills") == []
+    flag["on"] = False
+    env.tick(at(WED, 9, 32))
+    assert {o["state"] for o in env.orders()} <= {"EXPIRED", "EXPIRED_UNOBSERVED"}
+    assert env.q("SELECT * FROM abu_fills") == []
+
+
+def test_stale_planned_buy_not_started_next_session(env, monkeypatch):
+    env.plan_monday(("AAA",))
+    flag = {"on": True}
+    _fail_end_buy(monkeypatch, flag)
+    env.tick(at(TUE, 16, 1))
+    env.market.set_price("AAA", 100)
+    env.tick(at(WED, 9, 31))
+    assert {o["state"] for o in env.orders()} == {"PLANNED"}
+    flag["on"] = False
+    env.tick(at(WED, 9, 32))
+    assert {o["state"] for o in env.orders()} == {"NOT_STARTED"}
+
+
+# ── 계획 단계 오류·lease (F2, F3) ─────────────────────────────────────
+def test_save_plans_integrity_error_is_recorded_and_tick_finishes(env, monkeypatch):
+    import sqlite3
+    from trading.auto_buy_us import engine as eng_mod
+    env.scan(MON, ["AAA"])
+    env.market.exchanges["AAA"] = "NAS"
+    def boom(*a, **k):
+        raise sqlite3.IntegrityError("injected")
+    monkeypatch.setattr(eng_mod.ledger, "save_plans", boom)
+    out = env.tick(at(MON, 17))
+    assert out["status"] == "OK"                      # 오류는 URGENT 이벤트로 남기고 tick 은 정상 종료
+    ev = env.events("LEDGER_ERROR")
+    assert ev and ev[0]["level"] == "URGENT" and "save_plans" in ev[0]["details_json"]
+    with env.store.read() as db:
+        assert Store.get_runtime(db, "heartbeat") == pytest.approx(at(MON, 17))
+        assert Store.get_runtime(db, "lease") is None
+    assert any(sev == "URGENT" for sev, _ in env.notes)
+
+
+def test_unexpected_exception_records_tick_error_and_releases_lease(env, monkeypatch):
+    env.engine._after_close = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("bug"))
+    out = env.tick(at(MON, 17))
+    assert out["status"] == "ERROR"
+    ev = env.events("TICK_ERROR")
+    assert ev and ev[0]["level"] == "URGENT"
+    with env.store.read() as db:
+        assert Store.get_runtime(db, "heartbeat") is not None and Store.get_runtime(db, "lease") is None
+
+
+def test_lease_lost_during_exchange_resolution_writes_nothing(env):
+    env.scan(MON, ["AAA", "BBB"])
+    env.market.exchanges.update({"AAA": "NAS", "BBB": "NAS"})
+    def steal(kind, ticker):
+        if kind == "resolve":
+            with env.store.tx() as db:
+                Store.set_runtime(db, "lease", {"owner": "X", "until": env.clock() + 1000})
+    env.market.hook = steal
+    assert env.tick(at(MON, 17))["status"] == "LEASE_LOST"
+    with env.store.read() as db:
+        assert Store.get_runtime(db, "exchanges") is None
+    assert env.q("SELECT * FROM abu_decisions") == []
 
 
 # ── 장애 격리 ────────────────────────────────────────────────────────

@@ -80,14 +80,20 @@ class Engine:
         except LeaseLost:
             lost = True
             out["status"] = "LEASE_LOST"
+        except Exception as exc:
+            log.error("[자동매수 SHADOW] tick 예기치 않은 오류", exc_info=True)
+            out["status"] = "ERROR"
+            try:
+                with self.store.tx() as db:
+                    Store.event(db, "URGENT", "TICK_ERROR", self.clock(), error=f"{type(exc).__name__}: {exc}")
+            except Exception:
+                log.error("[자동매수 SHADOW] TICK_ERROR 기록 실패", exc_info=True)
         out["calls"] = self.budget.calls_this_tick
         out["actions"] = dict(self.actions)
         if not lost:
             try:
                 self._finish()
-            except LeaseLost:
-                out["status"] = "LEASE_LOST"
-            else:
+            finally:
                 self.store.release_lease(self.owner)
         return out
 
@@ -100,6 +106,7 @@ class Engine:
             errors = Store.get_runtime(db, RT_ERRORS) or 0
         held = errors >= s.max_consecutive_errors
         last = self._last_closed_session(now)
+        self._expire_due(now)
         if last is not None:
             self._close_session(last, now)
         if clk.is_open:
@@ -196,25 +203,19 @@ class Engine:
         s = self.settings
         return next_session(day, extra_closed=s.extra_closed_dates, extra_early=s.extra_early_close_dates)
 
-    # ── 세션 마감 처리 (DB 전용) ──────────────────────────────────
-    def _close_session(self, sess, now):
-        day = sess.day.isoformat()
+    # ── 만료 처리 (DB 전용) ───────────────────────────────────────
+    def _expire_due(self, now):
+        """expires_at 이 지난 BUY 를 종료한다. closed_day 와 무관하게 매 tick 실행하며 실패한 쓰기는 같은 tick 에 재시도하지 않는다."""
         s = self.settings
         with self.store.read() as db:
-            if Store.get_runtime(db, RT_CLOSED) == day:
-                return
-            buys = [dict(r) for r in db.execute(
-                "SELECT * FROM abu_orders WHERE side='BUY' AND state IN ('PLANNED','WORKING') AND session_day<=? "
-                "ORDER BY id", (day,))]
-            sell_days = [r[0] for r in db.execute(
-                "SELECT DISTINCT session_day FROM abu_orders WHERE side='SELL' AND state='WORKING' "
-                "AND session_day<=? ORDER BY session_day", (day,))]
-            has_sleeves = db.execute("SELECT 1 FROM abu_sleeves LIMIT 1").fetchone() is not None
-        for o in buys:
+            due = [dict(r) for r in db.execute(
+                "SELECT * FROM abu_orders WHERE side='BUY' AND state IN ('PLANNED','WORKING') "
+                "AND expires_at IS NOT NULL AND expires_at<=? ORDER BY id", (now,))]
+        for o in due:
             try:
                 with self.store.tx() as db:
                     with self._guard(db, "session_close", order_id=o["id"], ticker=o["ticker"]):
-                        close_ts = o["expires_at"] or sess.close_ts
+                        close_ts = o["expires_at"]
                         if o["state"] == "WORKING":
                             valid = [r[0] for r in db.execute(
                                 "SELECT received_at FROM abu_quotes WHERE ticker=? AND valid=1 "
@@ -230,6 +231,18 @@ class Engine:
                 raise
             except Exception as exc:
                 self._note_error("session_close_tx", {"order_id": o["id"]}, exc)
+
+    # ── 세션 마감 처리 (DB 전용) ──────────────────────────────────
+    def _close_session(self, sess, now):
+        day = sess.day.isoformat()
+        s = self.settings
+        with self.store.read() as db:
+            if Store.get_runtime(db, RT_CLOSED) == day:
+                return
+            sell_days = [r[0] for r in db.execute(
+                "SELECT DISTINCT session_day FROM abu_orders WHERE side='SELL' AND state='WORKING' "
+                "AND session_day<=? ORDER BY session_day", (day,))]
+            has_sleeves = db.execute("SELECT 1 FROM abu_sleeves LIMIT 1").fetchone() is not None
         for d in sell_days:
             try:
                 with self.store.tx() as db:
@@ -296,8 +309,12 @@ class Engine:
             if market is None:
                 return
             fresh = self._call(market.account_snapshot)
-            with self.store.tx() as db:
-                ledger.record_account_snapshot(db, fresh)
+            try:
+                with self.store.tx() as db:
+                    ledger.record_account_snapshot(db, fresh)
+            except Exception as exc:
+                self._note_error("record_account_snapshot", {}, exc)
+                return
             snap, sleeves = self._snapshot_row(last)
         if not sleeves:
             ok = False
@@ -308,6 +325,9 @@ class Engine:
                     ok = True
                 except ValueError:
                     ok = False
+                except Exception as exc:
+                    self._note_error("init_sleeves", {}, exc)
+                    return
             if not ok:
                 with self.store.tx() as db:
                     if Store.get_runtime(db, RT_PENDING_DAY) != pday:
@@ -329,9 +349,10 @@ class Engine:
             try:
                 for t in missing:
                     exchanges[t] = self._call(market.resolve_exchange, t)
-            finally:
-                with self.store.tx() as db:
-                    Store.set_runtime(db, RT_EXCHANGES, exchanges)
+            except (BudgetExhausted, RateLimited):
+                self._save_exchanges(exchanges)      # 진행분 보존 (LeaseLost 는 쓰기 없이 전파)
+                raise
+            self._save_exchanges(exchanges)
         all_plans = []
         with self.store.read() as db:
             for name in STRATEGIES:
@@ -339,10 +360,18 @@ class Engine:
                 plans = plan_entries(signals, name, state, held, exchanges, pday)
                 all_plans.extend(plans)
         live_block = self._live_block(all_plans, snap)
-        with self.store.tx() as db:
-            ledger.save_plans(db, all_plans, now, live_block, expires_at=nxt.close_ts)
-            Store.set_runtime(db, RT_EXCHANGES, {t: e for t, e in exchanges.items() if e is not None})
+        try:
+            with self.store.tx() as db:
+                ledger.save_plans(db, all_plans, now, live_block, expires_at=nxt.close_ts)
+                Store.set_runtime(db, RT_EXCHANGES, {t: e for t, e in exchanges.items() if e is not None})
+        except Exception as exc:
+            self._note_error("save_plans", {"session_day": pday}, exc)
+            return
         self.actions["plans_saved"] += sum(1 for p in all_plans if p.verdict == "PLANNED")
+
+    def _save_exchanges(self, exchanges: dict):
+        with self.store.tx() as db:
+            Store.set_runtime(db, RT_EXCHANGES, exchanges)
 
     @staticmethod
     def _live_block(plans, snap) -> dict:
@@ -394,9 +423,10 @@ class Engine:
             for sql, args in (
                 ("SELECT ticker, exchange FROM abu_orders WHERE side='SELL' AND state='WORKING' ORDER BY id", ()),
                 ("SELECT ticker, exchange FROM abu_positions WHERE state IN ('OPEN','EXITING') ORDER BY id", ()),
-                ("SELECT ticker, exchange FROM abu_orders WHERE side='BUY' AND state='WORKING' ORDER BY id", ()),
+                ("SELECT ticker, exchange FROM abu_orders WHERE side='BUY' AND state='WORKING' AND session_day=? "
+                 "AND expires_at>? ORDER BY id", (today, now)),
                 ("SELECT ticker, exchange FROM abu_orders WHERE side='BUY' AND state='PLANNED' AND session_day=? "
-                 "ORDER BY id", (today,))):
+                 "AND expires_at>? ORDER BY id", (today, now))):
                 rows.extend((r["ticker"], r["exchange"]) for r in db.execute(sql, args))
             seen, watch = set(), []
             for ticker, ex in rows:
@@ -488,9 +518,10 @@ class Engine:
         sell_open = {o["position_id"] for o in orders if o["side"] == "SELL"}
         confirms: list = []
 
+        today = clk.session.day.isoformat()
         for o in orders:
-            if o["side"] != "BUY":
-                continue
+            if o["side"] != "BUY" or o["session_day"] != today or not (o["expires_at"] or 0) > now:
+                continue            # 이전 세션 BUY 는 만료 처리 몫이다 (다음 세션 시세로 시작·체결 금지)
             with self._guard(db, "buy", order_id=o["id"], ticker=ticker):
                 if o["state"] == "PLANNED":
                     if held:
