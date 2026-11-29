@@ -6,6 +6,7 @@
 """
 from __future__ import annotations
 
+import json
 import logging
 import time
 from collections import Counter
@@ -648,10 +649,14 @@ class Engine:
         with self.store.read() as db:
             rows = [dict(r) for r in db.execute(
                 "SELECT id, level, kind, details_json FROM abu_system_events "
-                "WHERE notified=0 AND level IN ('WARN','URGENT') ORDER BY id LIMIT ?", (NOTIFY_BATCH,))]
+                "WHERE notified=0 AND (level IN ('WARN','URGENT') OR kind='DAILY_REPORT') ORDER BY id LIMIT ?",
+                (NOTIFY_BATCH,))]
         for r in rows:
             try:
-                sent = self.notifier(r["level"], f"{r['kind']} {r['details_json'] or ''}".strip())
+                text = f"{r['kind']} {r['details_json'] or ''}".strip()
+                if r["kind"] == "DAILY_REPORT":
+                    text = json.loads(r["details_json"] or "{}").get("text") or text
+                sent = self.notifier(r["level"], text)
             except Exception:
                 log.warning("[자동매수 SHADOW] 알림 전송 실패", exc_info=True)
                 continue

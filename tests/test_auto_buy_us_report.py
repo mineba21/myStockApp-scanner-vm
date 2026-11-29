@@ -1,0 +1,182 @@
+"""자동매수 SHADOW 성과·운영 보고 (Task 12): 불완전·미관측 데이터를 정상 결과로 내지 않는다."""
+import json
+from datetime import date, datetime
+from decimal import Decimal
+
+import pytest
+
+from tests.auto_buy_us_fakes import ny_ts
+from trading.auto_buy_us import ledger, report
+from trading.auto_buy_us.market import AccountSnapshot
+from trading.auto_buy_us.schema import upgrade_journal
+from trading.auto_buy_us.store import Store
+
+DAY = "2026-11-24"
+NOW = ny_ts(2026, 11, 24, 17, 0)
+PRICED = ny_ts(2026, 11, 24, 15, 59)
+STALE = ny_ts(2026, 11, 23, 15, 59)
+
+
+@pytest.fixture
+def store(tmp_path):
+    p = str(tmp_path / "j.sqlite")
+    upgrade_journal(p, allow_create=True)
+    s = Store(p)
+    with s.tx() as db:
+        ledger.init_sleeves(db, AccountSnapshot(at=1.0, net_asset_usd=Decimal("50000"),
+                                                orderable_cash_usd=Decimal("1000"), holdings_count=0,
+                                                complete=True, reason=None), 1.0)
+    return s
+
+
+def pos(db, strategy="B00", ticker="AAA", qty=10, entry="100", stop="90", last=None, last_at=None,
+        state="OPEN", exit_price=None, opened_day="2026-11-23", closed_at=None):
+    db.execute("INSERT INTO abu_positions(strategy,ticker,exchange,qty,entry_price,initial_stop,state,opened_at,"
+               "opened_day,closed_at,exit_price,last_valid_price,last_valid_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+               (strategy, ticker, "NAS", qty, entry, stop, state, 1.0, opened_day, closed_at, exit_price, last,
+                last_at))
+
+
+def buy(db, state, ticker="AAA", strategy="B00", day=DAY):
+    db.execute("INSERT INTO abu_orders(strategy,side,kind,ticker,exchange,qty,limit_price,state,executor,created_at,"
+               "session_day) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+               (strategy, "BUY", "ENTRY", ticker, "NAS", 1, "10", state, "SHADOW", 1.0, day))
+
+
+def perf(db, strategy, day, equity, status="COMPLETE"):
+    db.execute("INSERT INTO abu_daily_perf(strategy,day,equity,cash,open_value,unpriced,entries,closed,status,"
+               "created_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
+               (strategy, day, equity, "0", "0", 0 if status == "COMPLETE" else 1, 0, 0, status, 1.0))
+
+
+def test_unpriced_day_incomplete(store):
+    with store.tx() as db:
+        pos(db, ticker="OLD", last="120", last_at=STALE)        # 전일 시세
+        pos(db, ticker="NEW", last="110", last_at=PRICED)
+        rows = report.close_day(db, DAY, NOW)
+    b00 = next(r for r in rows if r["strategy"] == "B00")
+    assert b00["status"] == "INCOMPLETE" and b00["unpriced"] == 1
+    assert Decimal(b00["open_value"]) == Decimal("1100.00")     # 전일 포지션은 0 도 entry 도 아님
+    assert Decimal(b00["equity"]) == Decimal(b00["cash"]) + Decimal("1100.00")
+    other = next(r for r in rows if r["strategy"] == "B01")
+    assert other["status"] == "COMPLETE" and other["unpriced"] == 0 and other["entries"] == 0
+
+
+def test_close_day_idempotent(store):
+    with store.tx() as db:
+        pos(db, last="110", last_at=PRICED)
+        first = report.close_day(db, DAY, NOW)
+    with store.tx() as db:
+        db.execute("UPDATE abu_positions SET last_valid_price='999', last_valid_at=?", (PRICED,))
+        again = report.close_day(db, DAY, NOW + 5)
+        n = db.execute("SELECT COUNT(*) FROM abu_daily_perf").fetchone()[0]
+    assert n == 3 and again == first
+
+
+def test_mdd_excludes_incomplete_flagged(store):
+    with store.tx() as db:
+        for d, eq, st in (("2026-11-20", "100", "COMPLETE"), ("2026-11-23", "120", "COMPLETE"),
+                          ("2026-11-24", "60", "INCOMPLETE"), ("2026-11-25", "90", "COMPLETE")):
+            perf(db, "B00", d, eq, st)
+    with store.read() as db:
+        m = report.metrics(db, "B00")
+    assert m["mdd"] == pytest.approx(0.25) and m["mdd_status"] == "INCOMPLETE_DAYS:1"
+    assert m["cum_return"] == pytest.approx((90 - 15000) / 15000)
+    with store.read() as db:
+        assert report.metrics(db, "B01")["cum_return"] is None
+
+
+def test_avg_r_split(store):
+    with store.tx() as db:
+        pos(db, ticker="CLS", entry="100", stop="90", state="CLOSED", exit_price="90", closed_at=PRICED)
+        pos(db, ticker="OPN", entry="100", stop="90", last="120", last_at=PRICED)
+        pos(db, ticker="UNP", entry="100", stop="90")                       # 시세 없음 → 제외
+    with store.read() as db:
+        m = report.metrics(db, "B00")
+    assert m["avg_r_closed"] == pytest.approx(-1.0)
+    assert m["avg_r_incl_open"] == pytest.approx(0.5) and m["avg_r_unpriced_excluded"] == 1
+    assert m["entries"] == 3 and m["closed"] == 1
+    assert m["pf_closed"] == 0.0                                             # 손실만 있으면 PF 0
+
+
+def test_fill_rate_excludes_unobserved(store):
+    with store.tx() as db:
+        for st, t in (("FILLED", "A"), ("EXPIRED", "B"), ("EXPIRED_UNOBSERVED", "C"), ("NOT_STARTED", "D")):
+            buy(db, st, t)
+    with store.read() as db:
+        m = report.metrics(db, "B00")
+    assert m["fill_rate"] == 0.5 and m["unobserved"] == 2 and m["observation_gap_rate"] == 0.5
+    with store.read() as db:
+        assert report.metrics(db, "B01")["fill_rate"] is None
+
+
+def test_entries_40_and_no_live_approval(store):
+    with store.tx() as db:
+        for i in range(40):
+            pos(db, ticker=f"T{i}", state="CLOSED", exit_price="100", closed_at=PRICED)
+        perf(db, "B00", "2026-11-20", "1")
+        for i in range(5):
+            perf(db, "B00", f"2026-12-{i + 1:02d}", "1", "INCOMPLETE")
+    with store.read() as db:
+        m = report.milestones(db, "B00")
+    assert m == {"trading_days": 6, "reached": [5], "entries_40": True, "verdict": "NOT_RECOMMENDED",
+                 "b01": "NEED_MORE_DATA", "live_approval": False}
+
+
+def test_report_flags_incomplete_first_line(store):
+    with store.tx() as db:
+        pos(db, ticker="OLD", last="120", last_at=STALE)
+        report.close_day(db, DAY, NOW)
+    with store.read() as db:
+        text = report.daily_report(db, DAY)
+    assert text.splitlines()[0] == "⚠ 미완료 데이터 포함"
+    for sec in ("감시", "주문", "포지션", "API", "오류", "B00", "B01", "NOT_RECOMMENDED"):
+        assert sec in text
+
+
+def test_report_flags_unobserved_buy_and_clean_has_no_flag(store):
+    with store.tx() as db:
+        report.close_day(db, DAY, NOW)
+    with store.read() as db:
+        assert not report.daily_report(db, DAY).startswith("⚠")
+    with store.tx() as db:
+        buy(db, "NOT_STARTED")
+    with store.read() as db:
+        assert report.daily_report(db, DAY).startswith("⚠ 미완료 데이터 포함")
+
+
+def test_session_reporter_writes_rows_and_one_event(store):
+    with store.tx() as db:
+        report.session_reporter(db, DAY, NOW)
+    with store.read() as db:
+        assert db.execute("SELECT COUNT(*) FROM abu_daily_perf").fetchone()[0] == 3
+        ev = db.execute("SELECT level, notified, details_json FROM abu_system_events WHERE kind='DAILY_REPORT'"
+                        ).fetchall()
+    assert len(ev) == 1 and ev[0]["level"] == "INFO" and ev[0]["notified"] == 0
+    d = json.loads(ev[0]["details_json"])
+    assert d["day"] == DAY and "B00" in d["text"]
+
+
+def test_engine_notify_sends_daily_report_once(tmp_path):
+    from tests.test_auto_buy_us_engine import Env
+    env = Env(tmp_path)
+    with env.store.tx() as db:
+        Store.event(db, "INFO", "DAILY_REPORT", 1.0, day=DAY, text="보고 본문")
+        Store.event(db, "INFO", "OTHER_INFO", 1.0)
+    env.engine._notify()
+    env.engine._notify()
+    assert env.notes == [("INFO", "보고 본문")]
+    with env.store.read() as db:
+        assert db.execute("SELECT notified FROM abu_system_events WHERE kind='OTHER_INFO'").fetchone()[0] == 0
+
+
+def test_runner_surfaces_mode_block(monkeypatch):
+    from trading.auto_buy_us import runner
+    monkeypatch.setenv("AUTO_BUY_US_RT_MODE", "LIVE")
+    sent = []
+    monkeypatch.setattr(runner, "notifier", lambda sev, text: sent.append((sev, text)) or True)
+    runner._SCHEMA_NOTICES.clear()
+    r = runner.auto_buy_us_tick()
+    assert r["status"] == "OFF" and "LIVE" in r["reason"]
+    runner.auto_buy_us_tick()
+    assert len(sent) == 1 and sent[0][0] == "WARN"

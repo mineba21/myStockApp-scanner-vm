@@ -8,6 +8,7 @@ import threading
 import time
 import uuid
 
+from trading.auto_buy_us import report
 from trading.auto_buy_us.engine import Engine
 from trading.auto_buy_us.limiter import CallBudget
 from trading.auto_buy_us.market import build_market_data
@@ -63,6 +64,9 @@ def auto_buy_us_tick() -> dict:
         return {"status": "BUSY"}
     try:
         settings = Settings.from_env()
+        if settings.mode_block:
+            _schema_notice("mode_block", "WARN", settings.mode_block)
+            return {"status": "OFF", "reason": settings.mode_block}
         if settings.mode != "SHADOW":
             return {"status": "OFF"}
         if not settings.journal_path:
@@ -77,7 +81,7 @@ def auto_buy_us_tick() -> dict:
         return Engine(Store(settings.journal_path),
                       lambda budget, force: build_market_data(settings, budget, force_token=force),
                       settings, session_factory=SessionLocal, budget=_budget(settings), owner=_OWNER,
-                      notifier=notifier, reporter=None).tick()
+                      notifier=notifier, reporter=report.session_reporter).tick()
     except Exception:
         log.error("%stick 실패", PREFIX, exc_info=True)
         return {"status": "ERROR"}
