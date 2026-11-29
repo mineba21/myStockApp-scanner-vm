@@ -49,19 +49,23 @@ VM 배포, 저널 Migration 실행, SHADOW 활성화는 **하지 않았고** 각
 ## tick (30초, 뉴욕 시각 기준)
 
 1. 모드 확인. `OFF`/`mode_block`이면 저널을 열지 않고 종료한다 (`mode_block`은 같은 내용을 하루 한 번 경고). 저널 경로 없음은 `NO_JOURNAL`, 스키마 미준비는 `SCHEMA_NOT_READY` (하루 한 번 경고).
-2. lease 획득(`BEGIN IMMEDIATE`). 실패하면 `LEASE_BUSY`. 킬스위치가 켜져 있으면 `KILLED`로 heartbeat만 남긴다.
+2. lease 획득(`BEGIN IMMEDIATE`). 실패하면 `LEASE_BUSY`. 킬스위치가 켜져 있으면 `KILLED`로 heartbeat를 남기고, 키움 호출 없이 DB 만료 처리만 한다 (기한이 지난 PLANNED → `BLOCKED(KILLED)`, WORKING BUY 마감 만료).
 3. 직전 마감 세션이 있으면 미체결 BUY 만료·SELL 이월·일 마감 보고를 처리한다.
-4. 정규장이면 시세 조회 대상(열린 주문 종목 ∪ 보유 종목 ∪ 첫 시세 대기 종목, 중복 제거)을 우선순위 순으로 예산만큼 조회하고, 개장 검사 → 체결 판정 → 손절 판정을 한다. 연속 오류 보류(`ERROR_HOLD`) 중이면 회복 조회 1건만 한다.
+4. 정규장이면 먼저 개장 30분 기한이 지난 PLANNED를 `NOT_STARTED`로 끝낸다(재시작·늦은 tick에도 기한 뒤 시작 없음). 그다음 시세 조회 대상(열린 주문 종목 ∪ 보유 종목(`NEEDS_REVIEW` 포함) ∪ 첫 시세 대기 종목, 중복 제거)을 우선순위 순으로 예산만큼 조회하고, 개장 검사 → 체결 판정 → 손절 판정을 한다. 종목마다 조회 전에 마감 시각을 다시 확인해 지났으면 멈춘다. 연속 오류 보류(`ERROR_HOLD`) 중이면 회복 조회 1건만 한다.
 5. 정규장 밖(마감 후)에는 신호 수집, 진입 계획(BUY `PLANNED`), 신규 종목 거래소 확정, 계좌 참고 스냅샷, 가상 자금 초기화(`SLEEVE_INIT_PENDING`이면 재시도)를 한다.
-6. heartbeat, 알림 outbox 전송(`WARN`/`URGENT`/`DAILY_REPORT`), lease 해제.
+6. lease를 다시 확인한다(잃었으면 `LEASE_LOST`로 아래 쓰기와 해제를 모두 건너뛴다). 오류 이벤트 기록, heartbeat, 알림 outbox 전송(`WARN`/`URGENT`/`DAILY_REPORT`), lease 해제.
 
 키움 호출은 모두 트랜잭션 밖에서 하고 결과를 받은 뒤 짧은 트랜잭션에 쓴다. lease는 호출 전후에 갱신하고 상실하면(`LEASE_LOST`) 이후 쓰기를 멈춘다.
+
+- **예외 (LIVE 선행 조건):** 지금은 `executor.submit`/`observe`를 종목별 쓰기 트랜잭션 **안에서** 부른다. `ShadowExecutor`는 브로커를 부르지 않으므로 SHADOW에서는 문제가 없지만, LIVE Executor를 만들기 전에 이 호출을 트랜잭션 밖으로 옮기고 `SENDING`/`UNKNOWN` 같은 중간 상태를 두어야 한다.
 
 ### 항목 단위 오류 격리
 
 - 종목·주문 단위 원장 처리는 SAVEPOINT 안에서 하고, 실패하면 그 항목만 되돌린다.
-- 되돌린 단계마다 `URGENT` `LEDGER_ERROR` 이벤트(`step`, 오류, 컨텍스트)를 남기고 **나머지 항목은 계속 처리한다.** 같은 tick에서 재시도하지 않으며, 같은 오류 알림은 1시간 동안 반복하지 않는다.
-- 예상 밖 tick 오류는 `URGENT` `TICK_ERROR`로 남기고 lease를 해제한다.
+- 되돌린 단계마다 `URGENT` `LEDGER_ERROR` 이벤트(`step`, 오류, 컨텍스트)를 남기고 **나머지 항목은 계속 처리한다.** 같은 tick에서 재시도하지 않는다.
+- 알림 중복 억제 키는 `(step, 오류 종류 + 메시지 앞 200자)`다. 키마다 마지막 기록 시각을 `abu_runtime`의 `error_dedupe`에 두고 1시간(3600초) 안의 같은 키는 다시 기록하지 않는다. 1시간이 지난 키는 정리한다. 같은 step에서 서로 다른 오류가 반복돼도 각각 1시간에 한 번만 알린다.
+- 예상 밖 tick 오류는 `URGENT` `TICK_ERROR`(같은 중복 억제)로 남기고 lease를 해제한다.
+- account1 조회 스위치가 꺼져 있으면(`read_access_block_reason`) 원장 오류가 아니라 `WARN` `READ_BLOCKED`(같은 중복 억제)로 남긴다.
 
 ## 신호·주문 시점 정책
 
@@ -69,25 +73,26 @@ VM 배포, 저널 Migration 실행, SHADOW 활성화는 **하지 않았고** 각
 |---|---|
 | 결정 스캔 | 거래일 D의 `ScanLog(market='US', triggered_by='scheduler', status='DONE')` 중 신호 마감(D 22:00 ET)까지 끝난 첫 스캔. 수동 스캔은 쓰지 않는다 |
 | 신호 행 | 해당 스캔 구간에 저장된 US 행, `strict_filter_passed is True` |
-| 수집 실패 | 수집 전에 다른 US 스캔이 시작됐으면 그날 `MISSED`. 마감까지 결정 스캔이 없으면 `NO_SIGNAL_SCAN`. 둘 다 D+1 신규 매수 없음 |
+| 수집 실패 | 수집 전에 다른 US 스캔이 시작됐으면 그날 `MISSED`. 마감까지 결정 스캔이 없으면 `NO_SIGNAL_SCAN`. 둘 다 D+1 신규 매수 없음. 수집 상태를 기록하는 트랜잭션에서 `WARN` 이벤트(`SIGNAL_DAY_MISSED` / `NO_SIGNAL_SCAN`)를 하루 한 번 남긴다 |
 | 신호 유효기간 | D+1 정규장 1회 |
 | 판단가·지정가 | 판단가 = 스캔 `price`(D 종가). 지정가 = 판단가 × 1.01, 센트 내림 |
-| 수량 | D 저녁 계획 시점에 전략 가상 자금과 판단가로 계산. 체결 시 가상 현금이 모자라면 `BLOCKED` |
+| 수량 | D 저녁 계획 시점에 전략 가상 자금과 판단가로 계산. 주문 시작 직전에 `슬리브 현금 − 같은 전략의 다른 WORKING BUY 예약분(qty×unit_cost(지정가))`이 이 주문의 `qty×unit_cost(지정가)`보다 적으면 `BLOCKED(INSUFFICIENT_CASH)` |
 | 주문 생성 | D+1 개장 후 **첫 유효 시세**(시각 ≥ 개장, 120초 이내) 수신 시. 개장 검사: `price ≤ stop`이면 `SKIPPED_OPEN`(`OPEN_BELOW_STOP`), `(price−stop)/price < 3%`이면 `SKIPPED_OPEN`(`OPEN_R_TOO_SMALL`) |
-| 개장 검사 시세 부재 | 개장 후 30분 안에 유효 시세가 없으면 `NOT_STARTED`(관측 불명) |
+| 개장 검사 시세 부재 | 개장 후 30분 안에 유효 시세가 없으면 `NOT_STARTED`(관측 불명). 이 만료는 시세 조회보다 먼저 돌므로 재시작·늦은 tick이어도 기한 뒤에는 시작하지 않는다 |
 | 체결 근거 | 시세 `as_of`가 주문 생성 시각의 분보다 엄격히 이후이고 수신 시각도 이후인 것만. 주문 생성에 쓴 시세는 체결 근거가 아니다 |
+| 마감 이후 시세 | `as_of` 또는 수신 시각이 그날 정규장 마감 이후이면 `invalid_reason=AFTER_CLOSE`로 기록만 하고 체결·손절·마지막 가격에 쓰지 않는다 (연속 오류로 세지 않음) |
 | 만료 | D+1 정규장 마감(조기폐장 반영). 관측 공백 여부로 `EXPIRED` / `EXPIRED_UNOBSERVED` 구분 |
 | 손절가 | 체결 시 Scanner `stop_loss`를 `initial_stop`으로 고정, 이후 바꾸지 않는다 |
 | 전략 간 중복 | 같은 종목을 여러 전략이 각자 가상 보유할 수 있다. 같은 전략 안에서는 보유 중 종목 재진입 없음 (`HELD`) |
 | 섹터 | 상한 35%. 섹터를 알 수 없으면 매수 계획 차단 (`SECTOR_UNKNOWN`) |
-| Current Heat | 시세 없는 포지션이 있으면 값을 내지 않고 `UNPRICED`. 표시·경고 전용이며 매수를 막지 않는다 |
+| Current Heat | 보고일에 유효 시세가 없는 포지션이 있으면 값을 내지 않고 `UNPRICED`. 표시·경고 전용이며 매수를 막지 않는다 |
 | 최초 통과 판정 | 이전 세션에 Strict 통과 기록이 있으면 `ALREADY_PASSED`. 알 수 없으면 `FIRST_PASS_UNKNOWN` (아래 규칙) |
 
 ### 컨트롤러 판정으로 계획과 달라진 동작
 
 | 항목 | 동작 |
 |---|---|
-| 컷오프 뒤 손절 | 마감 5분 전 컷오프 **이후**에 손절 조건이 충족되면 가상 매도를 내지 않고 포지션을 `EXITING`으로 두며(`STOP_AFTER_CUTOFF` 이벤트), **다음 세션 첫 유효 시세에서 `CARRY_OVER` 가상 매도**를 낸다. S01과 같다 |
+| 컷오프 뒤 손절 | 마감 5분 전 컷오프 **이후**에 손절 조건이 충족되면 가상 매도를 내지 않고 포지션을 `EXITING`으로 두며(`STOP_AFTER_CUTOFF` 이벤트), **다음 세션 첫 유효 시세에서 `CARRY_OVER` 가상 매도**를 낸다. S01과 같다. 이 보류는 `carry_over_count`를 올리지 않으므로, 다음 세션의 `CARRY_OVER` 매도가 다시 1회 이월될 수 있어 실질적으로 최대 2세션까지 이어진다 |
 | 한 스캔의 중복 티커 | 같은 티커 행이 여러 개이면 Strict 통과 행을 남기고 `DUPLICATE_TICKER_ROWS` 경고 이벤트를 남긴다 |
 | 수집 공백과 최초 통과 | 최초 탐지일을 **포함해** 전일까지 중 수집(`CAPTURED`)되지 않은 거래일이 하나라도 있으면(`CAPTURE_GAP`) 최초 통과 여부는 **불명**(`first_strict_pass=NULL`)이다. 수집 시작 이전 탐지(`BEFORE_COLLECTION`), 결정일 이후 탐지(`DETECTED_AFTER_DAY`)도 불명. 불명은 `FIRST_PASS_UNKNOWN`으로 B00·B01 모두 적격에서 제외한다 |
 | 원장 단계 오류 | 위 "항목 단위 오류 격리": `URGENT` `LEDGER_ERROR` 후 계속 |
@@ -99,8 +104,12 @@ VM 배포, 저널 Migration 실행, SHADOW 활성화는 **하지 않았고** 각
 
 ```
 PLANNED ──(첫 유효 시세, 개장 검사 실패)──────────> SKIPPED_OPEN
-PLANNED ──(개장 후 30분 유효 시세 없음)───────────> NOT_STARTED        (관측 불명)
-PLANNED ──(킬스위치·오류 보류·가상 현금 부족)─────> BLOCKED(사유)
+PLANNED ──(개장 후 30분 유효 시세 없음)───────────> NOT_STARTED(NO_VALID_QUOTE_30M)  (관측 불명)
+PLANNED ──(마감까지 남은 PLANNED)─────────────────> NOT_STARTED(NO_VALID_QUOTE)
+PLANNED ──(오류 보류 중 유효 시세)────────────────> BLOCKED(ERROR_HOLD)
+PLANNED ──(킬스위치 중 30분 기한·마감 도래)───────> BLOCKED(KILLED)
+PLANNED ──(개장 검사 통과, 가상 현금 부족)────────> BLOCKED(INSUFFICIENT_CASH)
+PLANNED ──(executor 거부)─────────────────────────> BLOCKED(SUBMIT_<상태>)
 PLANNED ──(첫 유효 시세, 개장 검사 통과)──────────> WORKING            (가상 주문 생성 시각 기록)
 WORKING ──(체결 근거 시세: price ≤ limit)────────> FILLED             (전량, 체결가 = 지정가)
 WORKING ──(마감, 관측 공백 없음)──────────────────> EXPIRED            (정상 미체결)
@@ -120,13 +129,20 @@ EXITING ──(다음 세션 첫 유효 시세)───────────
 SELL WORKING ──(새 시각 유효 시세 ≥ 지정가)────────────> FILLED → CLOSED(STOP)
 SELL WORKING ──(300초 미체결)───────────────────────────> 같은 세션 재가격 (kind=REPLACE, 최대 3회)
 SELL WORKING ──(마감 미체결)────────────────────────────> 다음 세션 이월 1회 → 초과 시 NEEDS_REVIEW
-급변 불일치·재조회 실패·이월 초과 ───────────────────────> NEEDS_REVIEW (가상 매도 중단, 감시 계속)
+급변 불일치·재조회 실패·이월 초과 ───────────────────────> NEEDS_REVIEW (가상 매도 중단, 가격만 감시)
 ```
 
 - 청산 지정가 = 기준가 × (1 − 50bp), 센트 내림 (S01 `quotes.limit_price`).
 - 갭 하락으로 첫 시세가 이미 손절가 아래여도 체결은 다음 새 시세 기준이다. 손절가로 체결됐다고 가정하지 않는다.
 - 재가격은 기존 SELL을 `CANCELLED`(`REPRICE`)로 끝낸 뒤 새 WORKING SELL을 같은 트랜잭션에서 넣는다.
 - 숫자(50bp, 300초, 3회, 이월 1회)는 S01 기본값과 같되 새 시스템 상수이며 S01 env를 읽지 않는다.
+
+### NEEDS_REVIEW 운영 절차
+
+- `NEEDS_REVIEW` 포지션은 감시 우선순위 ②(보유)에 포함된다. 유효 시세를 받으면 `last_valid_price`/`last_valid_at`만 갱신하고 손절 판정·가상 매도는 하지 않는다. 그래서 그 전략의 일 성과는 평가되고(`COMPLETE` 가능) 보고에 계속 나온다.
+- **자동 해소는 없다. 어떤 경로도 이 포지션을 자동으로 청산하지 않는다.** 포지션은 Entry Heat와 섹터 한도를 계속 차지한다.
+- 운영자는 `POSITION_NEEDS_REVIEW` 이벤트(사유: 급변 불일치, 이월 초과 등)를 확인하고 원인을 기록한다. 해당 전략의 지표(손실 청산 누락, Heat 점유)를 해석할 때 이 포지션을 감안한다.
+- 해소(가상 청산·정정)는 향후 별도 수동 절차로 설계한다. 지금은 저널을 손으로 고치지 않는다(종료 상태·삽입 전용 표는 트리거로 막혀 있다).
 
 ## 호출 예산 (`limiter.py`)
 
@@ -145,7 +161,7 @@ account1 App Key 단위 조회 한도(초당 5회, 피크 3회)를 S01·주문·
 | 캐시 | 같은 tick 안에서 종목별 시세 1회, 결과를 전략들이 공유 |
 | 예산 공유 | 프로세스당 `CallBudget` 하나 (tick·전략 공통) |
 
-우선순위: ① 가상 매도 진행 중 종목 ② 보유 종목(손절 감시) ③ WORKING 매수 ④ 첫 시세 대기 PLANNED. 예산 소진(`BudgetExhausted`)과 429(`RateLimited`)는 `KiwoomError`가 아니므로 S01의 429 재시도 경로를 타지 않고 그대로 올라와 그 tick 조회를 멈춘다.
+우선순위: ① 가상 매도 진행 중 종목 ② 보유 종목(손절 감시, `NEEDS_REVIEW`는 가격만) ③ WORKING 매수 ④ 첫 시세 대기 PLANNED. 예산 소진(`BudgetExhausted`)과 429(`RateLimited`)는 `KiwoomError`가 아니므로 S01의 429 재시도 경로를 타지 않고 그대로 올라와 그 tick 조회를 멈춘다.
 
 ## 저널 스키마와 Migration
 
@@ -192,13 +208,14 @@ python -m scripts.auto_buy_us_journal_migrate --journal "$AUTO_BUY_US_RT_JOURNAL
 | 종료 코드 | 의미 |
 |---|---|
 | 0 | 성공 (`--check`는 `CHECK_ONLY`) |
-| 2 | 사전 점검 실패 (경로 없음, 저널 없음+`--allow-create` 없음, 무결성 실패) |
+| 2 | 사전 점검 실패 (경로 없음, 저널 없음+`--allow-create` 없음, 무결성 실패, 대상 거부, 백업 실패) |
 | 3 | Migration 실패 (트랜잭션 롤백, 저널 원본 유지) |
 | 4 | 사후 검증 실패 — 운영 배포를 진행하지 말 것 |
 
 - 실패해도 백업으로 자동 복원하지 않는다. 복원은 운영자가 판단한다.
 - 스케줄러·웹·store는 저널 스키마를 자동 생성하지 않는다. 준비되지 않으면 tick은 `SCHEMA_NOT_READY`로 건너뛴다.
 - 저널 경로가 S01 `SCANNER_ORDER_JOURNAL_PATH`와 같으면 OFF로 처리한다. 두 저널은 반드시 다른 파일이다.
+- Migration도 대상을 거부한다(종료 코드 2, `--check` 포함): 대상 경로가 `SCANNER_ORDER_JOURNAL_PATH`와 같거나, 기존 파일에 `abu_`로 시작하지 않는 사용자 테이블·인덱스·트리거·뷰가 있으면(`sqlite_*` 제외) 진행하지 않는다. `schema.upgrade_journal`도 같은 검사로 `ValueError`를 낸다.
 
 ## 환경변수
 
@@ -223,6 +240,8 @@ python -m scripts.auto_buy_us_journal_migrate --journal "$AUTO_BUY_US_RT_JOURNAL
 | `usa20101` 매수·매도 1호가 필드 | 호가 기반 체결 모델 | 현재가 모델 `CUR_V1`만 사용. 호가 모델은 검증 후 별도 버전 |
 | TR별 개별 호출 한도 | 일부 TR 초당 1회 | 사용하는 모든 TR을 TR당 초당 1회 이하로 |
 | 거래정지·서킷 | 정지 종목 체결 판단 | API 없음. 시세 시각이 120초 넘게 멈추면 그 종목 판단 보류, 관측 공백 기록 |
+| account1 `ust21110` USD `fc_ord_alowa` | LIVE였다면 주문 가능 현금 표시 | 계좌 스냅샷 `complete`는 순자산 필드(USD `fc_entra` + USD `evlt_amt`)만으로 정한다. `fc_ord_alowa`가 없으면 `orderable_cash_usd=None`, `complete=True`로 두고 그날 계획에 `LIVE_ORDERABLE_CASH_UNKNOWN`을 표시한다. P6 조회 확인 항목 |
+| `usa20101` 마감 직후 `as_of` 동작 | 마감 이후 시세 배제 | `as_of` 또는 수신 시각이 마감 이후면 `AFTER_CLOSE` 무효. P6 조회 확인 항목 |
 | account1 `ust31490` | LIVE 매수 가능 수량 | 호출하지 않는다. 일 1회 `ust21110` 기준 'LIVE였다면 차단'(`LIVE_INSUFFICIENT_ORDERABLE_CASH`, `LIVE_ACCOUNT_SNAPSHOT_INCOMPLETE`) 표시만 |
 | account1 `ust21150` 실응답 | LIVE 체결 대조 | LIVE 미구현. 호출하지 않는다 |
 | account1 `ust20000`, 부분체결 후 `ust20003` (실주문) | LIVE 주문 | **실주문이 필요하므로 별도 승인.** LIVE 미구현, 호출하지 않는다 |
@@ -244,19 +263,25 @@ python -m scripts.auto_buy_us_journal_migrate --journal "$AUTO_BUY_US_RT_JOURNAL
 
 마감 후 `DAILY_REPORT` 이벤트가 Slack/Telegram으로 전송되고 저널에도 남는다.
 
-- 첫 줄이 `⚠ 미완료 데이터 포함`이면 `INCOMPLETE`인 날, 시세 없는 포지션(`UNPRICED`), 미관측 매수(`EXPIRED_UNOBSERVED`, `NOT_STARTED`)가 있다는 뜻이다. 해당 지표는 '불명 포함' 범위로 읽는다.
-- 섹션: 감시(종목·정상/무효 시세·최대 지연), 주문(방향·상태별 건수), 포지션·손절, API(TR·결과별 호출, 429), 오류·이벤트(레벨·종류별), 전략별 지표.
-- 전략별: 일 평가(`COMPLETE`/`INCOMPLETE`, 자산, 미평가 수), 누적수익률·MDD(불완전일 있으면 `INCOMPLETE_DAYS:n` 표시), PF(청산), 평균 R(청산만 / 미청산 포함, 시세 없음 제외 수), 진입·청산·체결률·미관측·관측공백률, Entry/Current Heat(미평가 포지션이 있으면 `불명`), 시세 무효율·신선도 p95, 마일스톤.
+- 첫 줄이 `⚠ 미완료 데이터 포함`이면 `INCOMPLETE`인 날, 시세 없는 포지션(`UNPRICED`), 미관측 매수(`EXPIRED_UNOBSERVED`, `NOT_STARTED`), 또는 그 뉴욕 날짜의 `URGENT` 이벤트가 있다는 뜻이다. 해당 지표는 '불명 포함' 범위로 읽는다.
+- 직전 보고일과 이 날 사이에 일 성과가 없는 세션일이 있으면 `보고 누락: …`으로 나열한다 (기본 거래 달력 기준이라 `AUTO_BUY_US_RT_EXTRA_CLOSED_DATES` 임시 휴장일도 누락으로 보일 수 있다).
+- 섹션: 계획 근거(신호일 수집 상태 `CAPTURED`/`MISSED`/`NO_SIGNAL_SCAN`/`기록 없음`, 전략별 판단 verdict 건수), 감시(종목·정상/무효 시세·최대 지연), 주문(방향·상태별 건수), 포지션·손절, API(TR·결과별 호출, 429), 오류·이벤트(레벨·종류별), 전략별 지표.
+- "평가됨"의 정의는 하나다: 포지션은 보고일(뉴욕 날짜)에 유효 시세(`last_valid_at`)가 있을 때만 그날 평가된 것이다. 일 평가, 평균 R(미청산 포함), Current Heat가 모두 이 정의를 쓴다. 전일 가격이나 체결가는 평가로 치지 않는다.
+- 전략별: 일 평가(`COMPLETE`/`INCOMPLETE`, 자산, 미평가 수), 누적수익률·MDD(고점은 `initial_cash`에서 시작, 불완전일 있으면 `INCOMPLETE_DAYS:n` 표시), PF(청산), 평균 R(청산만 / 미청산 포함, 시세 없음 제외 수), 진입·청산·체결률·미관측·관측공백률, Entry/Current Heat(미평가 포지션이 있으면 `불명`), 시세 무효율·신선도 p95, 마일스톤.
+- `DAILY_REPORT`는 날마다 한 건이다 (같은 날을 다시 마감해도 새로 넣지 않는다).
 - 값이 없으면 0이나 전일값으로 채우지 않고 `불명`으로 표시한다.
 - 이벤트 종류와 의미:
 
 | 레벨 | 종류 | 의미 / 대응 |
 |---|---|---|
-| URGENT | `TICK_ERROR` | tick 예기치 않은 오류. 로그 확인 |
+| URGENT | `TICK_ERROR` | tick 예기치 않은 오류. 로그 확인 (같은 오류는 1시간에 한 번) |
 | URGENT | `LEDGER_ERROR` | 원장 단계 오류(`step`). 그 항목만 되돌리고 계속. 원인 확인 |
 | WARN | `POSITION_NEEDS_REVIEW` | 포지션 검토 필요(급변 불일치, 이월 초과 등) |
 | WARN | `SLEEVE_INIT_PENDING` | 가상 자금 초기화 대기(계좌 스냅샷 불완전). 재시도 중 |
 | WARN | `DUPLICATE_TICKER_ROWS` | 한 스캔의 중복 티커 행. Strict 통과 행을 사용 |
+| WARN | `SIGNAL_DAY_MISSED` | 결정 스캔 수집 전에 다른 US 스캔이 시작됨. 다음 세션 신규 매수 없음 |
+| WARN | `NO_SIGNAL_SCAN` | 신호 마감까지 결정 스캔 없음. 다음 세션 신규 매수 없음 |
+| WARN | `READ_BLOCKED` | account1 조회 스위치 꺼짐(`KIWOOM_WEB_ENABLED` 등). 설정 확인 |
 | INFO | `STOP_AFTER_CUTOFF` | 컷오프 뒤 손절. 다음 세션 이월 예정 |
 | INFO | `DAILY_REPORT` | 일일 운영 보고 |
 
