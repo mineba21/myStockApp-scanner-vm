@@ -136,9 +136,11 @@ def test_429_stops_and_cools_down(fake):
 
 def test_429_not_retried_by_s01_helper(fake):
     from trading.auto_buy_us.limiter import RateLimited
+    from trading.auto_stop.quotes import QuoteUnavailable
     rig = fake(script={"usa20101": (429, {"return_code": -1})})
-    with pytest.raises(RateLimited):
+    with pytest.raises(QuoteUnavailable) as info:     # 최신 S01 quote 는 감싸지만 원인은 RateLimited
         rig.reader.quote("AAPL", "ND")
+    assert isinstance(info.value.__cause__, RateLimited)
     assert rig.fake.count() == 1
     rig.clock.advance(120)
     with pytest.raises(RateLimited):
@@ -323,12 +325,17 @@ def live_env(monkeypatch, tmp_path):
     monkeypatch.setenv("KIWOOM_WEB_ENABLED", "true")
     monkeypatch.setenv("SCANNER_ORDER_JOURNAL_PATH", str(tmp_path / "s01.sqlite"))
     monkeypatch.setattr(KiwoomConfig, "from_profile", classmethod(lambda cls, p: KiwoomConfig("k", "s", "real")))
+    import trading.auto_buy_us.market as market
+    from web import kiwoom_holdings as kh
+    monkeypatch.setattr(market, "_LAST_TOKEN_GEN", None)
     calls = []
 
-    def fake_token(profile, config, client, *, force=False):
+    # S01 runner.live_reader 와 SHADOW build_market_data 가 모두 get_token_entry 를 쓴다 (네트워크 발급 없음)
+    def fake_entry(profile, config, client, *, force=False, reason=None, stale_gen=None, gate=None,
+                   lock_timeout=None):
         calls.append((profile, force))
-        return "T"
-    monkeypatch.setattr("web.kiwoom_holdings._get_token", fake_token)
+        return kh.TokenEntry("T", 1, True)
+    monkeypatch.setattr(kh, "get_token_entry", fake_entry)
     return calls
 
 
@@ -343,8 +350,9 @@ def test_build_blocked_by_read_access(settings, monkeypatch):
 def test_build_passes_force_token(settings, live_env):
     from trading.auto_buy_us.limiter import CallBudget, ThrottledSession
     from trading.auto_buy_us.market import build_market_data
+    build_market_data(settings, CallBudget(settings))                  # SHADOW 가 쓴 세대를 기억한다
     md = build_market_data(settings, CallBudget(settings), force_token=True)
-    assert live_env == [("account1", True)]
+    assert live_env == [("account1", False), ("account1", True)]
     assert isinstance(md.reader.client.session, ThrottledSession)
     assert md.reader.orders is None
 

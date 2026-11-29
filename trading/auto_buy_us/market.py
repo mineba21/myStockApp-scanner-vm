@@ -13,7 +13,7 @@ from decimal import Decimal, InvalidOperation
 
 import requests
 
-from trading.auto_buy_us.limiter import CallBudget, ThrottledSession
+from trading.auto_buy_us.limiter import BudgetExhausted, CallBudget, RateLimited, ThrottledSession
 from trading.auto_buy_us.settings import ACCOUNT_PROFILE
 from trading.auto_stop.brokers import BalanceUnavailable, LiveStopSellBroker
 from trading.auto_stop.quotes import QuoteUnavailable, validate
@@ -21,6 +21,9 @@ from trading.auto_stop.us_calendar import market_clock
 from trading.kiwoom_readonly import KiwoomConfig, KiwoomError, KiwoomReadOnlyClient
 
 QUOTE_SOURCE = "KIWOOM_USA20101"
+TOKEN_REASON = "auto_buy_us_tick"     # 토큰 발급 기록(S01 저널 auth_token_events 에도 쌓임)에서 SHADOW 발급을 구분
+# SHADOW 조회가 마지막으로 쓴 토큰 발급 세대 (프로세스 메모리, web.kiwoom_holdings 세대와 같은 범위).
+_LAST_TOKEN_GEN: int | None = None
 _TOKEN_MARKERS = ("8005", "Token이 유효하지 않")
 _READ_ERRORS = (KiwoomError, requests.RequestException)
 
@@ -64,6 +67,17 @@ def close_guard(q: "QuoteEvidence", session) -> "QuoteEvidence":
     return q
 
 
+def _budget_cause(exc: BaseException) -> BaseException | None:
+    """원인 사슬의 SHADOW 호출 예산 예외. 최신 S01 quote 는 모든 예외를 QuoteUnavailable 로 감싸므로 꺼내 다시 올린다."""
+    seen = set()
+    while exc is not None and id(exc) not in seen:
+        seen.add(id(exc))
+        if isinstance(exc, (RateLimited, BudgetExhausted)):
+            return exc
+        exc = exc.__cause__ or exc.__context__
+    return None
+
+
 def _chain_text(exc: BaseException) -> str:
     """예외와 원인 사슬의 메시지 (S01 은 KiwoomError 를 QuoteUnavailable 로 감싸 원문을 잃는다)."""
     parts, seen = [], set()
@@ -104,6 +118,7 @@ class KiwoomMarketData:
     def __init__(self, reader, budget: CallBudget, settings, clock=time.time):
         self.reader, self.budget, self.settings, self.clock = reader, budget, settings, clock
         self.token_invalid = False
+        self.token_gen = getattr(reader, "token_gen", None)
 
     def _note(self, exc: BaseException) -> str:
         text = _chain_text(exc)
@@ -117,6 +132,9 @@ class KiwoomMarketData:
         try:
             q = self.reader.quote(ticker, exchange)
         except (QuoteUnavailable, *_READ_ERRORS) as exc:
+            budget_exc = _budget_cause(exc)
+            if budget_exc is not None:
+                raise budget_exc from None          # tick 즉시 정지 (invalid 시세 근거로 남기지 않는다)
             return QuoteEvidence(ticker, exchange, requested, self.clock(), None, None,
                                  QUOTE_SOURCE, False, self._note(exc))
         received = self.clock()
@@ -130,6 +148,9 @@ class KiwoomMarketData:
         try:
             return self.reader.probe_exchange(ticker.strip().upper()).exchange
         except (QuoteUnavailable, requests.RequestException) as exc:
+            budget_exc = _budget_cause(exc)
+            if budget_exc is not None:
+                raise budget_exc from None
             self._note(exc)
             return None
 
@@ -168,9 +189,16 @@ def build_market_data(settings, budget: CallBudget, *, force_token: bool = False
     reason = read_access_block_reason()
     if reason:
         raise ReadBlocked(reason)
-    from web.kiwoom_holdings import _get_token      # 무거운 web 모듈은 실제 조립 시에만
+    from web import kiwoom_holdings      # 무거운 web 모듈은 실제 조립 시에만
+    global _LAST_TOKEN_GEN
     config = KiwoomConfig.from_profile(ACCOUNT_PROFILE)
     client = KiwoomReadOnlyClient(config, session=ThrottledSession(budget))
-    token = _get_token(ACCOUNT_PROFILE, config, client, force=force_token)
-    reader = LiveStopSellBroker(config, client=client, token=token, allow_orders=False)
+    # 강제 재발급은 SHADOW 가 실제로 쓴 토큰 세대를 stale_gen 으로 넘긴다: S01 등 다른 경로가 이미 새 세대를 발급했으면
+    # 발급하지 않고 그 토큰을 쓴다. 이 프로세스에서 쓴 세대를 모르면(재시작 직후) 캐시 토큰은 무효 관측 이후에
+    # 발급된 것이므로 강제하지 않는다. S01 의 발급 cooldown(gate)·조회 예산(lock_timeout)은 S01 전용이라 넘기지 않는다.
+    stale = _LAST_TOKEN_GEN if force_token else None
+    entry = kiwoom_holdings.get_token_entry(ACCOUNT_PROFILE, config, client, force=stale is not None,
+                                            reason=TOKEN_REASON, stale_gen=stale)
+    _LAST_TOKEN_GEN = entry.gen
+    reader = LiveStopSellBroker(config, client=client, token=entry.token, token_gen=entry.gen, allow_orders=False)
     return KiwoomMarketData(reader, budget, settings, clock=budget.clock)

@@ -26,7 +26,12 @@ class RateLimited(Exception):
 
 
 class BudgetExhausted(Exception):
-    """쿨다운·tick 상한·피크 시간이라 이번 호출을 보내지 않았다."""
+    """쿨다운·tick 상한·피크 시간이라 이번 호출을 보내지 않았다.
+
+    not_sent: web.kiwoom_holdings.get_token_entry 는 이 표시가 있는 예외를 '발급 시도·실패'로 기록하지 않는다.
+    (기록되면 같은 발급 잠금을 기다리던 S01 발급이 TokenIssueSkipped(peer_failed) 로 끝난다.)
+    """
+    not_sent = True
 
 
 class CallBudget:

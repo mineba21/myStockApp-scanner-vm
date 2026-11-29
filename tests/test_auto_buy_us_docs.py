@@ -21,3 +21,12 @@ def test_doc_needs_review_procedure_and_live_prerequisites():
     assert "LIVE_ORDERABLE_CASH_UNKNOWN" in text and "`fc_ord_alowa`" in text
     for kind in ("SIGNAL_DAY_MISSED", "NO_SIGNAL_SCAN", "READ_BLOCKED", "보고 누락"):
         assert kind in text, kind
+
+
+def test_doc_s01_compat_and_activation_prerequisites():
+    text = DOC.read_text(encoding="utf-8")
+    assert "### 최신 S01(PR #15, main 71a14a3) 호환과 API 경합" in text
+    for needle in ("_budget_cause", "auto_buy_us_tick", "stale_gen", "not_sent", "AuthRecovery",
+                   "SHADOW 단독 호출 제한 준수 ≠ 전체 시스템 API 안정성", "SHADOW 활성화 선행 조건",
+                   "공통 호출 관리 없음", "발급 잠금 경합", "S01 우선권 미보장"):
+        assert needle in text, needle

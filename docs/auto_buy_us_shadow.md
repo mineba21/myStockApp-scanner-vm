@@ -161,7 +161,27 @@ account1 App Key 단위 조회 한도(초당 5회, 피크 3회)를 S01·주문·
 | 캐시 | 같은 tick 안에서 종목별 시세 1회, 결과를 전략들이 공유 |
 | 예산 공유 | 프로세스당 `CallBudget` 하나 (tick·전략 공통) |
 
-우선순위: ① 가상 매도 진행 중 종목 ② 보유 종목(손절 감시, `NEEDS_REVIEW`는 가격만) ③ WORKING 매수 ④ 첫 시세 대기 PLANNED. 예산 소진(`BudgetExhausted`)과 429(`RateLimited`)는 `KiwoomError`가 아니므로 S01의 429 재시도 경로를 타지 않고 그대로 올라와 그 tick 조회를 멈춘다.
+우선순위: ① 가상 매도 진행 중 종목 ② 보유 종목(손절 감시, `NEEDS_REVIEW`는 가격만) ③ WORKING 매수 ④ 첫 시세 대기 PLANNED. 예산 소진(`BudgetExhausted`)과 429(`RateLimited`)는 `KiwoomError`가 아니므로 S01의 429 재시도 경로를 타지 않는다. 최신 S01 `LiveStopSellBroker.quote`는 모든 예외를 `QuoteUnavailable`로 감싸므로, `market.KiwoomMarketData`가 원인 사슬에서 두 예외를 꺼내 다시 올려 그 tick 조회를 멈춘다(invalid 시세 근거로 남기지 않음).
+
+### 최신 S01(PR #15, main 71a14a3) 호환과 API 경합 (2026-11-29)
+
+SHADOW 쪽에서 맞춘 것 (S01 코드는 바꾸지 않음):
+
+| 항목 | 처리 |
+|---|---|
+| 시세 예외 감싸기 | S01 `quote`가 `RateLimited`·`BudgetExhausted`도 `QuoteUnavailable`로 감싼다 → 원인 사슬에서 꺼내 다시 올린다(`market._budget_cause`). 거래소 확정(`probe_exchange`)도 같다 |
+| 토큰 발급 | `web.kiwoom_holdings.get_token_entry`(프로세스 공용 발급 잠금·세대)를 `reason="auto_buy_us_tick"`으로 부른다. 발급 기록은 S01 저널 `auth_token_events`에도 쌓이므로 이 사유로 구분한다 |
+| 강제 재발급 | 직전 tick에서 8005를 보면 다음 tick에 SHADOW가 **실제로 쓴 토큰 세대**를 `stale_gen`으로 넘긴다. S01이 이미 새 세대를 발급했으면 발급하지 않고 그 토큰을 쓴다. 재시작 직후(쓴 세대를 모름)에는 강제하지 않는다 |
+| 보내지 않은 발급 | `BudgetExhausted.not_sent=True`: 피크·쿨다운·tick 상한으로 보내지 않은 발급은 발급 시도·실패로 기록되지 않는다(같은 잠금을 기다리던 S01 발급이 `peer_failed`로 끝나지 않게) |
+| 인증·장애 상태 | SHADOW 조회 대역에는 S01 `AuthRecovery`·조회 시간 예산·`quote_health`를 붙이지 않는다. SHADOW는 S01 저널(`auth_state`·종목 장애·감시 슬롯)을 읽거나 쓰지 않는다. HTTP 집계(`HttpMeter`)는 SHADOW 전용 세션에만 붙는다 |
+
+**구분: SHADOW 단독 호출 제한 준수 ≠ 전체 시스템 API 안정성.** SHADOW는 자기 호출을 초당 1회·tick 20회·피크 0회로 제한하고 429에 즉시 멈추지만, 이것이 account1 App Key 전체(S01·화면 조회·수동 주문 합산)의 한도 준수나 S01 우선권을 보장하지는 않는다. 아래는 **SHADOW 활성화 선행 조건**으로 남긴다. 공통 호출 관리기나 S01 변경이 필요한 항목이라 이번 범위에서는 구현하지 않았고, 별도 설계로 다룬다.
+
+1. 공통 호출 관리 없음: S01은 자체 호출 간격 제한이 없고 SHADOW와 같은 스케줄러 스레드 풀에서 동시에 돈다(둘 다 30초 tick). 키움 429는 App Key 단위이므로 SHADOW 호출이 겹친 순간 S01이 429를 받아 종목별 시세 장애·감시 슬롯 누락으로 기록될 수 있다.
+2. 발급 잠금 경합: 캐시 토큰이 없거나 만료돼 SHADOW가 발급 중이면, S01은 조회 시간 예산 안에서만 잠금을 기다리고 넘으면 발급을 건너뛴다(`TokenIssueSkipped`, 그 tick 감시 지연).
+3. S01 발급 cooldown 미적용: S01의 발급 실패 cooldown은 S01 저널에 있어 SHADOW는 모른다. SHADOW는 cooldown 중에도 발급할 수 있다(SHADOW tick당 최대 1회, 예산 안). 실제로 보낸 SHADOW 발급이 실패하면 그 순간 같은 잠금을 기다리던 S01 발급은 S01 설계대로 `peer_failed`로 끝난다.
+4. 발급 기록 공유: SHADOW 발급 기록도 S01 저널 `auth_token_events`(최근 50건)에 들어가 S01 기록을 밀어낼 수 있다(발급은 드물다).
+5. S01 우선권 미보장: SHADOW는 S01의 감시 상태·장애 상태를 보지 않으므로 S01이 바쁜 순간을 피하지 못한다.
 
 ## 저널 스키마와 Migration
 
