@@ -632,3 +632,25 @@ def test_restart_after_open_window_never_starts_planned(env):
     orders = env.orders(side="BUY")
     assert {o["state"] for o in orders} == {"NOT_STARTED"}
     assert {o["end_reason"] for o in orders} == {"NO_VALID_QUOTE_30M"}
+
+
+# ── I3: NEEDS_REVIEW 포지션은 가격만 감시한다 ─────────────────────────
+def test_needs_review_positions_are_priced_but_never_acted_on(env):
+    from trading.auto_buy_us import ledger, report
+    _open_position(env)
+    with env.store.tx() as db:
+        for p in db.execute("SELECT id FROM abu_positions").fetchall():
+            ledger.needs_review(db, p["id"], "TEST", env.clock())
+    env.tick(at(TUE, 16, 1))
+    env.market.set_price("AAA", 80)          # 손절가 아래여도 매도하지 않는다
+    n = len([c for c in env.market.calls if c[1] == "quote"])
+    env.tick(at(WED, 9, 31))
+    assert len([c for c in env.market.calls if c[1] == "quote"]) == n + 1
+    rows = env.q("SELECT state, last_valid_price, last_valid_at FROM abu_positions")
+    assert {r["state"] for r in rows} == {"NEEDS_REVIEW"}
+    assert {r["last_valid_price"] for r in rows} == {"80"}
+    assert {r["last_valid_at"] for r in rows} == {at(WED, 9, 31)}
+    assert env.orders(side="SELL") == []
+    with env.store.tx() as db:
+        perf = report.close_day(db, "2026-11-25", at(WED, 16, 1))
+    assert {r["status"] for r in perf} == {"COMPLETE"}

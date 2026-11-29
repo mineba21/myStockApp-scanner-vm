@@ -423,7 +423,8 @@ class Engine:
             rows = []
             for sql, args in (
                 ("SELECT ticker, exchange FROM abu_orders WHERE side='SELL' AND state='WORKING' ORDER BY id", ()),
-                ("SELECT ticker, exchange FROM abu_positions WHERE state IN ('OPEN','EXITING') ORDER BY id", ()),
+                ("SELECT ticker, exchange FROM abu_positions WHERE state IN ('OPEN','EXITING','NEEDS_REVIEW') "
+                 "ORDER BY id", ()),                    # ② 보유 (NEEDS_REVIEW 는 가격만 감시)
                 ("SELECT ticker, exchange FROM abu_orders WHERE side='BUY' AND state='WORKING' AND session_day=? "
                  "AND expires_at>? ORDER BY id", (today, now)),
                 ("SELECT ticker, exchange FROM abu_orders WHERE side='BUY' AND state='PLANNED' AND session_day=? "
@@ -517,7 +518,8 @@ class Engine:
             "SELECT o.*, d.stop_price AS dec_stop FROM abu_orders o LEFT JOIN abu_decisions d "
             "ON d.id=o.decision_id WHERE o.ticker=? AND o.state IN ('PLANNED','WORKING') ORDER BY o.id", (ticker,))]
         positions = [dict(r) for r in db.execute(
-            "SELECT * FROM abu_positions WHERE ticker=? AND state IN ('OPEN','EXITING') ORDER BY id", (ticker,))]
+            "SELECT * FROM abu_positions WHERE ticker=? AND state IN ('OPEN','EXITING','NEEDS_REVIEW') ORDER BY id",
+            (ticker,))]
         pos_by_id = {p["id"]: p for p in positions}
         sell_open = {o["position_id"] for o in orders if o["side"] == "SELL"}
         confirms: list = []
@@ -549,7 +551,9 @@ class Engine:
         for p in positions:
             with self._guard(db, "position", position_id=p["id"], ticker=ticker):
                 prev = _dec(p["last_valid_price"])
-                if p["state"] == "OPEN":
+                if p["state"] == "NEEDS_REVIEW":
+                    ledger.set_last_price(db, p["id"], q.price, now)    # 가격만: 손절·주문 없음 (자동 해소 없음)
+                elif p["state"] == "OPEN":
                     v = stop_check(Decimal(p["initial_stop"]), q.price, prev, s)
                     if v.action == "CONFIRM":
                         if not held:
