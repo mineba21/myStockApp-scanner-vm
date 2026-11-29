@@ -587,3 +587,48 @@ def test_runner_busy_and_error(tmp_path, monkeypatch):
         assert runner.auto_buy_us_tick() == {"status": "BUSY"}
     finally:
         runner._LOCK.release()
+
+
+# ── 최종 리뷰 수정 (I1·I2): 마감 이후 시세, 개장 30분 뒤 재시작 ─────────
+def test_quote_received_after_close_is_invalid_and_not_used(env):
+    env.plan_monday(("AAA",))
+    env.market.set_price("AAA", lambda t: D(100) if t < at(TUE, 15, 50) else (D(89) if t < at(TUE, 16) else D(95)))
+    env.tick(at(TUE, 9, 31))
+    env.tick(at(TUE, 9, 33))
+    assert {o["state"] for o in env.orders(side="BUY")} == {"FILLED"}
+    env.tick(at(TUE, 15, 52))
+    assert {s["state"] for s in env.orders(side="SELL")} == {"WORKING"}
+    before = env.q("SELECT id, last_valid_price, last_valid_at FROM abu_positions ORDER BY id")
+
+    def late(kind, ticker):             # tick 은 마감 전에 시작했지만 응답은 16:00 이후에 받는다
+        env.clock.set(at(TUE, 16, 0, 5))
+    env.market.hook = late
+    env.tick(at(TUE, 15, 59, 50))
+    assert {s["state"] for s in env.orders(side="SELL")} == {"WORKING"}
+    assert env.q("SELECT id, last_valid_price, last_valid_at FROM abu_positions ORDER BY id") == before
+    last = env.q("SELECT valid, invalid_reason FROM abu_quotes ORDER BY id DESC LIMIT 1")[0]
+    assert last == {"valid": 0, "invalid_reason": "AFTER_CLOSE"}
+
+
+def test_regular_loop_stops_at_close(env):
+    env.plan_monday(("AAA", "BBB"))
+    env.market.set_price("AAA", 105)    # 지정가 위: WORKING 유지
+    env.market.set_price("BBB", 105)
+    env.tick(at(TUE, 9, 31))
+    assert {o["state"] for o in env.orders(side="BUY")} == {"WORKING"}
+
+    def late(kind, ticker):             # 첫 종목 조회 중에 마감 시각이 지난다
+        env.clock.set(at(TUE, 16, 0, 1))
+    env.market.hook = late
+    n = len(env.market.calls)
+    env.tick(at(TUE, 15, 59, 55))
+    assert [c[2] for c in env.market.calls[n:]] == ["AAA"]
+
+
+def test_restart_after_open_window_never_starts_planned(env):
+    env.plan_monday(("AAA",))
+    env.market.set_price("AAA", 100)
+    env.tick(at(TUE, 11, 0))            # 그날 첫 tick 이 개장 90분 뒤
+    orders = env.orders(side="BUY")
+    assert {o["state"] for o in orders} == {"NOT_STARTED"}
+    assert {o["end_reason"] for o in orders} == {"NO_VALID_QUOTE_30M"}

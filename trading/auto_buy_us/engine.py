@@ -20,7 +20,7 @@ from trading.auto_buy_us.decision import confirm_stop, exit_limit, open_check, p
 from trading.auto_buy_us.executor import ShadowExecutor
 from trading.auto_buy_us.fill_model import has_gap
 from trading.auto_buy_us.limiter import BudgetExhausted, CallBudget, RateLimited
-from trading.auto_buy_us.market import AccountSnapshot
+from trading.auto_buy_us.market import AFTER_CLOSE, AccountSnapshot, close_guard
 from trading.auto_buy_us.settings import STRATEGIES
 from trading.auto_buy_us.signals import capture_day
 from trading.auto_buy_us.sizing import sleeve_state
@@ -442,14 +442,19 @@ class Engine:
     def _regular(self, now, clk, held: bool):
         s = self.settings
         today = clk.session.day.isoformat()
+        if clk.session.open_ts + s.open_check_wait_min * 60 <= now:
+            self._expire_not_started(now, today)       # 시세 루프 전: 기한이 지난 PLANNED 는 시작하지 않는다
         watch = self._watch(now, today, held)
         valid_n = invalid_n = 0
         rate_limited = False
         market = self._mkt() if watch else None
         for ticker, ex in watch if market is not None else ():
+            if self.clock() >= clk.session.close_ts:
+                self.actions["after_close_stop"] += 1
+                break                                   # 마감 이후에는 조회하지 않는다
             try:
                 self._renew()
-                q = market.quote(ticker, ex)
+                q = close_guard(market.quote(ticker, ex), clk.session)
                 self._renew()
             except RateLimited:
                 rate_limited = True
@@ -460,7 +465,7 @@ class Engine:
                 break
             if q.valid:
                 valid_n += 1
-            else:
+            elif q.invalid_reason != AFTER_CLOSE:       # 마감 이후 시세는 조회 오류가 아니다
                 invalid_n += 1
             try:
                 self._process_ticker(market, ticker, ex, q, clk, held)
@@ -469,8 +474,6 @@ class Engine:
                 break
             if held and q.valid:
                 break
-        if clk.session.open_ts + s.open_check_wait_min * 60 <= now:
-            self._expire_not_started(now, today)
         if valid_n:
             self._set_errors(0)
         elif invalid_n or rate_limited:
@@ -601,7 +604,7 @@ class Engine:
         """급변 시세 확인: 같은 tick 안에서 종목당 1회 재조회 (호출은 tx 밖, 두 번째 시세는 별도 tx 로 기록)."""
         s = self.settings
         self._renew()
-        q2 = market.quote(ticker, ex)
+        q2 = close_guard(market.quote(ticker, ex), clk.session)
         self._renew()
         now = self.clock()
         try:

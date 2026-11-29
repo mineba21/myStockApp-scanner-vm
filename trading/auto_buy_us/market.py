@@ -6,6 +6,7 @@ KiwoomReadOnlyClient + ThrottledSession 을 만들어 넘긴다 (S01 세션·429
 """
 from __future__ import annotations
 
+import dataclasses
 import time
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
@@ -45,6 +46,18 @@ class AccountSnapshot:
     holdings_count: int | None
     complete: bool
     reason: str | None
+
+
+AFTER_CLOSE = "AFTER_CLOSE"
+
+
+def close_guard(q: "QuoteEvidence", session) -> "QuoteEvidence":
+    """정규장 마감 시각 이후의 시세(as_of 또는 수신 시각 ≥ close_ts)는 근거로 쓰지 않는다 (invalid AFTER_CLOSE)."""
+    if not q.valid or session is None:
+        return q
+    if (q.as_of is not None and q.as_of >= session.close_ts) or q.received_at >= session.close_ts:
+        return dataclasses.replace(q, valid=False, invalid_reason=AFTER_CLOSE)
+    return q
 
 
 def _chain_text(exc: BaseException) -> str:
@@ -103,9 +116,10 @@ class KiwoomMarketData:
             return QuoteEvidence(ticker, exchange, requested, self.clock(), None, None,
                                  QUOTE_SOURCE, False, self._note(exc))
         received = self.clock()
-        reason = validate(q, received, market_clock(received, self.settings), self.settings)
-        return QuoteEvidence(ticker, exchange, requested, received, q.as_of, q.price,
-                             q.source, reason is None, reason)
+        clk = market_clock(received, self.settings)
+        reason = validate(q, received, clk, self.settings)
+        return close_guard(QuoteEvidence(ticker, exchange, requested, received, q.as_of, q.price,
+                                         q.source, reason is None, reason), clk.session)
 
     def resolve_exchange(self, ticker: str) -> str | None:
         """세 거래소 중 정확히 하나만 응답하면 그 거래소. 모호·미확인·일시 오류는 None."""

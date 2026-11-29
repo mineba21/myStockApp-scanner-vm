@@ -191,6 +191,16 @@ def test_quote_stale_invalid(fake):
     assert ev.price == Decimal("100.00") and ev.as_of == as_of
 
 
+def test_quote_after_close_invalid(fake):
+    close = ny_ts(2026, 11, 23, 16, 0)
+    rig = fake(t=close + 5, script={"usa20101": lambda b: (200, orderbook("AAPL", "ND", "100", close))})
+    ev = rig.market.quote("AAPL", "ND")
+    assert ev.valid is False and ev.invalid_reason == "AFTER_CLOSE"
+    # as_of 는 마감 전이어도 수신이 마감 이후이면 무효
+    rig = fake(t=close + 5, script={"usa20101": lambda b: (200, orderbook("AAPL", "ND", "100", close - 60))})
+    assert rig.market.quote("AAPL", "ND").invalid_reason == "AFTER_CLOSE"
+
+
 def test_quote_premarket_invalid(fake):
     at = ny_ts(2026, 11, 23, 9, 20)
     rig = fake(t=at + 60, script={"usa20101": lambda b: (200, orderbook("AAPL", "ND", "100", at))})
