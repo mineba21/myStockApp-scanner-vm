@@ -157,7 +157,11 @@ def metrics(db, strategy: str, day: str | None = None) -> dict:
 def milestones(db, strategy: str) -> dict:
     n = db.execute("SELECT COUNT(DISTINCT day) FROM abu_daily_perf WHERE strategy=?", (strategy,)).fetchone()[0]
     entries = db.execute("SELECT COUNT(*) FROM abu_positions WHERE strategy=?", (strategy,)).fetchone()[0]
+    closed = db.execute("SELECT COUNT(*) FROM abu_positions WHERE strategy=? AND state='CLOSED'",
+                        (strategy,)).fetchone()[0]
+    # 진입 40건은 운영 마일스톤일 뿐 전략 성과 검증 완료가 아니다. 청산 40건과 따로 센다 (I9 결정).
     return {"trading_days": n, "reached": [d for d in MILESTONE_DAYS if n >= d], "entries_40": entries >= 40,
+            "closed": closed, "closed_40": closed >= 40,
             "verdict": "NOT_RECOMMENDED", "b01": "NEED_MORE_DATA", "live_approval": False}
 
 
@@ -191,6 +195,11 @@ def _plan_basis(db, session_day: str, strats: list[str]) -> list[str]:
         cnt = db.execute("SELECT verdict, COUNT(*) n FROM abu_decisions WHERE strategy=? AND session_day=? "
                          "GROUP BY verdict ORDER BY verdict='PLANNED' DESC, verdict", (s, session_day)).fetchall()
         lines.append(f"{s} " + (", ".join(f"{r['verdict']} {r['n']}" for r in cnt) or "판단 없음"))
+        heat = db.execute("SELECT COUNT(*) FROM abu_decisions WHERE strategy=? AND session_day=? "
+                          "AND verdict='SIZE_ZERO' AND reasons LIKE '%HEAT%'", (s, session_day)).fetchone()[0]
+        if heat:
+            # Heat 한도로 신규 매수가 막힌 것은 정상 정책 결과다 (I9 결정: 한도 완화·강제 청산 없음).
+            lines.append(f"{s} Heat 한도 제한 {heat}건 (정상 정책 결과)")
     return lines
 
 
@@ -279,7 +288,8 @@ def daily_report(db, session_day: str) -> str:
                   f"Entry Heat {_pct(m['entry_heat'])}, Current Heat "
                   f"{'불명(미평가 포지션)' if m.get('current_heat_status') else _pct(m['current_heat'])}",
                   f"시세 무효율 {_pct(m['quote_invalid_rate'])}, 신선도 p95 {_num(m['quote_freshness_p95_sec'], 0)}초",
-                  f"마일스톤: 거래일 {ms['trading_days']}, 도달 {ms['reached'] or '없음'}, 진입40 {ms['entries_40']}, "
+                  f"마일스톤: 거래일 {ms['trading_days']}, 도달 {ms['reached'] or '없음'}, "
+                  f"진입40(운영 마일스톤) {ms['entries_40']}, 청산40 {ms['closed_40']}, "
                   f"판정 {ms['verdict']}, B01 {ms['b01']}, 실거래 승인 {ms['live_approval']}"]
     return "\n".join(lines)
 

@@ -119,8 +119,21 @@ def test_entries_40_and_no_live_approval(store):
             perf(db, "B00", f"2026-12-{i + 1:02d}", "1", "INCOMPLETE")
     with store.read() as db:
         m = report.milestones(db, "B00")
-    assert m == {"trading_days": 6, "reached": [5], "entries_40": True, "verdict": "NOT_RECOMMENDED",
-                 "b01": "NEED_MORE_DATA", "live_approval": False}
+    assert m == {"trading_days": 6, "reached": [5], "entries_40": True, "closed": 40, "closed_40": True,
+                 "verdict": "NOT_RECOMMENDED", "b01": "NEED_MORE_DATA", "live_approval": False}
+
+
+def test_entries_40_is_separate_from_closed_40(store):
+    """I9: 진입 40건은 운영 마일스톤일 뿐이다. 청산 40건과 따로 센다."""
+    with store.tx() as db:
+        for i in range(40):
+            pos(db, ticker=f"T{i}", last="100", last_at=PRICED)
+        for i in range(3):
+            pos(db, ticker=f"C{i}", state="CLOSED", exit_price="90", closed_at=PRICED)
+    with store.read() as db:
+        m = report.milestones(db, "B00")
+    assert m["entries_40"] is True and m["closed"] == 3 and m["closed_40"] is False
+    assert m["live_approval"] is False
 
 
 def test_report_flags_incomplete_first_line(store):
@@ -244,6 +257,23 @@ def test_report_plan_basis_and_verdict_counts(store):
         text = report.daily_report(db, DAY)
     assert "신호일 2026-11-23 CAPTURED" in text
     assert "B00 PLANNED 1, SIZE_ZERO 2" in text and "B01 판단 없음" in text
+
+
+def test_report_counts_heat_limited_as_policy_result(store):
+    """I9: Heat 한도로 막힌 신규 매수는 정상 정책 결과로 따로 표시한다."""
+    with store.tx() as db:
+        db.execute("INSERT INTO abu_signal_days(session_day,status) VALUES('2026-11-23','CAPTURED')")
+        for t, reasons in (("A", '["HEAT_LIMIT_EXCEEDED"]'), ("B", '["HEAT_LIMIT_EXCEEDED"]'), ("C", '["SECTOR_CAP"]')):
+            sig = _signal(db, "2026-11-23", t)
+            db.execute("INSERT INTO abu_decisions(strategy,session_day,signal_id,ticker,verdict,reasons,"
+                       "strategy_version,created_at) VALUES('B00',?,?,?,'SIZE_ZERO',?,'RT1',1.0)",
+                       (DAY, sig, t, reasons))
+        report.close_day(db, DAY, NOW)
+    with store.read() as db:
+        text = report.daily_report(db, DAY)
+    assert "B00 Heat 한도 제한 2건 (정상 정책 결과)" in text
+    assert "B01 Heat 한도 제한" not in text
+    assert "진입40(운영 마일스톤) False, 청산40 False" in text
 
 
 def test_report_shows_missing_signal_day(store):
