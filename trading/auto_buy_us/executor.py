@@ -1,0 +1,50 @@
+"""Executor: SHADOW 는 브로커 호출 없이 CUR_V1 으로 가상 체결. LIVE 는 구성 자체를 거부한다."""
+from __future__ import annotations
+
+import uuid
+from dataclasses import dataclass
+from decimal import Decimal
+from typing import Literal
+
+from trading.auto_buy_us.fill_model import buy_fill, sell_fill
+from trading.auto_buy_us.market import QuoteEvidence
+
+
+@dataclass(frozen=True)
+class SubmitResult:
+    status: Literal["ACCEPTED", "REJECTED", "UNKNOWN"]
+    ref: str | None = None
+    reason: str | None = None
+
+
+@dataclass(frozen=True)
+class Observation:
+    state: Literal["WORKING", "FILLED"]
+    price: Decimal | None
+    basis: str
+
+
+class ShadowExecutor:
+    kind = "SHADOW"
+
+    def submit(self, order: dict) -> SubmitResult:
+        return SubmitResult("ACCEPTED", "V" + uuid.uuid4().hex[:12], None)
+
+    def observe(self, order: dict, q: QuoteEvidence | None) -> Observation:
+        buy = order.get("side") == "BUY"
+        price = None
+        if q is not None:
+            price = buy_fill(order, q) if buy else sell_fill(order, q)
+        if price is None:
+            return Observation("WORKING", None, "CUR_V1:no_fill")
+        return Observation("FILLED", price, "CUR_V1:price<=limit" if buy else "CUR_V1:price>=limit")
+
+    def cancel(self, order: dict) -> SubmitResult:
+        return SubmitResult("ACCEPTED", order.get("broker_order_ref"), None)
+
+
+class LiveExecutor:
+    kind = "LIVE"
+
+    def __init__(self, *args, **kwargs):
+        raise NotImplementedError("LIVE Executor 미구현 — 별도 승인 필요")
