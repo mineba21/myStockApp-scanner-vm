@@ -2,12 +2,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from decimal import Decimal
+from decimal import ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP, Decimal
 from typing import Literal, Optional
 
 from trading.auto_buy_us import strategy
-from trading.auto_buy_us.settings import RISK, STRATEGIES
-from trading.auto_buy_us.sizing import SleeveState, sector_of, size_order
+from trading.auto_buy_us.settings import CHASE_PCT, LIMIT_PCT, RISK, STRATEGIES
+from trading.auto_buy_us.sizing import SleeveState, sector_of, size_order, unit_cost
 from trading.auto_stop import quotes
 
 ZERO = Decimal("0")
@@ -110,6 +110,7 @@ def open_check(stop: Decimal, price: Decimal) -> OpenVerdict:
 class StopVerdict:
     action: Literal["NONE", "TRIGGER", "CONFIRM", "REVIEW"]
     reason: Optional[str] = None
+    ref: Optional[Decimal] = None
 
 
 def stop_check(stop: Decimal, price: Decimal, prev_price: Optional[Decimal], settings) -> StopVerdict:
@@ -117,13 +118,13 @@ def stop_check(stop: Decimal, price: Decimal, prev_price: Optional[Decimal], set
         return StopVerdict("NONE")
     if quotes.is_jump(prev_price, price, settings):
         return StopVerdict("CONFIRM", "QUOTE_JUMP")
-    return StopVerdict("TRIGGER")
+    return StopVerdict("TRIGGER", ref=price)
 
 
 def confirm_stop(first: Decimal, second: Decimal, stop: Decimal, settings) -> StopVerdict:
     if not quotes.consistent(first, second, settings):
         return StopVerdict("REVIEW", "QUOTE_JUMP_UNCONFIRMED")
-    return StopVerdict("TRIGGER") if second <= stop else StopVerdict("NONE")
+    return StopVerdict("TRIGGER", ref=second) if second <= stop else StopVerdict("NONE")
 
 
 def exit_limit(price: Decimal, settings) -> Decimal:
@@ -134,3 +135,99 @@ def exit_limit(price: Decimal, settings) -> Decimal:
     if lim < MIN_EXIT_PRICE:
         raise ValueError("PRICE_BELOW_1")
     return lim
+
+
+# ── 7% 추격 상한과 재주문 검사 (설계 8.2) ────────────────────────────────────
+CENT = Decimal("0.01")
+
+
+def _floor_cent(x: Decimal) -> Decimal:
+    return x.quantize(CENT, ROUND_FLOOR)
+
+
+def _ceil_cent(x: Decimal) -> Decimal:
+    return x.quantize(CENT, ROUND_CEILING)
+
+
+def _cents(x: Decimal) -> Decimal:
+    return x.quantize(CENT, ROUND_HALF_UP)
+
+
+def _uc(price: Decimal) -> Decimal:
+    return Decimal(repr(unit_cost(price)))
+
+
+def chase_cap(S: Decimal) -> Decimal:
+    """S×1.07 보다 작은 가장 큰 센트 가격."""
+    return _ceil_cent(S * (1 + CHASE_PCT)) - CENT
+
+
+def chase_hit(S: Decimal, P: Decimal) -> bool:
+    return P >= S * (1 + CHASE_PCT)
+
+
+def reprice_limit(S: Decimal, P: Decimal) -> Decimal:
+    return min(_floor_cent(P * (1 + LIMIT_PCT)), chase_cap(S))
+
+
+def end_condition(S: Decimal, K: Decimal, P: Decimal) -> Optional[str]:
+    if P <= K:
+        return "STOP_REACHED"
+    if chase_hit(S, P):
+        return "CHASE_7PCT"
+    return None
+
+
+@dataclass(frozen=True)
+class Reprice:
+    ok: bool
+    qty: int = 0
+    limit: Optional[Decimal] = None
+    reason: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class RepriceRoom:
+    """이 주문의 예약을 뺀 상태의 남은 여유 (C11). 원장이 계산하고 판단 함수는 받기만 한다."""
+    cash: Decimal
+    position_value: Decimal
+    sector_value: Decimal
+    heat_risk: Decimal
+
+
+def _floor_div(a: Decimal, b: Decimal) -> int:
+    return max(0, int((a / b).to_integral_value(ROUND_FLOOR)))
+
+
+def reprice_check(*, S: Decimal, K: Decimal, P: Decimal, target_qty: int, filled_qty: int,
+                  filled_risk: Decimal, planned_risk: Decimal, room: RepriceRoom) -> Reprice:
+    remaining = target_qty - filled_qty
+    if remaining <= 0:
+        raise ValueError("남은 목표 수량이 없습니다")
+    end = end_condition(S, K, P)
+    if end is not None:
+        return Reprice(False, reason=end)
+    L = reprice_limit(S, P)
+    r_pct = (L - K) / L * 100
+    if r_pct < Decimal(str(RISK["MIN_R_PCT"])) or r_pct > Decimal(str(RISK["MAX_R_PCT"])):
+        return Reprice(False, reason="RISK_LIMIT")
+    per_share_risk = L - K
+    uc = _uc(L)
+    qty = min(remaining,
+              _floor_div(planned_risk - filled_risk, per_share_risk),
+              _floor_div(room.position_value, uc),
+              _floor_div(room.sector_value, uc),
+              _floor_div(room.heat_risk, per_share_risk))
+    if qty <= 0:
+        return Reprice(False, reason="RISK_LIMIT")
+    cash = room.cash
+    q = qty
+    if _cents(q * uc) > cash:
+        q = min(qty, _floor_div(cash, uc))
+        while q < qty and _cents((q + 1) * uc) <= cash:
+            q += 1
+        while q > 0 and _cents(q * uc) > cash:
+            q -= 1
+    if q <= 0:
+        return Reprice(False, reason="INSUFFICIENT_CASH")
+    return Reprice(True, q, L, None)

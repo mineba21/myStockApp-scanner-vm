@@ -22,6 +22,7 @@ RISK = {"RISK_PCT": 0.75, "MAX_TOTAL_HEAT_PCT": 4.0, "MAX_POSITION_PCT": 15.0,
 SECTOR_CAP_PCT = 35.0
 SLEEVE_PCT = Decimal("0.30")
 LIMIT_PCT = Decimal("0.01")
+CHASE_PCT = Decimal("0.07")
 COSTS = {"buy_commission": 0.0025, "sell_commission": 0.0025, "sell_tax": 0.0000278, "slippage_bp": 10}
 
 MODES = ("OFF", "SHADOW")

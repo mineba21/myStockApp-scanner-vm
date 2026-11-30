@@ -19,9 +19,17 @@ class SubmitResult:
 
 @dataclass(frozen=True)
 class Observation:
-    state: Literal["WORKING", "FILLED"]
+    state: Literal["WORKING", "PARTIAL", "FILLED"]
     price: Decimal | None
     basis: str
+    qty: int = 0
+
+
+@dataclass(frozen=True)
+class CancelResult:
+    status: Literal["CANCELLED", "PENDING", "UNKNOWN"]
+    fill_qty: int = 0
+    fill_price: Decimal | None = None
 
 
 class ShadowExecutor:
@@ -37,10 +45,11 @@ class ShadowExecutor:
             price = buy_fill(order, q) if buy else sell_fill(order, q)
         if price is None:
             return Observation("WORKING", None, "CUR_V1:no_fill")
-        return Observation("FILLED", price, "CUR_V1:price<=limit" if buy else "CUR_V1:price>=limit")
+        qty = order.get("qty", 0) - order.get("filled_qty", 0) if buy else order.get("qty", 0)
+        return Observation("FILLED", price, "CUR_V1:price<=limit" if buy else "CUR_V1:price>=limit", qty)
 
-    def cancel(self, order: dict) -> SubmitResult:
-        return SubmitResult("ACCEPTED", order.get("broker_ref"), None)
+    def cancel(self, order: dict) -> CancelResult:
+        return CancelResult("CANCELLED")
 
 
 class LiveExecutor:

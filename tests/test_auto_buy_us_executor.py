@@ -2,7 +2,7 @@ from decimal import Decimal as D
 
 import pytest
 
-from trading.auto_buy_us.executor import LiveExecutor, ShadowExecutor
+from trading.auto_buy_us.executor import CancelResult, LiveExecutor, Observation, ShadowExecutor
 from trading.auto_buy_us.fill_model import buy_fill, has_gap, sell_fill
 from trading.auto_buy_us.market import QuoteEvidence
 
@@ -75,7 +75,7 @@ def test_live_executor_refuses():
 def test_shadow_submit_virtual_ref():
     r = ShadowExecutor().submit({})
     assert r.status == "ACCEPTED" and r.ref.startswith("V")
-    assert ShadowExecutor().cancel({}).status == "ACCEPTED"
+    assert ShadowExecutor().cancel({}) == CancelResult("CANCELLED")
 
 
 def test_shadow_observe():
@@ -89,6 +89,18 @@ def test_shadow_observe():
     assert ex.observe(order(), None).state == "WORKING"
 
 
-def test_shadow_cancel_returns_broker_ref():
-    r = ShadowExecutor().cancel({"broker_ref": "Vabc123def456"})
-    assert r.status == "ACCEPTED" and r.ref == "Vabc123def456"
+def test_shadow_cancel_and_partial_qty():
+    ex = ShadowExecutor()
+    r = ex.cancel({"broker_ref": "Vabc123def456"})
+    assert (r.status, r.fill_qty, r.fill_price) == ("CANCELLED", 0, None)
+    o = dict(order(), qty=10, filled_qty=4)
+    assert ex.observe(o, q(T + 60, "9.90")).qty == 6
+    assert ex.observe(dict(order(), qty=10), q(T + 60, "9.90")).qty == 10
+    assert ex.observe(dict(order("SELL", created_quote_as_of=T), qty=7), q(T + 60, "10.20")).qty == 7
+    assert ex.observe(o, None).qty == 0
+
+
+def test_observation_positional_compat():
+    ob = Observation("WORKING", None, "x")
+    assert ob.qty == 0
+    assert Observation("PARTIAL", D("1"), "x", 3).qty == 3

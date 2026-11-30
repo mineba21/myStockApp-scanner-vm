@@ -2,9 +2,11 @@ from decimal import Decimal as D
 
 import pytest
 
-from trading.auto_buy_us.decision import (confirm_stop, exit_limit, open_check, plan_entries, stop_check)
+from trading.auto_buy_us.decision import (Reprice, RepriceRoom, chase_cap, chase_hit, confirm_stop, end_condition,
+                                          exit_limit, open_check, plan_entries, reprice_check, reprice_limit,
+                                          stop_check)
 from trading.auto_buy_us.settings import Settings
-from trading.auto_buy_us.sizing import SleeveState
+from trading.auto_buy_us.sizing import SleeveState, unit_cost
 
 S = Settings(mode="SHADOW", mode_block=None, journal_path="", kill=False)
 
@@ -107,3 +109,97 @@ def test_exit_limit():
         exit_limit(D("0.99"), S)
     with pytest.raises(ValueError):
         exit_limit(D("1.00"), S)  # 0.99 로 내려감
+
+
+D = D
+BIG = RepriceRoom(D(100000), D(100000), D(100000), D(100000))
+UC = D(repr(unit_cost(D("106.05"))))
+
+
+def _cents(x):
+    from decimal import ROUND_HALF_UP
+    return x.quantize(D("0.01"), ROUND_HALF_UP)
+
+
+def rc(**kw):
+    base = dict(S=D(100), K=D(92), P=D(105), target_qty=10, filled_qty=0, filled_risk=D(0),
+                planned_risk=D(90), room=BIG)
+    base.update(kw)
+    return reprice_check(**base)
+
+
+def test_chase_cap_values():
+    assert chase_cap(D("100")) == D("106.99")
+    assert chase_cap(D("100.005")) == D("107.00")
+    assert chase_cap(D("10.01")) == D("10.71")
+
+
+def test_boundaries_exact():
+    assert not chase_hit(D("100"), D("106.99")) and chase_hit(D("100"), D("107")) and chase_hit(D("100"), D("108"))
+    assert not chase_hit(D("100.005"), D("107.00")) and chase_hit(D("100.005"), D("107.01"))
+    assert end_condition(D("100"), D("92"), D("92")) == "STOP_REACHED"
+    assert end_condition(D("100"), D("92"), D("107")) == "CHASE_7PCT"
+    assert end_condition(D("100"), D("92"), D("106.99")) is None
+    assert reprice_limit(D("100"), D("106.50")) == D("106.99")
+
+
+def test_reprice_limit_below_cap():
+    assert reprice_limit(D("100"), D("105.00")) == D("106.05")
+
+
+def test_reprice_risk_recalc_shrinks_qty():
+    assert rc() == Reprice(True, 6, D("106.05"), None)
+
+
+def test_reprice_partial_fill_risk():
+    v = rc(filled_qty=4, filled_risk=D(36))
+    assert (v.ok, v.qty) == (True, 3)
+
+
+def test_reprice_target_caps_qty():
+    v = rc(planned_risk=D(1000))
+    assert (v.ok, v.qty) == (True, 10)
+
+
+def test_reprice_room_limits_shrink_qty():
+    big = dict(planned_risk=D(1000))
+    v = rc(room=RepriceRoom(D(100000), 2 * UC, D(100000), D(100000)), **big)
+    assert (v.ok, v.qty) == (True, 2)
+    v = rc(room=RepriceRoom(D(100000), D(100000), 1 * UC, D(100000)), **big)
+    assert (v.ok, v.qty) == (True, 1)
+    v = rc(room=RepriceRoom(D(100000), D(100000), D(100000), D("28.10")), **big)
+    assert (v.ok, v.qty) == (True, 2)
+    for room in (RepriceRoom(D(100000), UC - D("0.01"), D(100000), D(100000)),
+                 RepriceRoom(D(100000), D(100000), D(0), D(100000)),
+                 RepriceRoom(D(100000), D(100000), D(100000), D("14.04")),
+                 RepriceRoom(D(100000), D(-5), D(100000), D(100000))):
+        assert rc(room=room, **big) == Reprice(False, reason="RISK_LIMIT")
+
+
+def test_reprice_reasons():
+    assert rc(P=D(107)) == Reprice(False, reason="CHASE_7PCT")
+    assert rc(P=D(92)) == Reprice(False, reason="STOP_REACHED")
+    assert rc(K=D(80)) == Reprice(False, reason="RISK_LIMIT")           # R 24.6%
+    assert rc(K=D("105.5"), P=D(106)) == Reprice(False, reason="RISK_LIMIT")  # R 1.4% < 3%
+    assert rc(filled_qty=4, filled_risk=D(90)) == Reprice(False, reason="RISK_LIMIT")
+    assert rc(filled_qty=4, filled_risk=D(95)) == Reprice(False, reason="RISK_LIMIT")
+    low = RepriceRoom(_cents(UC) - D("0.01"), D(100000), D(100000), D(100000))
+    assert rc(room=low) == Reprice(False, reason="INSUFFICIENT_CASH")
+    three = RepriceRoom(_cents(3 * UC), D(100000), D(100000), D(100000))
+    v = rc(room=three)
+    assert (v.ok, v.qty) == (True, 3)
+    just_under = RepriceRoom(_cents(3 * UC) - D("0.01"), D(100000), D(100000), D(100000))
+    assert rc(room=just_under).qty == 2
+
+
+def test_reprice_nothing_left_is_caller_error():
+    with pytest.raises(ValueError):
+        rc(target_qty=4, filled_qty=4)
+
+
+def test_stop_verdict_ref():
+    assert stop_check(D(92), D("91.5"), D("92.5"), S).ref == D("91.5")
+    assert confirm_stop(D(60), D("60.5"), D(92), S).ref == D("60.5")
+    v = stop_check(D("Infinity"), D(120), D(119), S)
+    assert v.action == "TRIGGER" and v.ref == D(120)
+    assert stop_check(D(92), D(100), D(100), S).ref is None
