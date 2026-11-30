@@ -526,3 +526,141 @@ def test_p2_jump_reconfirm_success_still_triggers_stop(env):
     env.tick(at(TUE, 10, 0))
     assert {r["state"] for r in _review_rows(env)} == {"EXITING"}
     assert env.events("POSITION_NEEDS_REVIEW") == []
+
+
+# ── P2-6: 인증 실패 감지·복구 ─────────────────────────────────────────
+
+NY_1002 = at(TUE, 10, 2)
+
+
+def _mrig(script, t=NY_1002):
+    from trading.auto_buy_us.limiter import CallBudget, ThrottledSession
+    from trading.auto_buy_us.market import KiwoomMarketData
+    from trading.auto_stop.brokers import LiveStopSellBroker
+    from trading.kiwoom_readonly import KiwoomConfig, KiwoomReadOnlyClient
+    clock = FakeClock(t)
+    budget = CallBudget(_settings(), clock=clock, sleep=clock.sleep)
+    session = ThrottledSession(budget)
+    fake = FakeKiwoomAdapter(clock, script).mount(session)
+    config = KiwoomConfig("k", "s", "real")
+    reader = LiveStopSellBroker(config, client=KiwoomReadOnlyClient(config, session=session), token="T",
+                                allow_orders=False)
+    budget.start_tick()
+    return KiwoomMarketData(reader, budget, _settings(), clock=clock), fake
+
+
+AUTH_8005 = {"return_code": 8005, "return_msg": "Token이 유효하지 않습니다"}
+
+
+def test_p2_quote_http_401_is_detected_as_auth_failure():
+    market, _ = _mrig({"usa20101": (401, {"return_code": -1, "return_msg": "unauthorized"})})
+    try:
+        market.quote("AAPL", "ND")
+    except Exception:
+        pass
+    assert market.token_invalid is True
+
+
+def test_p2_exchange_probe_8005_is_detected_as_auth_failure():
+    market, _ = _mrig({"usa20101": (200, AUTH_8005)})
+    try:
+        market.resolve_exchange("AAPL")
+    except Exception:
+        pass
+    assert market.token_invalid is True
+
+
+def test_p2_non_auth_errors_are_not_auth_failures():
+    """최신 main 분류 계약: 8005·HTTP 401 만 토큰 무효. 1903(조회 없음)·403·500 은 인증 오류가 아니다."""
+    from tests.auto_buy_us_fakes import NOT_FOUND
+    for script in ({"usa20101": (200, NOT_FOUND)}, {"usa20101": (403, {"return_code": -1})},
+                   {"usa20101": (500, {"return_code": -1})}):
+        market, _ = _mrig(script)
+        ev = market.quote("AAPL", "ND")
+        assert ev.valid is False and market.token_invalid is False
+
+
+def test_p2_exchange_probe_still_resolves_single_exchange():
+    from tests.auto_buy_us_fakes import NOT_FOUND
+
+    def answer(body):
+        if body.get("stex_tp") == "NY":
+            return 200, orderbook(body["stk_cd"], "NY", "10", NY_1002)
+        return 200, NOT_FOUND
+    market, fake = _mrig({"usa20101": answer})
+    assert market.resolve_exchange("IBM") == "NY" and fake.count("usa20101") == 3
+    assert market.token_invalid is False
+
+
+def _auth_error(status=401):
+    from trading.kiwoom_readonly import KiwoomError
+    err = KiwoomError(f"OAuth 토큰 발급 HTTP 오류: {status}")
+    err.kind, err.http_status, err.token_issue = "http", status, True
+    return err
+
+
+def test_p2_market_build_oauth_401_is_not_reported_as_normal_tick(env):
+    env.plan_monday(("AAA",))
+    calls = []
+
+    def factory(budget, force):
+        calls.append(force)
+        raise _auth_error(401)
+    eng = env.new_engine("A")
+    eng.market_factory = factory
+    out = env.tick(at(TUE, 9, 31), eng)
+    assert out["status"] != "OK"
+    with env.store.read() as db:
+        assert (Store.get_runtime(db, "consecutive_errors") or 0) >= 1
+    assert env.events("AUTH_FAILED")
+
+
+def test_p2_auth_failure_bounded_retry_and_recovery(env):
+    env.plan_monday(("AAA",))
+    env.market.set_price("AAA", 100)
+    state = {"fail": True}
+    calls = []
+
+    def factory(budget, force):
+        calls.append(force)
+        if state["fail"]:
+            raise _auth_error(401)
+        return env.market
+    eng = env.new_engine("A")
+    eng.market_factory = factory
+    assert env.tick(at(TUE, 9, 31), eng)["status"] == "AUTH_ERROR"
+    env.tick(at(TUE, 9, 31, 30), eng)                  # 재발급 쉬는 시간(60초) 안: 시장 어댑터를 만들지 않는다
+    assert len(calls) == 1
+    state["fail"] = False
+    out = env.tick(at(TUE, 9, 32, 31), eng)
+    assert len(calls) == 2 and out["status"] == "OK"
+    with env.store.read() as db:
+        assert not (Store.get_runtime(db, "auth_state") or {}).get("open")
+    assert env.events("AUTH_RECOVERED")
+
+
+def test_p2_quote_auth_failure_stops_tick_and_forces_refresh_next(env):
+    env.plan_monday(("AAA", "BBB"))
+    env.market.set_price("AAA", 100)
+    env.market.set_price("BBB", 100)
+    forced = []
+    eng = env.new_engine("A")
+
+    def factory(budget, force):
+        forced.append(force)
+        return env.market
+    eng.market_factory = factory
+
+    def hook(kind, ticker):
+        from trading.auto_buy_us.market import AuthFailed
+        if kind == "quote" and len(forced) == 1:
+            env.market.token_invalid = True
+            raise AuthFailed("usa20101 HTTP 401")
+    env.market.hook = hook
+    out = env.tick(at(TUE, 9, 31), eng)
+    assert out["status"] == "AUTH_ERROR"
+    assert len([c for c in env.market.calls if c[1] == "quote"]) == 1      # 무효 토큰으로 더 조회하지 않는다
+    env.market.hook = None
+    env.market.token_invalid = False
+    env.tick(at(TUE, 9, 32, 31), eng)
+    assert forced == [False, True]                                          # 다음 tick 에 1회 강제 갱신

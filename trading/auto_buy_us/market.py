@@ -16,7 +16,7 @@ import requests
 from trading.auto_buy_us.limiter import BudgetExhausted, CallBudget, RateLimited, ThrottledSession
 from trading.auto_buy_us.settings import ACCOUNT_PROFILE
 from trading.auto_buy_us.store import LeaseLost
-from trading.auto_stop.brokers import BalanceUnavailable, LiveStopSellBroker
+from trading.auto_stop.brokers import US_EXCHANGES, BalanceUnavailable, LiveStopSellBroker
 from trading.auto_stop.quotes import QuoteUnavailable, validate
 from trading.auto_stop.us_calendar import market_clock
 from trading.kiwoom_readonly import KiwoomConfig, KiwoomError, KiwoomReadOnlyClient
@@ -25,7 +25,6 @@ QUOTE_SOURCE = "KIWOOM_USA20101"
 TOKEN_REASON = "auto_buy_us_tick"     # 토큰 발급 기록(S01 저널 auth_token_events 에도 쌓임)에서 SHADOW 발급을 구분
 # SHADOW 조회가 마지막으로 쓴 토큰 발급 세대 (프로세스 메모리, web.kiwoom_holdings 세대와 같은 범위).
 _LAST_TOKEN_GEN: int | None = None
-_TOKEN_MARKERS = ("8005", "Token이 유효하지 않")
 _READ_ERRORS = (KiwoomError, requests.RequestException)
 
 
@@ -53,6 +52,23 @@ class AccountSnapshot:
 
 
 AFTER_CLOSE = "AFTER_CLOSE"
+
+
+class AuthFailed(Exception):
+    """인증 실패 확인 (최신 main 분류 계약: 업무 응답 8005·HTTP 401, 토큰 발급 실패). 그 tick 조회를 멈춘다."""
+
+
+def auth_failure(exc: BaseException) -> bool:
+    """S01 auth_recovery.token_invalid(8005·401, 감싼 예외까지)와 토큰 발급 실패(token_issue) 표시로만 판단한다.
+    403·1903·5xx·시세 내용 오류는 인증 오류가 아니다. S01 코드는 import 만 한다."""
+    from trading.auto_stop.auth_recovery import token_invalid
+    seen, e = set(), exc
+    while e is not None and id(e) not in seen:
+        seen.add(id(e))
+        if getattr(e, "token_issue", False) and not getattr(e, "not_sent", False):
+            return True
+        e = e.__cause__ or e.__context__
+    return token_invalid(exc) is not None
 
 
 class ReadBlocked(RuntimeError):
@@ -122,9 +138,14 @@ class KiwoomMarketData:
         self.token_gen = getattr(reader, "token_gen", None)
 
     def _note(self, exc: BaseException) -> str:
+        """오류 원문. 예산 예외는 다시 올리고, 인증 실패면 token_invalid 를 세우고 AuthFailed 를 올린다."""
+        budget_exc = _budget_cause(exc)
+        if budget_exc is not None:
+            raise budget_exc from None          # tick 즉시 정지 (invalid 근거로 남기지 않는다)
         text = _chain_text(exc)
-        if any(marker in text for marker in _TOKEN_MARKERS):
+        if auth_failure(exc):
             self.token_invalid = True
+            raise AuthFailed(text) from exc
         return text
 
     def quote(self, ticker: str, exchange: str) -> QuoteEvidence:
@@ -133,9 +154,6 @@ class KiwoomMarketData:
         try:
             q = self.reader.quote(ticker, exchange)
         except (QuoteUnavailable, *_READ_ERRORS) as exc:
-            budget_exc = _budget_cause(exc)
-            if budget_exc is not None:
-                raise budget_exc from None          # tick 즉시 정지 (invalid 시세 근거로 남기지 않는다)
             return QuoteEvidence(ticker, exchange, requested, self.clock(), None, None,
                                  QUOTE_SOURCE, False, self._note(exc))
         received = self.clock()
@@ -145,15 +163,25 @@ class KiwoomMarketData:
                                          q.source, reason is None, reason), clk.session)
 
     def resolve_exchange(self, ticker: str) -> str | None:
-        """세 거래소 중 정확히 하나만 응답하면 그 거래소. 모호·미확인·일시 오류는 None."""
-        try:
-            return self.reader.probe_exchange(ticker.strip().upper()).exchange
-        except (QuoteUnavailable, requests.RequestException) as exc:
-            budget_exc = _budget_cause(exc)
-            if budget_exc is not None:
-                raise budget_exc from None
-            self._note(exc)
-            return None
+        """세 거래소 중 정확히 하나만 응답하면 그 거래소. 모호·미확인·일시 오류는 None.
+
+        S01 probe_exchange 는 실패 원인을 버리므로(인증 오류 8005 를 '미확정'으로 숨김) 같은 규칙을 시세 조회
+        (reader.quote, 원인 사슬 보존)로 직접 판단한다: 1903(조회 없음)·응답 종목 불일치는 '그 거래소 아님',
+        그 밖의 오류는 미확정, 인증 실패는 AuthFailed.
+        """
+        ticker = ticker.strip().upper()
+        found, failed = [], False
+        for exchange in US_EXCHANGES:
+            try:
+                self.reader.quote(ticker, exchange)
+            except (QuoteUnavailable, *_READ_ERRORS) as exc:
+                text = self._note(exc)
+                if "[1903:" in text or getattr(exc, "responded", False):
+                    continue
+                failed = True
+                continue
+            found.append(exchange)
+        return found[0] if not failed and len(found) == 1 else None
 
     def account_snapshot(self) -> AccountSnapshot:
         client, token = self.reader.client, self.reader.token

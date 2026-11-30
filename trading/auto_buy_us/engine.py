@@ -20,7 +20,7 @@ from trading.auto_buy_us.decision import confirm_stop, exit_limit, open_check, p
 from trading.auto_buy_us.executor import ShadowExecutor
 from trading.auto_buy_us.fill_model import has_gap
 from trading.auto_buy_us.limiter import BudgetExhausted, CallBudget, JournalBudgetState, RateLimited
-from trading.auto_buy_us.market import AFTER_CLOSE, AccountSnapshot, ReadBlocked, close_guard
+from trading.auto_buy_us.market import AFTER_CLOSE, AccountSnapshot, AuthFailed, ReadBlocked, auth_failure, close_guard
 from trading.auto_buy_us.settings import STRATEGIES
 from trading.auto_buy_us.signals import capture_day
 from trading.auto_buy_us.store import LeaseLost, Store
@@ -37,6 +37,8 @@ RT_ERRORS, RT_CLOSED, RT_EXCHANGES = "consecutive_errors", "closed_day", "exchan
 RT_TOKEN, RT_HEARTBEAT, RT_PENDING_DAY = "token_invalid", "heartbeat", "sleeve_pending_day"
 RT_NOTIFY_INFLIGHT = "notify_inflight"
 RT_CLOSE_FAILED = "close_failed"
+RT_AUTH = "auth_state"
+AUTH_RETRY_SEC = 60        # 인증 실패 뒤 시장 어댑터(토큰 발급) 재시도 간격. 키움 공식 제한이 아니라 반복 발급 방지용 내부 정책
 RT_ERROR_DEDUPE = "error_dedupe"
 
 
@@ -128,7 +130,22 @@ class Engine:
         s = self.settings
         with self.store.read() as db:
             errors = Store.get_runtime(db, RT_ERRORS) or 0
+            auth = dict(Store.get_runtime(db, RT_AUTH) or {})
+        # 인증 미복구 중에는 재시도 간격 동안 조회 자체를 하지 않으므로 신규 판단이 생기지 않는다. 재시도에서 실제 유효
+        # 응답을 받으면 그것이 복구 근거라 그 tick 의 판단은 정상 진행한다 (held 에 섞지 않는다).
         held = errors >= s.max_consecutive_errors
+        try:
+            status = self._work_inner(now, clk, held)
+        except AuthFailed as exc:
+            self._auth_failed(now, exc, "read")
+            self._save_token_flag()
+            return "AUTH_ERROR"
+        with self.store.read() as db:
+            if (Store.get_runtime(db, RT_AUTH) or {}).get("open"):
+                return "AUTH_ERROR"
+        return status
+
+    def _work_inner(self, now, clk, held: bool) -> str:
         last = self._last_closed_session(now)
         self._expire_due(now)
         closed = True
@@ -188,6 +205,11 @@ class Engine:
             return self._market
         with self.store.read() as db:
             force = bool(Store.get_runtime(db, RT_TOKEN))
+            auth = dict(Store.get_runtime(db, RT_AUTH) or {})
+        if auth.get("open") and self.clock() < float(auth.get("next_retry_at") or 0):
+            self._market_failed = True                 # 인증 실패 뒤 재시도 간격 안: 토큰 발급·조회를 하지 않는다
+            self.actions["auth_retry_wait"] += 1
+            return None
         self._renew()
         try:
             self._market = self.market_factory(self.budget, force)
@@ -201,10 +223,36 @@ class Engine:
             self._note_error("market_build", {}, exc, level="WARN", kind="READ_BLOCKED")
         except Exception as exc:
             self._market_failed = True
+            if auth_failure(exc):
+                raise AuthFailed(f"시장 어댑터 생성(토큰 발급) 인증 실패: {type(exc).__name__}: {exc}") from exc
             self._note_error("market_build", {}, exc)
         else:
             self._renew()
         return self._market
+
+    def _auth_failed(self, now, exc, where):
+        """인증 실패 기록: auth_state 열기·재시도 시각, 연속 오류 +1, URGENT AUTH_FAILED (중복 억제)."""
+        self.actions["auth_failed"] += 1
+        with self.store.tx() as db:
+            st = dict(Store.get_runtime(db, RT_AUTH) or {})
+            if not st.get("open"):
+                st.update(open=True, first_at=now, count=0)
+            st.update(last_at=now, count=int(st.get("count") or 0) + 1, where=where,
+                      error=f"{type(exc).__name__}: {str(exc)[:200]}", next_retry_at=now + AUTH_RETRY_SEC)
+            Store.set_runtime(db, RT_AUTH, st)
+        self._set_errors(None)
+        self._note_error("auth", {"where": where}, exc, kind="AUTH_FAILED")
+
+    def _auth_ok(self, now):
+        """실제 응답을 받았다: 열린 인증 장애를 닫는다 (INFO AUTH_RECOVERED)."""
+        with self.store.read() as db:
+            st = dict(Store.get_runtime(db, RT_AUTH) or {})
+        if not st.get("open"):
+            return
+        with self.store.tx() as db:
+            Store.set_runtime(db, RT_AUTH, {"open": False, "recovered_at": now, "last": st})
+            Store.event(db, "INFO", "AUTH_RECOVERED", now, failures=st.get("count"), first_at=st.get("first_at"))
+        self.actions["auth_recovered"] += 1
 
     def _save_token_flag(self):
         m = self._market
@@ -363,6 +411,8 @@ class Engine:
             if market is None:
                 return
             fresh = self._call(market.account_snapshot)
+            if fresh.complete:
+                self._auth_ok(self.clock())
             try:
                 with self.store.tx() as db:
                     ledger.record_account_snapshot(db, fresh)
@@ -407,7 +457,7 @@ class Engine:
             try:
                 for t in missing:
                     exchanges[t] = self._call(market.resolve_exchange, t)
-            except (BudgetExhausted, RateLimited):
+            except (BudgetExhausted, RateLimited, AuthFailed):
                 self._save_exchanges(exchanges)      # 진행분 보존 (LeaseLost 는 쓰기 없이 전파)
                 raise
             self._save_exchanges(exchanges)
@@ -511,6 +561,7 @@ class Engine:
             if held and q.valid:
                 break
         if valid_n:
+            self._auth_ok(self.clock())
             self._set_errors(0)
         elif invalid_n or rate_limited:
             self._set_errors(None)
@@ -664,7 +715,7 @@ class Engine:
         self._renew()
         try:
             q2 = close_guard(market.quote(ticker, ex), clk.session)
-        except (RateLimited, BudgetExhausted) as exc:
+        except (RateLimited, BudgetExhausted, AuthFailed) as exc:
             # 재확인 조회 실패: 급변을 확인할 수 없으므로 자동 판정을 멈추고 운영자 확인으로 넘긴다 (가상 체결 없음)
             self._review_unconfirmed(ticker, items, "JUMP_RECONFIRM_FAILED", f"{type(exc).__name__}: {exc}", None)
             raise

@@ -210,10 +210,12 @@ def test_quote_premarket_invalid(fake):
     assert ev.valid is False and "개장 이전" in ev.invalid_reason
 
 
-def test_invalid_token_response_is_invalid_quote(fake):
+def test_invalid_token_response_raises_auth_failed(fake):
+    """8005 는 무효 시세로 숨기지 않고 AuthFailed 로 올린다 (Codex P2: 인증 실패 감지)."""
+    from trading.auto_buy_us.market import AuthFailed
     rig = fake(script={"usa20101": (200, INVALID_TOKEN)})
-    ev = rig.market.quote("AAPL", "ND")
-    assert ev.valid is False and ev.price is None and ev.as_of is None
+    with pytest.raises(AuthFailed):
+        rig.market.quote("AAPL", "ND")
     assert rig.market.token_invalid is True
     assert rig.fake.count() == 1
 
@@ -277,11 +279,21 @@ def test_account_snapshot_incomplete_not_zero(fake):
 
 def test_account_snapshot_kiwoom_error(fake):
     script = _account_script([{"crnc_code": "USD", "evlt_amt": "1"}])
-    script["ust21110"] = (200, INVALID_TOKEN)
+    script["ust21110"] = (500, {"return_code": -1})
     rig = fake(script=script)
     snap = rig.market.account_snapshot()
-    assert snap.complete is False and "8005" in snap.reason
+    assert snap.complete is False and "500" in snap.reason
     assert snap.net_asset_usd is None and snap.orderable_cash_usd is None and snap.holdings_count is None
+    assert rig.market.token_invalid is False
+
+
+def test_account_snapshot_auth_error_raises(fake):
+    from trading.auto_buy_us.market import AuthFailed
+    script = _account_script([{"crnc_code": "USD", "evlt_amt": "1"}])
+    script["ust21110"] = (200, INVALID_TOKEN)
+    rig = fake(script=script)
+    with pytest.raises(AuthFailed):
+        rig.market.account_snapshot()
     assert rig.market.token_invalid is True
 
 

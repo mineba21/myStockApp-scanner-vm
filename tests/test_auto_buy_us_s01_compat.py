@@ -116,9 +116,11 @@ def test_shadow_reader_has_no_s01_auth_recovery_or_read_budget(settings):
 def test_shadow_invalid_token_does_not_issue_or_record(settings):
     """8005 를 받아도 SHADOW 는 그 자리에서 재발급하지 않는다 (다음 tick 에 stale_gen 으로만)."""
     from web import kiwoom_holdings as kh
+    from trading.auto_buy_us.market import AuthFailed
     _, _, fake, _, market = _rig(settings, script={"usa20101": (200, INVALID_TOKEN)})
-    ev = market.quote("AAPL", "ND")
-    assert ev.valid is False and market.token_invalid is True
+    with pytest.raises(AuthFailed):
+        market.quote("AAPL", "ND")
+    assert market.token_invalid is True
     assert fake.count("oauth") == 0
     assert kh.drain_token_events() == []
 
