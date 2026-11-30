@@ -483,6 +483,54 @@ def record_sell_fill(db, order_id: int, price: Decimal, q_id: int, now: float) -
                 Decimal(sl["realized_pnl"]) + proceeds - cost, sl)
 
 
+def lot_cost(db, position) -> Decimal:
+    """로트 원가: 연결된 체결이 있으면 체결별 센트 반올림 합, abu0001 로트는 평균 진입가로 환산."""
+    fills = db.execute("SELECT f.qty, f.price FROM abu_fills f JOIN abu_orders o ON o.id=f.order_id "
+                       "WHERE f.position_id=? AND o.side='BUY' ORDER BY f.order_id, f.cum_qty", (position["id"],)).fetchall()
+    if not fills:
+        return _cents(position["qty"] * _per_unit(unit_cost, Decimal(position["entry_price"])))
+    return sum((_cents(f["qty"] * _per_unit(unit_cost, Decimal(f["price"]))) for f in fills), Decimal("0"))
+
+
+def is_late_lot(db, position_id: int) -> bool:
+    """같은 사이클(주문 decision_id)에 이미 CLOSED 된 다른 로트가 있으면 True. 연결 체결이 없으면 False."""
+    return db.execute(
+        "SELECT 1 FROM abu_fills f JOIN abu_orders o ON o.id=f.order_id "
+        "JOIN abu_orders o2 ON o2.decision_id=o.decision_id JOIN abu_fills f2 ON f2.order_id=o2.id "
+        "JOIN abu_positions p2 ON p2.id=f2.position_id "
+        "WHERE f.position_id=? AND o.side='BUY' AND o2.side='BUY' AND p2.id!=? AND p2.state='CLOSED' LIMIT 1",
+        (position_id, position_id)).fetchone() is not None
+
+
+def stop_exit(db, position_id: int, ref_price: Decimal, q_id: int | None, now: float, *,
+              reason: Literal["STOP", "STOP_LATE_FILL"]) -> int:
+    """OPEN 로트를 즉시 가상 청산. 체결가는 ref_price 그대로, 10bp 는 unit_proceeds 에서 한 번만 적용.
+    SELL 주문(FILLED)·체결·현금·실현손익·포지션 CLOSED 를 한 트랜잭션에 쓴다. 이미 CLOSED 면 StaleState."""
+    if reason not in ("STOP", "STOP_LATE_FILL"):
+        raise ValueError(f"reason 은 STOP/STOP_LATE_FILL 이어야 합니다: {reason!r}")
+    from trading.auto_stop.us_calendar import ny_date
+    pos = _position(db, position_id)
+    if pos["state"] != "OPEN":
+        raise StaleState(f"position {position_id}: OPEN 이 아닙니다.")
+    qty = pos["qty"]
+    cost = lot_cost(db, pos)
+    proceeds = _cents(qty * _per_unit(unit_proceeds, ref_price))
+    sl = _sleeve_cash(db, pos["strategy"])
+    _position_move(db, position_id, ("OPEN",), "CLOSED",
+                   {"exit_price": str(ref_price), "exit_reason": reason, "closed_at": now})
+    sid = _insert_order(
+        db, now, strategy=pos["strategy"], side="SELL", kind="STOP_EXIT", position_id=position_id,
+        ticker=pos["ticker"], exchange=pos["exchange"], qty=qty, limit_price=str(ref_price), state="FILLED",
+        executor="SHADOW", fill_model=FILL_MODEL, created_quote_id=q_id, session_day=ny_date(now).isoformat(),
+        ended_at=now, end_reason=reason)
+    db.execute("INSERT INTO abu_fills(order_id,cum_qty,qty,price,at,quote_id,model,basis,position_id) "
+               "VALUES(?,?,?,?,?,?,?,?,?)",
+               (sid, qty, qty, str(ref_price), now, q_id, FILL_MODEL, "STOP_EXIT:" + reason, position_id))
+    _sleeve_set(db, pos["strategy"], Decimal(sl["cash"]) + proceeds,
+                Decimal(sl["realized_pnl"]) + proceeds - cost, sl)
+    return sid
+
+
 def reprice_sell(db, order_id: int, limit: Decimal, q_id: int, quote_as_of: float, now: float) -> int:
     o = _order(db, order_id, "SELL", "WORKING")
     pos = _position(db, o["position_id"])
