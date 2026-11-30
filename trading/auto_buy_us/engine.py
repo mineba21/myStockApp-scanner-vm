@@ -564,6 +564,11 @@ class Engine:
                 continue            # 이전 세션 BUY 는 만료 처리 몫이다 (다음 세션 시세로 시작·체결 금지)
             with self._guard(db, "buy", order_id=o["id"], ticker=ticker):
                 if o["state"] == "PLANNED":
+                    # 개장 30분 개시 기한을 상태 전환 직전에 다시 본다 (tick 시작 시각이 아니라 시세 수신·쓰기 시각).
+                    if max(self.clock(), q.received_at) >= clk.session.open_ts + s.open_check_wait_min * 60:
+                        ledger.end_buy(db, o["id"], "NOT_STARTED", "NO_VALID_QUOTE_30M", now)
+                        self.actions["not_started"] += 1
+                        continue
                     if held:            # 오류 보류 중 유효 시세: 시작하지 않고 BLOCKED
                         ledger.end_buy(db, o["id"], "BLOCKED", "ERROR_HOLD", now)
                         self.actions["blocked"] += 1

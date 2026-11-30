@@ -300,3 +300,52 @@ def test_p1_early_close_friday_sell_carries_over_weekend(env):
     sells = env.orders(side="SELL", strategy="B00")
     assert sells[0]["state"] == "CANCELLED"
     assert all(not (s["kind"] == "ORIGINAL" and s["state"] == "FILLED") for s in sells)
+
+
+# ── P1-3: 개장 30분 기한을 주문 생성 시점에 다시 검사 ─────────────────
+
+def test_p1_quote_returning_after_open_deadline_does_not_start_buy(env):
+    env.plan_monday(("AAA",))
+    env.market.set_price("AAA", 100)
+
+    def slow(kind, ticker):
+        if kind == "quote":
+            env.clock.advance(2)                      # 09:59:59 에 보낸 조회가 10:00:01 에 돌아온다
+    env.market.hook = slow
+    env.tick(at(TUE, 9, 59, 59))
+    buys = env.orders(side="BUY", ticker="AAA")
+    assert all(o["state"] != "WORKING" for o in buys)
+    assert {(o["state"], o["end_reason"]) for o in buys} == {("NOT_STARTED", "NO_VALID_QUOTE_30M")}
+
+
+def test_p1_quote_returning_before_deadline_still_starts(env):
+    env.plan_monday(("AAA",))
+    env.market.set_price("AAA", 100)
+    env.tick(at(TUE, 9, 59, 50))
+    assert {o["state"] for o in env.orders(side="BUY", ticker="AAA")} == {"WORKING"}
+
+
+def test_p1_started_order_may_fill_after_open_deadline(env):
+    """이미 정상 개시된 WORKING 매수는 기한 뒤에도 만료 시각까지 체결될 수 있다 (개시 기한 ≠ 체결 허용 기간)."""
+    env.plan_monday(("AAA",))
+    env.market.set_price("AAA", 100)
+    env.tick(at(TUE, 9, 59, 50))
+    env.tick(at(TUE, 10, 5))
+    assert {o["state"] for o in env.orders(side="BUY", ticker="AAA")} == {"FILLED"}
+
+
+@pytest.mark.parametrize("signal_day,trade_day", [
+    ((2026, 11, 25), (2026, 11, 27)),     # 추수감사절 다음 날 조기폐장일
+    ((2026, 3, 6), (2026, 3, 9)),         # DST 시작 다음 거래일 (뉴욕 09:30 = UTC 13:30)
+])
+def test_p1_open_deadline_on_early_close_and_dst_days(env, signal_day, trade_day):
+    from datetime import date
+    sd, td = date(*signal_day), date(*trade_day)
+    env.scan(sd, ["AAA"])
+    env.market.exchanges["AAA"] = "NAS"
+    env.tick(at(sd, 17))
+    env.market.set_price("AAA", 100)
+    env.market.hook = lambda kind, ticker: env.clock.advance(2) if kind == "quote" else None
+    env.tick(at(td, 9, 59, 59))
+    buys = env.orders(side="BUY", ticker="AAA")
+    assert buys and {o["state"] for o in buys} == {"NOT_STARTED"}
