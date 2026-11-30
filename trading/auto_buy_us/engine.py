@@ -146,6 +146,8 @@ class Engine:
                         Store.event(db, "URGENT", "RECOVERY_FAILED", now, reason=reason, problems=problems[:20])
                 except Exception:                      # 잠금 대기 초과 포함: 이번 tick 은 보류, 다음 tick 에 다시 점검
                     log.error("[자동매수 SHADOW] recovery_hold 기록 실패 (다음 tick 에 다시 점검)", exc_info=True)
+                    self._notify_direct("URGENT", "RECOVERY_FAILED", reason=reason,
+                                        note="저널에 recovery_hold 를 기록하지 못했습니다. 다음 tick 에 다시 점검합니다.")
                 return "ERROR_HOLD"
             if phase is not None:
                 with self.store.tx() as db:
@@ -257,15 +259,22 @@ class Engine:
         if not self._errors:
             return
         errors, self._errors = self._errors, []
-        with self.store.tx() as db:
-            seen = {k: t for k, t in (Store.get_runtime(db, RT_ERROR_DEDUPE) or {}).items()
-                    if now - t < ERROR_DEDUPE_SEC}             # 창 밖 항목 정리
-            for level, kind, step, ctx, text, key in errors:
-                if key in seen:
-                    continue
-                seen[key] = now
-                Store.event(db, level, kind, now, step=step, error=text, **ctx)
-            Store.set_runtime(db, RT_ERROR_DEDUPE, seen)
+        try:
+            with self.store.tx() as db:
+                seen = {k: t for k, t in (Store.get_runtime(db, RT_ERROR_DEDUPE) or {}).items()
+                        if now - t < ERROR_DEDUPE_SEC}             # 창 밖 항목 정리
+                for level, kind, step, ctx, text, key in errors:
+                    if key in seen:
+                        continue
+                    seen[key] = now
+                    Store.event(db, level, kind, now, step=step, error=text, **ctx)
+                Store.set_runtime(db, RT_ERROR_DEDUPE, seen)
+        except Exception:
+            # 저널에 쓸 수 없으면 URGENT 만 직접 보낸다 (중복 억제 상태 없음: 실패가 이어지면 tick 마다 다시 보낸다).
+            log.error("[자동매수 SHADOW] 오류 이벤트 기록 실패, URGENT 는 직접 알립니다", exc_info=True)
+            for level, kind, step, ctx, text, _key in errors:
+                if level == "URGENT":
+                    self._notify_direct(level, kind, step=step, error=text, **ctx)
 
     # ── 시장 어댑터 (tick 당 지연 생성) ───────────────────────────
     def _mkt(self):
@@ -848,6 +857,16 @@ class Engine:
     def _clear_phase(self):
         with self.store.tx() as db:
             db.execute("DELETE FROM abu_runtime WHERE key=?", (RT_PHASE,))
+
+    def _notify_direct(self, level: str, kind: str, **details):
+        """저널을 거치지 않고 바로 보낸다 (저널 기록 실패 시 URGENT 용, 최선 노력). 예외는 로그만 남긴다."""
+        if self.notifier is None:
+            return
+        text = f"{kind} [저널 기록 실패, 직접 전송] {json.dumps(details, ensure_ascii=False, sort_keys=True, default=str)}"
+        try:
+            self.notifier(level, text)
+        except Exception:
+            log.warning("[자동매수 SHADOW] 직접 알림 전송 실패", exc_info=True)
 
     def _notify_safely(self):
         try:

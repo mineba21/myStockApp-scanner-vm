@@ -259,6 +259,55 @@ def test_recovery_hold_left_by_previous_worker_is_respected(env):
     assert env.market.calls
 
 
+@pytest.mark.parametrize("raw", ['"abc"', "not json {"])
+def test_recovery_unreadable_runtime_holds(env, raw):
+    """복구 점검이 runtime 값을 해석하지 못하면(잘못된 값·깨진 JSON) 확인할 수 없으므로 영속 보류한다 (HTTP 0)."""
+    with env.store.tx() as db:
+        db.execute("INSERT INTO abu_runtime(key,value) VALUES('api_cooldown_until', ?)", (raw,))
+    env.scan(MON, ["AAA"])
+    env.market.exchanges["AAA"] = "NAS"
+    assert env.tick(at(MON, 17))["status"] == "ERROR_HOLD"
+    hold = _runtime(env, "recovery_hold")
+    assert hold and "읽을 수 없습니다" in hold["reason"]
+    ev = env.events("RECOVERY_FAILED")
+    assert len(ev) == 1 and ev[0]["level"] == "URGENT"
+    assert env.market.calls == [] and env.lock.recovered is False
+    assert env.tick(at(MON, 17, 5))["status"] == "ERROR_HOLD" and env.market.calls == []
+
+
+def test_urgent_reaches_notifier_when_journal_unwritable(env, monkeypatch):
+    env.plan_monday(("AAA",))
+    env.market.set_price("AAA", 100)
+    env.market.rate_limited.add("AAA")
+    real = Store.set_runtime
+
+    def fake(db, k, value):
+        if k in ("api_cooldown_until", "error_dedupe"):        # 쿨다운 기록도, 오류 이벤트 기록도 실패
+            raise sqlite3.OperationalError("disk I/O error")
+        return real(db, k, value)
+    monkeypatch.setattr(Store, "set_runtime", staticmethod(fake))
+    env.notes.clear()
+    env.tick(at(TUE, 9, 31))
+    assert env.events("COOLDOWN_PERSIST_FAILED") == []          # 저널에는 남지 못했다
+    assert any(sev == "URGENT" and "COOLDOWN_PERSIST_FAILED" in text and "직접 전송" in text
+               for sev, text in env.notes)
+
+
+def test_recovery_failed_reaches_notifier_when_hold_unwritable(env, monkeypatch):
+    _put_bad_position(env)
+    real = Store.set_runtime
+
+    def fake(db, k, value):
+        if k == "recovery_hold":
+            raise sqlite3.OperationalError("database is locked")
+        return real(db, k, value)
+    monkeypatch.setattr(Store, "set_runtime", staticmethod(fake))
+    assert env.tick(at(MON, 17))["status"] == "ERROR_HOLD"
+    assert _runtime(env, "recovery_hold") is None and env.events("RECOVERY_FAILED") == []
+    assert any(sev == "URGENT" and "RECOVERY_FAILED" in text and "ZZZ" in text for sev, text in env.notes)
+    assert env.market.calls == [] and env.lock.recovered is False
+
+
 def test_recovery_db_busy_retries_without_hold(env):
     _set_runtime(env, "api_phase", {"pid": 4242, "lock_acquired_at": 1.0, "started_at": 2.0})
     other = sqlite3.connect(env.path, timeout=0, isolation_level=None)
@@ -299,6 +348,7 @@ def test_second_lock_same_process_is_busy(env):
     assert len(buys) == len({(o["strategy"], o["ticker"]) for o in buys})
     assert env.q("SELECT order_id, COUNT(*) n FROM abu_order_events WHERE to_state='WORKING' "
                  "GROUP BY order_id HAVING n > 1") == []
+    assert env.q("SELECT * FROM abu_fills") == []
     assert other.tick()["status"] == "BUSY"                       # tick 사이에도 잠금이 풀리지 않는다
     assert env.lock.held()
 
