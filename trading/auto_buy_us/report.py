@@ -6,9 +6,9 @@ from __future__ import annotations
 
 import json
 from datetime import date, datetime, time as dtime, timedelta, timezone
-from decimal import ROUND_HALF_EVEN, Decimal
+from decimal import ROUND_HALF_EVEN, ROUND_HALF_UP, Decimal
 
-from trading.auto_buy_us.ledger import sleeve_inputs
+from trading.auto_buy_us.ledger import lot_cost, sleeve_inputs
 from trading.auto_buy_us.settings import STRATEGIES
 from trading.auto_buy_us.sizing import unit_cost, unit_proceeds
 from trading.auto_buy_us.store import Store
@@ -18,6 +18,11 @@ MILESTONE_DAYS = (5, 20, 60, 120)
 UNOBSERVED_STATES = ("EXPIRED_UNOBSERVED", "NOT_STARTED")
 FLAG_LINE = "⚠ 미완료 데이터 포함"
 CENT = Decimal("0.01")
+STOP_ASSUMPTION = ("가상 손절은 손절가 이하 첫 유효 시세(급변 시 재확인 시세)로 즉시 청산된다고 가정한다. "
+                   "실제 S01은 지정가 매도·재가격·미체결·이월이 있어 체결 가격과 시점이 다를 수 있다.")
+LATE_MARK = "지연 생성: 현금·평가는 생성 시점 원장 기준"
+OPEN_ORDER_STATES = ("PLANNED", "WORKING", "CANCEL_REQUESTED", "UNKNOWN")
+UNSTARTED_ENTRY_STATES = ("PLANNED", "NOT_STARTED", "SKIPPED_OPEN", "BLOCKED")
 
 
 def _m(x) -> str:
@@ -41,9 +46,82 @@ def priced_on(p, day: str | None) -> bool:
             and ny_date(p["last_valid_at"]).isoformat() == day)
 
 
+# ── 매수 사이클·거래 ─────────────────────────────────────────
+def _cents(x: Decimal) -> Decimal:
+    return x.quantize(CENT, ROUND_HALF_UP)
+
+
+def _order_key(o) -> tuple:
+    return ("d", o["decision_id"]) if o["decision_id"] is not None else ("o", o["id"])
+
+
+def trades(db, strategy: str) -> list[dict]:
+    """매수 사이클(decision_id)마다 한 건. 로트는 연결된 BUY 체결의 주문 decision 으로 묶는다.
+    연결 체결이 없는 abu0001 로트는 포지션 하나가 거래 하나다."""
+    groups: dict[tuple, list] = {}
+    for p in db.execute("SELECT * FROM abu_positions WHERE strategy=? ORDER BY id", (strategy,)):
+        f = db.execute("SELECT o.id, o.decision_id FROM abu_fills f JOIN abu_orders o ON o.id=f.order_id "
+                       "WHERE f.position_id=? AND o.side='BUY' ORDER BY f.order_id, f.cum_qty LIMIT 1",
+                       (p["id"],)).fetchone()
+        key = _order_key(f) if f is not None else ("p", p["id"])
+        groups.setdefault(key, []).append(p)
+    out = []
+    for key, lots in groups.items():
+        qty = sum(p["qty"] for p in lots)
+        cost = sum((lot_cost(db, p) for p in lots), Decimal(0))
+        shut = [p for p in lots if p["state"] == "CLOSED" and p["exit_price"] is not None]
+        proceeds = sum((_cents(p["qty"] * Decimal(repr(unit_proceeds(p["exit_price"])))) for p in shut), Decimal(0))
+        sq = sum(p["qty"] for p in shut)
+        live = [p for p in lots if p["state"] != "CLOSED"] or lots
+        priced = [p for p in live if p["last_valid_at"] is not None and p["last_valid_price"] is not None]
+        last = max(priced, key=lambda p: p["last_valid_at"]) if priced else None
+        closed = all(p["state"] == "CLOSED" for p in lots)
+        out.append({
+            "key": key, "strategy": strategy, "qty": qty, "cost": cost, "proceeds": proceeds,
+            "entry": sum(Decimal(p["entry_price"]) * p["qty"] for p in lots) / qty,
+            "exit": (sum(Decimal(p["exit_price"]) * p["qty"] for p in shut) / sq) if shut and sq else None,
+            "stop": lots[0]["initial_stop"], "closed": closed,
+            "last_price": last["last_valid_price"] if last else None,
+            "last_valid_at": last["last_valid_at"] if last else None,
+            "opened_day": min(p["opened_day"] for p in lots),
+            "closed_at": max(p["closed_at"] for p in lots if p["closed_at"] is not None) if closed else None,
+            "lots": len(lots),
+        })
+    return out
+
+
+def _cycles(db, strategy: str | None = None) -> list[dict]:
+    """BUY 주문을 사이클(decision_id)로 묶고 시작·종료·체결 여부를 분류한다."""
+    sql = "SELECT * FROM abu_orders WHERE side='BUY'" + (" AND strategy=?" if strategy else "") + " ORDER BY id"
+    groups: dict[tuple, list] = {}
+    for o in db.execute(sql, (strategy,) if strategy else ()):
+        groups.setdefault((o["strategy"], *_order_key(o)), []).append(o)
+    filled_orders = {r[0] for r in db.execute("SELECT DISTINCT f.order_id FROM abu_fills f "
+                                              "JOIN abu_orders o ON o.id=f.order_id WHERE o.side='BUY'")}
+    out = []
+    for key, orders in groups.items():
+        last = orders[-1]
+        entry = next((o for o in orders if o["kind"] in ("ENTRY", "ORIGINAL")), orders[0])
+        ended = all(o["state"] not in OPEN_ORDER_STATES for o in orders)
+        reason = None
+        if ended:
+            reason = "FILLED" if last["state"] == "FILLED" else (last["end_reason"] or last["state"])
+        out.append({
+            "key": key, "orders": orders, "day": orders[0]["session_day"],
+            "started": entry["state"] not in UNSTARTED_ENTRY_STATES,
+            "unobserved": last["state"] == "EXPIRED_UNOBSERVED",
+            "unobserved_any": last["state"] in UNOBSERVED_STATES,
+            "filled": any(o["state"] == "FILLED" or o["id"] in filled_orders for o in orders),
+            "ended": ended, "end_reason": reason,
+            "replaces": sum(1 for o in orders if o["kind"] == "REPLACE"),
+            "unresolved": sum(1 for o in orders if o["state"] in ("CANCEL_REQUESTED", "UNKNOWN")),
+        })
+    return out
+
+
 # ── 일 마감 ──────────────────────────────────────────────────
-def close_day(db, session_day: str, now: float) -> list[dict]:
-    """전략별 abu_daily_perf 한 행. 이미 있으면 쓰지 않고 기존 행을 돌려준다."""
+def close_day(db, session_day: str, now: float, *, late: bool = False) -> list[dict]:
+    """전략별 abu_daily_perf 한 행. 이미 있으면 쓰지 않고 기존 행을 돌려준다. late 면 항상 INCOMPLETE."""
     out = []
     for strat in _strategies(db):
         row = db.execute("SELECT * FROM abu_daily_perf WHERE strategy=? AND day=?", (strat, session_day)).fetchone()
@@ -58,14 +136,13 @@ def close_day(db, session_day: str, now: float) -> list[dict]:
                 open_value += p["qty"] * Decimal(p["last_valid_price"])
             else:
                 unpriced += 1                       # 평가가 없는 포지션은 0 도 진입가도 대입하지 않는다
-        entries = db.execute("SELECT COUNT(*) FROM abu_positions WHERE strategy=? AND opened_day<=?",
-                             (strat, session_day)).fetchone()[0]
-        closed = sum(1 for r in db.execute("SELECT closed_at FROM abu_positions WHERE strategy=? AND state='CLOSED'",
-                                           (strat,))
-                     if r["closed_at"] is not None and ny_date(r["closed_at"]).isoformat() <= session_day)
+        tr = trades(db, strat)
+        entries = sum(1 for t in tr if t["opened_day"] <= session_day)
+        closed = sum(1 for t in tr if t["closed"] and t["closed_at"] is not None
+                     and ny_date(t["closed_at"]).isoformat() <= session_day)
         rec = {"strategy": strat, "day": session_day, "equity": _m(cash + open_value), "cash": _m(cash),
                "open_value": _m(open_value), "unpriced": unpriced, "entries": entries, "closed": closed,
-               "status": "INCOMPLETE" if unpriced else "COMPLETE", "created_at": now}
+               "status": "INCOMPLETE" if (unpriced or late) else "COMPLETE", "created_at": now}
         db.execute("INSERT INTO abu_daily_perf(strategy,day,equity,cash,open_value,unpriced,entries,closed,status,"
                    "created_at) VALUES(:strategy,:day,:equity,:cash,:open_value,:unpriced,:entries,:closed,"
                    ":status,:created_at)", rec)
@@ -107,20 +184,23 @@ def metrics(db, strategy: str, day: str | None = None) -> dict:
         if peak > 0:
             mdd = max(mdd, (peak - e) / peak)
 
-    positions = [dict(r) for r in db.execute("SELECT * FROM abu_positions WHERE strategy=?", (strategy,))]
-    closed = [p for p in positions if p["state"] == "CLOSED" and p["exit_price"] is not None]
-    opened = [p for p in positions if p["state"] != "CLOSED"]
-    pnls = [p["qty"] * unit_proceeds(p["exit_price"]) - p["qty"] * unit_cost(p["entry_price"]) for p in closed]
+    tr = trades(db, strategy)
+    closed = [t for t in tr if t["closed"] and t["exit"] is not None]
+    opened = [t for t in tr if not t["closed"]]
+    pnls = [t["proceeds"] - t["cost"] for t in closed]
     gain, loss = sum(x for x in pnls if x > 0), -sum(x for x in pnls if x < 0)
-    r_closed = [x for x in (_r(p["exit_price"], p["entry_price"], p["initial_stop"]) for p in closed) if x is not None]
-    priced = [p for p in opened if priced_on(p, day)]
-    r_open = [x for x in (_r(p["last_valid_price"], p["entry_price"], p["initial_stop"]) for p in priced)
-              if x is not None]
+    r_closed = [x for x in (_r(t["exit"], t["entry"], t["stop"]) for t in closed) if x is not None]
+    priced = [t for t in opened if priced_on({"last_valid_price": t["last_price"],
+                                              "last_valid_at": t["last_valid_at"]}, day)]
+    r_open = [x for x in (_r(t["last_price"], t["entry"], t["stop"]) for t in priced) if x is not None]
+    missing = sum(1 for p in db.execute("SELECT last_valid_price, last_valid_at FROM abu_positions "
+                                        "WHERE strategy=? AND state!='CLOSED'", (strategy,)) if not priced_on(p, day))
 
-    cnt = {r[0]: r[1] for r in db.execute(
-        "SELECT state, COUNT(*) FROM abu_orders WHERE strategy=? AND side='BUY' GROUP BY state", (strategy,))}
-    filled, expired = cnt.get("FILLED", 0), cnt.get("EXPIRED", 0)
-    unobs = sum(cnt.get(s, 0) for s in UNOBSERVED_STATES)
+    cyc = _cycles(db, strategy)
+    started = [c for c in cyc if c["started"]]
+    observed = [c for c in started if not c["unobserved"]]
+    unobs = sum(1 for c in cyc if c["unobserved_any"])
+    fill_den = len(observed)
 
     state, _held = sleeve_inputs(db, strategy, priced=lambda p: priced_on(p, day)) if sl else (None, None)
     entry_heat = current_heat = None
@@ -138,13 +218,14 @@ def metrics(db, strategy: str, day: str | None = None) -> dict:
     out = {
         "strategy": strategy, "cum_return": cum, "mdd": mdd if complete else None,
         "mdd_status": f"INCOMPLETE_DAYS:{n_incomplete}" if n_incomplete else None,
-        "pf_closed": gain / loss if closed and loss > 0 else None,
+        "pf_closed": float(gain / loss) if closed and loss > 0 else None,
         "avg_r_closed": _avg(r_closed), "avg_r_incl_open": _avg(r_closed + r_open),
         "avg_r_unpriced_excluded": len(opened) - len(priced),
-        "entries": len(positions), "closed": len(closed),
-        "fill_rate": filled / (filled + expired) if filled + expired else None,
+        "mdd_excluded_days": n_incomplete, "missing_data": missing,
+        "entries": len(tr), "closed": len(closed),
+        "fill_rate": sum(1 for c in observed if c["filled"]) / fill_den if fill_den else None,
         "unobserved": unobs,
-        "observation_gap_rate": unobs / (filled + expired + unobs) if filled + expired + unobs else None,
+        "observation_gap_rate": unobs / (fill_den + unobs) if fill_den + unobs else None,
         "entry_heat": entry_heat, "current_heat": current_heat,
         "quote_invalid_rate": q_bad / q_all if q_all else None,
         "quote_freshness_p95_sec": _p95(lag),
@@ -156,9 +237,8 @@ def metrics(db, strategy: str, day: str | None = None) -> dict:
 
 def milestones(db, strategy: str) -> dict:
     n = db.execute("SELECT COUNT(DISTINCT day) FROM abu_daily_perf WHERE strategy=?", (strategy,)).fetchone()[0]
-    entries = db.execute("SELECT COUNT(*) FROM abu_positions WHERE strategy=?", (strategy,)).fetchone()[0]
-    closed = db.execute("SELECT COUNT(*) FROM abu_positions WHERE strategy=? AND state='CLOSED'",
-                        (strategy,)).fetchone()[0]
+    tr = trades(db, strategy)
+    entries, closed = len(tr), sum(1 for t in tr if t["closed"])
     # 진입 40건은 운영 마일스톤일 뿐 전략 성과 검증 완료가 아니다. 청산 40건과 따로 센다 (I9 결정).
     return {"trading_days": n, "reached": [d for d in MILESTONE_DAYS if n >= d], "entries_40": entries >= 40,
             "closed": closed, "closed_40": closed >= 40,
@@ -221,7 +301,22 @@ def _num(x, nd=2) -> str:
     return "불명" if x is None else f"{x:.{nd}f}"
 
 
-def daily_report(db, session_day: str) -> str:
+def _cycle_summary(db, session_day: str) -> str:
+    cyc = [c for c in _cycles(db) if c["day"] == session_day]
+    # 시작 전 종료(SKIPPED_OPEN 등)는 7% 종료만 센다
+    ended = [c for c in cyc if c["ended"] and (c["started"] or c["end_reason"] == "CHASE_7PCT")]
+    reasons: dict[str, int] = {}
+    for c in ended:
+        reasons[c["end_reason"]] = reasons.get(c["end_reason"], 0) + 1
+    late = db.execute("SELECT COUNT(*) FROM abu_positions WHERE exit_reason='STOP_LATE_FILL' AND closed_at>=? "
+                      "AND closed_at<?", _day_range(session_day)).fetchone()[0]
+    body = ", ".join(f"{k}: {v}" for k, v in sorted(reasons.items()))
+    return (f"매수 사이클: 시작 {sum(1 for c in cyc if c['started'])}, 재주문 {sum(c['replaces'] for c in cyc)}, "
+            f"종료 사유 {{{body}}}, 7% 종료 {reasons.get('CHASE_7PCT', 0)}, "
+            f"미확정 주문 {sum(c['unresolved'] for c in cyc)}, 늦은 체결 로트 {late}")
+
+
+def daily_report(db, session_day: str, *, late: bool = False) -> str:
     lo, hi = _day_range(session_day)
     strats = _strategies(db)
     perf = {r["strategy"]: dict(r) for r in db.execute("SELECT * FROM abu_daily_perf WHERE day=?", (session_day,))}
@@ -230,10 +325,10 @@ def daily_report(db, session_day: str) -> str:
         (session_day, *UNOBSERVED_STATES)).fetchone()[0]
     urgent = db.execute("SELECT COUNT(*) FROM abu_system_events WHERE level='URGENT' AND at>=? AND at<?",
                         (lo, hi)).fetchone()[0]
-    flagged = (unobserved > 0 or urgent > 0
+    flagged = (late or unobserved > 0 or urgent > 0
                or any(s not in perf or perf[s]["status"] != "COMPLETE" for s in strats))
 
-    lines = [FLAG_LINE] if flagged else []
+    lines = ([LATE_MARK] if late else []) + ([FLAG_LINE] if flagged else [])
     lines.append(f"[자동매수 SHADOW 일일 보고] {session_day}")
     skipped = _skipped_days(db, session_day)
     if skipped:
@@ -249,7 +344,8 @@ def daily_report(db, session_day: str) -> str:
 
     ords = db.execute("SELECT side, state, COUNT(*) n FROM abu_orders WHERE session_day=? GROUP BY side, state",
                       (session_day,)).fetchall()
-    lines += ["", "■ 주문", ", ".join(f"{r['side']} {r['state']} {r['n']}" for r in ords) or "주문 없음"]
+    lines += ["", "■ 주문", ", ".join(f"{r['side']} {r['state']} {r['n']}" for r in ords) or "주문 없음",
+              _cycle_summary(db, session_day)]
     if unobserved:
         lines.append(f"⚠ 미관측 매수 {unobserved}건 (체결 여부 불명)")
 
@@ -280,7 +376,9 @@ def daily_report(db, session_day: str) -> str:
         lines += ["", f"■ {s}",
                   f"일 평가: {day_txt}",
                   f"누적수익률 {_pct(m['cum_return'])}, MDD {_pct(m['mdd'])}"
-                  + (f" ({m['mdd_status']})" if m["mdd_status"] else ""),
+                  + (f" ({m['mdd_status']})" if m["mdd_status"] else "")
+                  + f", MDD 제외 거래일 {m['mdd_excluded_days']}일, 데이터 누락(미평가 포지션) {m['missing_data']}건"
+                  + (" — 데이터 부족: 성과 확정 불가" if m["mdd_excluded_days"] or m["missing_data"] else ""),
                   f"PF(청산) {_num(m['pf_closed'])}, 평균R 청산 {_num(m['avg_r_closed'])} / 미청산 포함 "
                   f"{_num(m['avg_r_incl_open'])} (시세 없음 제외 {m['avg_r_unpriced_excluded']})",
                   f"진입 {m['entries']}, 청산 {m['closed']}, 체결률 {_pct(m['fill_rate'])}, 미관측 {m['unobserved']}, "
@@ -291,13 +389,14 @@ def daily_report(db, session_day: str) -> str:
                   f"마일스톤: 거래일 {ms['trading_days']}, 도달 {ms['reached'] or '없음'}, "
                   f"진입40(운영 마일스톤) {ms['entries_40']}, 청산40 {ms['closed_40']}, "
                   f"판정 {ms['verdict']}, B01 {ms['b01']}, 실거래 승인 {ms['live_approval']}"]
+    lines += ["", STOP_ASSUMPTION]
     return "\n".join(lines)
 
 
-def session_reporter(db, session_day: str, now: float) -> None:
+def session_reporter(db, session_day: str, now: float, *, late: bool = False) -> None:
     """Engine 마감 단계용: 일 마감 + 보고서를 시스템 이벤트 한 건으로 남긴다 (알림 전송은 엔진 몫)."""
-    close_day(db, session_day, now)
+    close_day(db, session_day, now, late=late)
     if db.execute("SELECT 1 FROM abu_system_events WHERE kind='DAILY_REPORT' "
                   "AND json_extract(details_json,'$.day')=? LIMIT 1", (session_day,)).fetchone():
         return                                      # 그날 보고는 이미 있다 (재호출 시 중복 없음)
-    Store.event(db, "INFO", "DAILY_REPORT", now, day=session_day, text=daily_report(db, session_day))
+    Store.event(db, "INFO", "DAILY_REPORT", now, day=session_day, text=daily_report(db, session_day, late=late))

@@ -314,3 +314,158 @@ def test_session_reporter_does_not_duplicate_daily_report(store):
     with store.read() as db:
         assert db.execute("SELECT COUNT(*) FROM abu_system_events WHERE kind='DAILY_REPORT'").fetchone()[0] == 1
         assert db.execute("SELECT COUNT(*) FROM abu_daily_perf").fetchone()[0] == 3
+
+
+# ── 작업 9: 사이클 단위 지표·지연 생성·사이클 요약·가정 문구 ─────────────────
+def _dec(db, ticker, strategy="B00", day=DAY):
+    sig = _signal(db, "2026-11-23", ticker)
+    cur = db.execute("INSERT INTO abu_decisions(strategy,session_day,signal_id,ticker,verdict,stop_price,"
+                     "strategy_version,created_at) VALUES(?,?,?,?,'PLANNED','90','RT1',1.0)",
+                     (strategy, day, sig, ticker))
+    return cur.lastrowid
+
+
+def _order(db, dec, kind, state, ticker="AAA", end_reason=None, strategy="B00", day=DAY):
+    cur = db.execute("INSERT INTO abu_orders(strategy,side,kind,decision_id,ticker,exchange,qty,limit_price,state,"
+                     "executor,created_at,session_day,end_reason) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                     (strategy, "BUY", kind, dec, ticker, "NAS", 10, "100", state, "SHADOW", 1.0, day, end_reason))
+    return cur.lastrowid
+
+
+def _lot(db, order_id, qty, entry, exit_price=None, ticker="AAA", reason=None, closed_at=PRICED):
+    state = "CLOSED" if exit_price else "OPEN"
+    cur = db.execute("INSERT INTO abu_positions(strategy,ticker,exchange,qty,entry_price,initial_stop,state,opened_at,"
+                     "opened_day,closed_at,exit_price,exit_reason) VALUES('B00',?,'NAS',?,?,?,?,1.0,?,?,?,?)",
+                     (ticker, qty, entry, "90", state, DAY, closed_at if exit_price else None, exit_price, reason))
+    pid = cur.lastrowid
+    db.execute("INSERT INTO abu_fills(order_id,cum_qty,qty,price,at,position_id) VALUES(?,?,?,?,?,?)",
+               (order_id, qty, qty, entry, 1.0, pid))
+    return pid
+
+
+def test_report_contains_stop_assumption_and_cycle_summary(store):
+    with store.tx() as db:
+        report.close_day(db, DAY, NOW)
+    with store.read() as db:
+        text = report.daily_report(db, DAY)
+    assert report.STOP_ASSUMPTION in text
+    assert report.STOP_ASSUMPTION.startswith("가상 손절은 손절가 이하 첫 유효 시세(급변 시 재확인 시세)로 즉시 청산된다고")
+    assert "매수 사이클: 시작 0, 재주문 0, 종료 사유 {}, 7% 종료 0, 미확정 주문 0, 늦은 체결 로트 0" in text
+    assert text.index(report.STOP_ASSUMPTION) > text.index("■ B01")
+
+
+def test_late_report_marked_and_incomplete(store):
+    with store.tx() as db:
+        perf(db, "B00", "2026-11-20", "15000")
+        perf(db, "B00", "2026-11-23", "14000")
+        rows = report.close_day(db, DAY, NOW, late=True)
+    assert all(r["status"] == "INCOMPLETE" for r in rows)
+    with store.read() as db:
+        text = report.daily_report(db, DAY, late=True)
+        m = report.metrics(db, "B00")
+    assert text.splitlines()[0] == report.LATE_MARK == "지연 생성: 현금·평가는 생성 시점 원장 기준"
+    assert m["mdd_status"] == "INCOMPLETE_DAYS:1" and m["mdd_excluded_days"] == 1
+    with store.read() as db:
+        assert report.LATE_MARK not in report.daily_report(db, DAY)
+    with store.tx() as db:                                   # 엔진의 위치 인자 호출도 그대로 동작한다
+        report.session_reporter(db, "2026-11-25", NOW)
+        report.session_reporter(db, "2026-11-26", NOW, late=True)
+        txt = [json.loads(r[0])["text"] for r in db.execute(
+            "SELECT details_json FROM abu_system_events WHERE kind='DAILY_REPORT' ORDER BY id")]
+        st = db.execute("SELECT status FROM abu_daily_perf WHERE day='2026-11-26' AND strategy='B00'").fetchone()[0]
+    assert report.LATE_MARK not in txt[0] and txt[1].startswith(report.LATE_MARK) and st == "INCOMPLETE"
+
+
+def test_late_lot_does_not_inflate_entries_or_closed(store):
+    with store.tx() as db:
+        d = _dec(db, "AAA")
+        o1 = _order(db, d, "ENTRY", "CANCELLED", end_reason="STOP_REACHED")
+        o2 = _order(db, d, "REPLACE", "FILLED")
+        _lot(db, o1, 4, "100", "89")
+        _lot(db, o2, 6, "99", "88", reason="STOP_LATE_FILL")
+        tr = report.trades(db, "B00")
+        m = report.metrics(db, "B00", day=DAY)
+        ms = report.milestones(db, "B00")
+    assert len(tr) == 1 and tr[0]["closed"] is True and tr[0]["qty"] == 10
+    assert m["entries"] == 1 and m["closed"] == 1 and ms["closed"] == 1
+    assert tr[0]["entry"] == Decimal("99.4") and tr[0]["exit"] == Decimal("88.4")
+    expect_cost = sum(ledger._cents(q * ledger._per_unit(report.unit_cost, Decimal(px)))
+                      for q, px in ((4, "100"), (6, "99")))
+    expect_proc = sum(ledger._cents(q * ledger._per_unit(report.unit_proceeds, Decimal(px)))
+                      for q, px in ((4, "89"), (6, "88")))
+    assert tr[0]["cost"] == expect_cost and tr[0]["proceeds"] == expect_proc
+    assert tr[0]["last_valid_at"] is None and tr[0]["opened_day"] == DAY
+
+
+def test_trade_with_open_late_lot_is_not_closed(store):
+    with store.tx() as db:
+        d = _dec(db, "AAA")
+        o1 = _order(db, d, "ENTRY", "FILLED")
+        _lot(db, o1, 4, "100", "89")
+        _lot(db, o1, 6, "99")                      # 아직 OPEN 인 로트
+        m = report.metrics(db, "B00", day=DAY)
+    assert m["entries"] == 1 and m["closed"] == 0
+
+
+def test_fill_rate_per_cycle_counts_replaces_once(store):
+    with store.tx() as db:
+        d = _dec(db, "AAA")
+        o1 = _order(db, d, "ENTRY", "CANCELLED", end_reason="REPRICE")
+        o2 = _order(db, d, "REPLACE", "FILLED")
+        _lot(db, o2, 10, "100")
+        d2 = _dec(db, "BBB")
+        _order(db, d2, "ENTRY", "EXPIRED", ticker="BBB")
+        d3 = _dec(db, "CCC")
+        _order(db, d3, "ENTRY", "EXPIRED_UNOBSERVED", ticker="CCC")
+        d4 = _dec(db, "DDD")
+        _order(db, d4, "ENTRY", "SKIPPED_OPEN", ticker="DDD", end_reason="CHASE_7PCT")
+        m = report.metrics(db, "B00", day=DAY)
+    assert m["fill_rate"] == 0.5                  # 체결 1 / (시작 3 - 미관측 1)
+    assert o1 != o2
+    with store.tx() as db:
+        d = _dec(db, "ZZZ", day="2026-11-25")
+        _order(db, d, "ENTRY", "CANCELLED", ticker="ZZZ", end_reason="WINDOW_END", day="2026-11-25")
+        _order(db, d, "REPLACE", "FILLED", ticker="ZZZ", day="2026-11-25")
+        only = report.metrics(db, "B00")
+    assert only["fill_rate"] == 2 / 3
+
+
+def test_cycle_summary_counts_end_reasons(store):
+    with store.tx() as db:
+        d = _dec(db, "AAA")                         # 취소 → 재주문 → 체결 (오래된 end_reason 잔존)
+        _order(db, d, "ENTRY", "CANCELLED", end_reason="REPRICE")
+        _order(db, d, "REPLACE", "FILLED", end_reason="STOP_REACHED")
+        d2 = _dec(db, "BBB")
+        _order(db, d2, "ENTRY", "CANCELLED", ticker="BBB", end_reason="CHASE_7PCT")
+        d3 = _dec(db, "CCC")
+        _order(db, d3, "ENTRY", "SKIPPED_OPEN", ticker="CCC", end_reason="CHASE_7PCT")
+        d4 = _dec(db, "DDD")
+        _order(db, d4, "ENTRY", "CANCELLED", ticker="DDD", end_reason="REPRICE")
+        _order(db, d4, "REPLACE", "UNKNOWN", ticker="DDD")
+        d5 = _dec(db, "EEE")
+        _order(db, d5, "ENTRY", "CANCEL_REQUESTED", ticker="EEE")
+        d6 = _dec(db, "FFF")
+        _order(db, d6, "ENTRY", "NOT_STARTED", ticker="FFF")
+        late = _order(db, d, "REPLACE", "FILLED", end_reason="REPRICE")        # 같은 사이클 늦은 체결
+        _lot(db, late, 2, "100", "89", reason="STOP_LATE_FILL")
+        report.close_day(db, DAY, NOW)
+    with store.read() as db:
+        text = report.daily_report(db, DAY)
+    assert ("매수 사이클: 시작 4, 재주문 3, 종료 사유 {CHASE_7PCT: 2, FILLED: 1}, 7% 종료 2, 미확정 주문 2, "
+            "늦은 체결 로트 1") in text
+
+
+def test_report_shows_mdd_excluded_days_and_missing_data(store):
+    with store.tx() as db:
+        perf(db, "B00", "2026-11-20", "15000")
+        perf(db, "B00", "2026-11-23", "15000", "INCOMPLETE")
+        pos(db, ticker="OLD", last="120", last_at=STALE)
+        report.close_day(db, DAY, NOW)              # INCOMPLETE (미평가 1)
+    with store.read() as db:
+        text = report.daily_report(db, DAY)
+        m = report.metrics(db, "B00", day=DAY)
+        ms = report.milestones(db, "B00")
+    assert m["mdd_excluded_days"] == 2 and m["missing_data"] == 1
+    assert "MDD 제외 거래일 2일, 데이터 누락(미평가 포지션) 1건" in text and "성과 확정 불가" in text
+    assert "판정 NOT_RECOMMENDED, B01 NEED_MORE_DATA, 실거래 승인 False" in text
+    assert ms["verdict"] == "NOT_RECOMMENDED" and ms["live_approval"] is False
