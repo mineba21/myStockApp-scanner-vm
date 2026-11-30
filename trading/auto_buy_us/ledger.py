@@ -7,18 +7,21 @@ sqlite3.IntegrityError(불변 트리거·유니크 인덱스)는 잡지 않고 t
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass
 from decimal import ROUND_FLOOR, ROUND_HALF_UP, Decimal
 from typing import Callable, Literal
 
-from trading.auto_buy_us.decision import EntryPlan, OpenVerdict
+from trading.auto_buy_us.decision import EntryPlan, OpenVerdict, RepriceRoom
 from trading.auto_buy_us.market import AccountSnapshot, QuoteEvidence
-from trading.auto_buy_us.settings import (FILL_MODEL, OPEN_CHECK_BASIS, SLEEVE_PCT, STRATEGIES,
-                                          STRATEGY_VERSION)
-from trading.auto_buy_us.sizing import SleeveState, sleeve_state, unit_cost, unit_proceeds
+from trading.auto_buy_us.settings import (FILL_MODEL, OPEN_CHECK_BASIS, RISK, SECTOR_CAP_PCT, SLEEVE_PCT,
+                                          STRATEGIES, STRATEGY_VERSION)
+from trading.auto_buy_us.sizing import SleeveState, sector_of, sleeve_state, unit_cost, unit_proceeds
 from trading.auto_buy_us.store import Store
 
 CENT = Decimal("0.01")
-_LIVE_STATES = ("PLANNED", "WORKING")
+OPEN_BUY_STATES = ("PLANNED", "WORKING", "CANCEL_REQUESTED", "UNKNOWN")
+_LIVE_STATES = OPEN_BUY_STATES
+_OPEN_MARKS = ",".join("?" * len(OPEN_BUY_STATES))
 _BUY_END = {"EXPIRED": "WORKING", "EXPIRED_UNOBSERVED": "WORKING", "NOT_STARTED": "PLANNED", "BLOCKED": "PLANNED"}
 
 
@@ -55,7 +58,7 @@ def _event(db, order_id: int, frm, to: str, now: float, evidence: dict) -> None:
 
 def _move(db, order_id: int, frm: str, to: str, now: float, sets: dict | None = None,
           evidence: dict | None = None) -> None:
-    """주문 상태 조건부 전이 + 이벤트. 종료 상태면 ended_at 기록."""
+    """주문 상태 조건부 전이 + 이벤트. 종료 상태(열린 4개 상태가 아님)면 ended_at 기록."""
     sets = dict(sets or {})
     sets["state"] = to
     if to not in _LIVE_STATES:
@@ -143,10 +146,73 @@ def set_last_price(db, position_id: int, price: Decimal, at: float) -> None:
                (str(price), at, position_id))
 
 
-def sleeve_inputs(db, strategy: str, *, priced: Callable[[dict], bool] | None = None) -> tuple[SleeveState, set]:
+def _remaining(o) -> int:
+    return o["qty"] - o["filled"]
+
+
+def _open_buy_rows(db, strategy: str, exclude_order_id: int | None = None, *, planned: bool = True) -> list:
+    """열린 BUY 주문(4개 상태)과 누적 체결량·결정 정보. 잔량 = qty − filled."""
+    rows = db.execute(
+        "SELECT o.id, o.ticker, o.state, o.qty, o.limit_price, s.sector_name, d.stop_price, "
+        "COALESCE((SELECT MAX(f.cum_qty) FROM abu_fills f WHERE f.order_id=o.id), 0) AS filled "
+        f"FROM abu_orders o JOIN abu_decisions d ON d.id=o.decision_id JOIN abu_signals s ON s.id=d.signal_id "
+        f"WHERE o.strategy=? AND o.side='BUY' AND o.state IN ({_OPEN_MARKS}) ORDER BY o.id",
+        (strategy, *OPEN_BUY_STATES)).fetchall()
+    return [r for r in rows if r["id"] != exclude_order_id and r["qty"] - r["filled"] > 0
+            and (planned or r["state"] != "PLANNED")]
+
+
+def filled_qty(db, order_id: int) -> int:
+    r = db.execute("SELECT MAX(cum_qty) FROM abu_fills WHERE order_id=?", (order_id,)).fetchone()
+    return r[0] or 0
+
+
+def _decision_stop(db, decision_id: int) -> Decimal:
+    d = db.execute("SELECT stop_price FROM abu_decisions WHERE id=?", (decision_id,)).fetchone()
+    if d is None or d["stop_price"] is None:
+        raise StaleState(f"decision {decision_id}: 손절가가 없습니다.")
+    return Decimal(d["stop_price"])
+
+
+def cycle_fills(db, decision_id: int) -> tuple[int, Decimal]:
+    """사이클(결정) BUY 체결 수량 합과 Σ qty×(price − K)."""
+    K = _decision_stop(db, decision_id)
+    qty, risk = 0, Decimal(0)
+    for f in db.execute("SELECT f.qty, f.price FROM abu_fills f JOIN abu_orders o ON o.id=f.order_id "
+                        "WHERE o.decision_id=? AND o.side='BUY'", (decision_id,)):
+        qty += f["qty"]
+        risk += f["qty"] * (Decimal(f["price"]) - K)
+    return qty, risk
+
+
+def replace_count(db, decision_id: int) -> int:
+    return db.execute("SELECT COUNT(*) FROM abu_orders WHERE decision_id=? AND kind='REPLACE'",
+                      (decision_id,)).fetchone()[0]
+
+
+def open_buy_reservations(db, strategy: str, *, exclude_order_id: int | None = None,
+                          planned: bool = True) -> tuple[Decimal, Decimal]:
+    """(현금 예약, 위험 예약): 열린 BUY 마다 잔량 기준. 현금 Σcents(잔량×unit_cost(limit)), 위험 Σ잔량×(limit−K)."""
+    cash, risk = Decimal(0), Decimal(0)
+    for r in _open_buy_rows(db, strategy, exclude_order_id, planned=planned):
+        rem, lim = _remaining(r), Decimal(r["limit_price"])
+        cash += _cents(rem * _per_unit(unit_cost, lim))
+        risk += rem * (lim - Decimal(r["stop_price"]))
+    return cash, risk
+
+
+def cash_available(db, strategy: str, *, exclude_order_id: int | None = None, planned: bool = True) -> Decimal:
+    """슬리브 현금 − 다른 열린 BUY 의 현금 예약. planned=False 면 시작 전(PLANNED) 주문은 예약으로 세지 않는다."""
+    return Decimal(_sleeve_cash(db, strategy)["cash"]) - open_buy_reservations(
+        db, strategy, exclude_order_id=exclude_order_id, planned=planned)[0]
+
+
+def sleeve_inputs(db, strategy: str, *, priced: Callable[[dict], bool] | None = None,
+                  exclude_order_id: int | None = None) -> tuple[SleeveState, set]:
     """전략 슬리브 상태와 보유·진행 중 종목 (계획·보고 공용, 읽기 전용).
 
     priced 가 주어지면 priced(position) 가 거짓인 포지션은 last_price=None(미평가)으로 넘긴다 (보고용).
+    열린 BUY(4개 상태)는 잔량 기준 예약·계획 위험으로 반영한다. exclude_order_id 는 그 주문을 뺀다.
     """
     sl = db.execute("SELECT cash FROM abu_sleeves WHERE strategy=?", (strategy,)).fetchone()
     positions, held = [], set()
@@ -155,7 +221,8 @@ def sleeve_inputs(db, strategy: str, *, priced: Callable[[dict], bool] | None = 
         sec = db.execute(
             "SELECT s.sector_name FROM abu_orders o JOIN abu_decisions d ON d.id=o.decision_id "
             "JOIN abu_signals s ON s.id=d.signal_id WHERE o.strategy=? AND o.ticker=? AND o.side='BUY' "
-            "AND o.state='FILLED' ORDER BY o.id DESC LIMIT 1", (strategy, p["ticker"])).fetchone()
+            "AND EXISTS (SELECT 1 FROM abu_fills f WHERE f.order_id=o.id) ORDER BY o.id DESC LIMIT 1",
+            (strategy, p["ticker"])).fetchone()
         last = p["last_valid_price"]
         if last is not None and priced is not None and not priced(p):
             last = None
@@ -165,14 +232,45 @@ def sleeve_inputs(db, strategy: str, *, priced: Callable[[dict], bool] | None = 
                           "sector": sec["sector_name"] if sec else None})
         held.add(p["ticker"])
     buys = []
-    for o in db.execute(
-            "SELECT o.ticker, s.sector_name, d.reserved_cash, d.planned_risk FROM abu_orders o "
-            "JOIN abu_decisions d ON d.id=o.decision_id JOIN abu_signals s ON s.id=d.signal_id "
-            "WHERE o.strategy=? AND o.side='BUY' AND o.state IN ('PLANNED','WORKING')", (strategy,)):
-        buys.append({"sector": o["sector_name"], "reserved_cash": o["reserved_cash"] or 0.0,
-                     "planned_risk": o["planned_risk"] or 0.0})
+    for o in _open_buy_rows(db, strategy, exclude_order_id):
+        rem, lim = _remaining(o), Decimal(o["limit_price"])
+        buys.append({"sector": o["sector_name"],
+                     "reserved_cash": float(_cents(rem * _per_unit(unit_cost, lim))),
+                     "planned_risk": float(rem * (lim - Decimal(o["stop_price"])))})
         held.add(o["ticker"])
     return sleeve_state(float(Decimal(sl["cash"])), positions, buys), held
+
+
+def _cycle_lot(db, decision_id: int):
+    """이 사이클의 살아 있는 로트: 사이클 주문의 체결에 position_id 로 연결된 CLOSED 아닌 포지션."""
+    return db.execute(
+        "SELECT p.* FROM abu_positions p WHERE p.state!='CLOSED' AND EXISTS ("
+        "SELECT 1 FROM abu_fills f JOIN abu_orders o ON o.id=f.order_id "
+        "WHERE f.position_id=p.id AND o.decision_id=?) ORDER BY p.id DESC LIMIT 1", (decision_id,)).fetchone()
+
+
+def reprice_room(db, order_id: int) -> RepriceRoom:
+    """재주문 한도 여유 (C11): 이 주문의 예약을 뺀 슬리브 상태에서 현금·종목·섹터·Heat 의 남은 값."""
+    o = db.execute(f"SELECT * FROM abu_orders WHERE id=? AND side='BUY' AND state IN ({_OPEN_MARKS})",
+                   (order_id, *OPEN_BUY_STATES)).fetchone()
+    if o is None:
+        raise StaleState(f"order {order_id}: 열린 BUY 가 아닙니다.")
+    st, _ = sleeve_inputs(db, o["strategy"], exclude_order_id=order_id)
+    equity = Decimal(repr(st.equity))
+    lot = _cycle_lot(db, o["decision_id"])
+    lot_value = Decimal(0)
+    if lot is not None:
+        lot_value = lot["qty"] * Decimal(lot["last_valid_price"] if lot["last_valid_price"] is not None
+                                         else lot["entry_price"])
+    sec = db.execute("SELECT s.sector_name FROM abu_decisions d JOIN abu_signals s ON s.id=d.signal_id "
+                     "WHERE d.id=?", (o["decision_id"],)).fetchone()
+    sector_now = Decimal(repr(st.sector_values.get(sector_of(sec["sector_name"] if sec else None), 0.0)))
+    pct = lambda v: Decimal(repr(v)) / 100  # noqa: E731
+    return RepriceRoom(
+        cash=cash_available(db, o["strategy"], exclude_order_id=order_id),
+        position_value=pct(RISK["MAX_POSITION_PCT"]) * equity - lot_value,
+        sector_value=pct(SECTOR_CAP_PCT) * equity - sector_now,
+        heat_risk=pct(RISK["MAX_TOTAL_HEAT_PCT"]) * equity - Decimal(repr(st.entry_heat_usd)))
 
 
 # ── 매수 ────────────────────────────────────────────────────
@@ -221,36 +319,113 @@ def end_buy(db, order_id: int, to: Literal["EXPIRED", "EXPIRED_UNOBSERVED", "NOT
 
 
 def buy_cash_short(db, order_id: int) -> bool:
-    """시작 전 가상 현금 확인: 슬리브 현금 − 같은 전략의 다른 WORKING BUY 예약분 < 이 주문 qty×unit_cost(지정가)."""
+    """시작 전 가상 현금 확인: 슬리브 현금 − 같은 전략의 다른 열린 BUY 예약분 < 이 주문 qty×unit_cost(지정가)."""
     o = _order(db, order_id, "BUY", "PLANNED")
-    cash = Decimal(_sleeve_cash(db, o["strategy"])["cash"])
-    reserved = sum((_cents(r["qty"] * _per_unit(unit_cost, Decimal(r["limit_price"]))) for r in db.execute(
-        "SELECT qty, limit_price FROM abu_orders WHERE strategy=? AND side='BUY' AND state='WORKING' AND id!=?",
-        (o["strategy"], order_id))), Decimal(0))
-    return cash - reserved < _cents(o["qty"] * _per_unit(unit_cost, Decimal(o["limit_price"])))
+    # 시작 전(PLANNED) 다른 주문은 예약으로 세지 않는다: 먼저 시작하는 주문이 계획 합계 때문에 막히지 않게 (기존 동작)
+    return cash_available(db, o["strategy"], exclude_order_id=order_id, planned=False) < _cents(
+        o["qty"] * _per_unit(unit_cost, Decimal(o["limit_price"])))
 
 
-def record_buy_fill(db, order_id: int, price: Decimal, q_id: int, now: float) -> int:
-    o = _order(db, order_id, "BUY", "WORKING")
-    dec = db.execute("SELECT stop_price FROM abu_decisions WHERE id=?", (o["decision_id"],)).fetchone()
-    if dec is None:
-        raise StaleState(f"order {order_id}: 결정 행이 없습니다.")
-    qty = o["qty"]
+_FILL_STATES = ("WORKING", "CANCEL_REQUESTED", "UNKNOWN")
+
+
+def record_buy_fill(db, order_id: int, qty: int, price: Decimal, q_id: int | None, now: float, *,
+                    basis: str) -> int:
+    """BUY 체결 한 건: 누적 체결·현금·사이클 로트 갱신. 누적이 주문 수량에 닿으면 FILLED. position_id 를 돌려준다."""
+    o = db.execute("SELECT * FROM abu_orders WHERE id=?", (order_id,)).fetchone()
+    if o is None or o["side"] != "BUY" or o["state"] not in _FILL_STATES:
+        raise StaleState(f"order {order_id}: 체결을 받을 수 있는 BUY 상태가 아닙니다.")
+    prev = filled_qty(db, order_id)
+    if not 0 < qty <= o["qty"] - prev:
+        raise StaleState(f"order {order_id}: 체결 수량 {qty} 이 잔량 {o['qty'] - prev} 범위를 벗어났습니다.")
+    K = _decision_stop(db, o["decision_id"])
     sl = _sleeve_cash(db, o["strategy"])
     cost = _cents(qty * _per_unit(unit_cost, price))
     cash = Decimal(sl["cash"]) - cost
     if cash < 0:
         raise StaleState(f"order {order_id}: 슬리브 현금 부족 ({sl['cash']} < {cost})")
-    _move(db, order_id, "WORKING", "FILLED", now, None, {"price": str(price), "quote_id": q_id})
-    db.execute("INSERT INTO abu_fills(order_id,cum_qty,qty,price,at,quote_id,model,basis) VALUES(?,?,?,?,?,?,?,?)",
-               (order_id, qty, qty, str(price), now, q_id, FILL_MODEL, "CUR_V1:price<=limit"))
-    cur = db.execute(
-        "INSERT INTO abu_positions(strategy,ticker,exchange,qty,entry_price,initial_stop,state,opened_at,"
-        "opened_day,last_valid_price,last_valid_at) VALUES(?,?,?,?,?,?,'OPEN',?,?,?,?)",
-        (o["strategy"], o["ticker"], o["exchange"], qty, str(price), dec["stop_price"], now, o["session_day"],
-         str(price), now))
+    lot = _cycle_lot(db, o["decision_id"])
+    if lot is None:
+        if db.execute("SELECT 1 FROM abu_positions WHERE strategy=? AND ticker=? AND state!='CLOSED'",
+                      (o["strategy"], o["ticker"])).fetchone():
+            raise StaleState(f"order {order_id}: 다른 사이클의 살아 있는 포지션이 있습니다.")
+        position_id = db.execute(
+            "INSERT INTO abu_positions(strategy,ticker,exchange,qty,entry_price,initial_stop,state,opened_at,"
+            "opened_day,last_valid_price,last_valid_at) VALUES(?,?,?,?,?,?,'OPEN',?,?,?,?)",
+            (o["strategy"], o["ticker"], o["exchange"], qty, str(price), str(K), now, o["session_day"],
+             str(price), now)).lastrowid
+    else:
+        if lot["state"] != "OPEN":
+            raise StaleState(f"position {lot['id']}: OPEN 이 아니라 체결을 더할 수 없습니다 ({lot['state']}).")
+        position_id = lot["id"]
+        new_qty = lot["qty"] + qty
+        avg = ((lot["qty"] * Decimal(lot["entry_price"]) + qty * price) / new_qty).quantize(
+            Decimal("0.00000001"), ROUND_HALF_UP)
+        cur = db.execute("UPDATE abu_positions SET qty=?, entry_price=?, last_valid_price=?, last_valid_at=? "
+                         "WHERE id=? AND state='OPEN' AND qty=?",
+                         (new_qty, str(avg), str(price), now, position_id, lot["qty"]))
+        if cur.rowcount != 1:
+            raise StaleState(f"position {position_id}: 변경되었습니다.")
+    db.execute("INSERT INTO abu_fills(order_id,cum_qty,qty,price,at,quote_id,model,basis,position_id) "
+               "VALUES(?,?,?,?,?,?,?,?,?)",
+               (order_id, prev + qty, qty, str(price), now, q_id, FILL_MODEL, basis, position_id))
     _sleeve_set(db, o["strategy"], cash, Decimal(sl["realized_pnl"]), sl)
-    return cur.lastrowid
+    if prev + qty == o["qty"]:
+        _move(db, order_id, o["state"], "FILLED", now, None, {"price": str(price), "quote_id": q_id})
+    return position_id
+
+
+# ── 취소·재주문 ─────────────────────────────────────────────
+@dataclass(frozen=True)
+class Replacement:
+    qty: int
+    limit: Decimal
+    quote_id: int
+    quote_as_of: float | None
+    broker_ref: str
+
+
+def request_cancel(db, order_id: int, reason: str, now: float) -> None:
+    _order(db, order_id, "BUY", "WORKING")
+    _move(db, order_id, "WORKING", "CANCEL_REQUESTED", now, {"end_reason": reason}, {"reason": reason})
+
+
+def mark_unknown(db, order_id: int, now: float, detail: str) -> None:
+    o = _order(db, order_id, "BUY", "CANCEL_REQUESTED")
+    _move(db, order_id, "CANCEL_REQUESTED", "UNKNOWN", now, None, {"detail": detail})
+    Store.event(db, "WARN", "ORDER_UNKNOWN", now, order_id=order_id, ticker=o["ticker"], strategy=o["strategy"],
+                detail=detail)
+
+
+def confirm_cancel_and_replace(db, order_id: int, now: float, *, replacement: Replacement | None = None,
+                               end_reason: str | None = None, max_replaces: int | None = None) -> int | None:
+    """취소 확인(CANCEL_REQUESTED/UNKNOWN → CANCELLED) 과 REPLACE 생성을 호출 측 tx 안에서 한꺼번에 한다.
+
+    replacement 는 원래 상태가 CANCEL_REQUESTED, end_reason 이 REPRICE, 재주문 수가 max_replaces 미만일 때만
+    허용한다(아니면 ValueError, 아무것도 바꾸지 않는다). 도중에 실패하면 예외를 올린다: 호출 측 SAVEPOINT 가 되돌린다.
+    """
+    o = db.execute("SELECT * FROM abu_orders WHERE id=?", (order_id,)).fetchone()
+    if o is None or o["side"] != "BUY" or o["state"] not in ("CANCEL_REQUESTED", "UNKNOWN"):
+        raise StaleState(f"order {order_id}: 취소 확인을 받을 수 있는 BUY 상태가 아닙니다.")
+    if replacement is not None:
+        if o["state"] != "CANCEL_REQUESTED":
+            raise ValueError("취소 결과가 불확실한(UNKNOWN) 주문은 재주문하지 않습니다.")
+        if end_reason != "REPRICE":
+            raise ValueError("재주문은 사유가 REPRICE 일 때만 허용됩니다.")
+        if max_replaces is None or replace_count(db, o["decision_id"]) >= max_replaces:
+            raise ValueError("재주문 한도에 도달했습니다.")
+        if not 0 < replacement.qty <= o["qty"] - filled_qty(db, order_id):
+            raise ValueError("재주문 수량이 잔량 범위를 벗어났습니다.")
+    sets = {} if end_reason is None else {"end_reason": end_reason}
+    _move(db, order_id, o["state"], "CANCELLED", now, sets, {"from": o["state"], "reason": end_reason})
+    if replacement is None:
+        return None
+    return _insert_order(
+        db, now, strategy=o["strategy"], side="BUY", kind="REPLACE", decision_id=o["decision_id"],
+        ticker=o["ticker"], exchange=o["exchange"], qty=replacement.qty, limit_price=str(replacement.limit),
+        state="WORKING", executor=o["executor"], fill_model=o["fill_model"], open_check_basis=o["open_check_basis"],
+        created_at=now, created_quote_id=replacement.quote_id, created_quote_as_of=replacement.quote_as_of,
+        session_day=o["session_day"], expires_at=o["expires_at"], broker_ref=replacement.broker_ref)
 
 
 # ── 가상 손절 매도 ───────────────────────────────────────────

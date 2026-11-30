@@ -709,9 +709,10 @@ class Engine:
                         ref = res.ref
                     self.actions["buy_" + ledger.start_buy(db, o["id"], q_id, q, verdict, ref, now).lower()] += 1
                 else:
+                    o["filled_qty"] = ledger.filled_qty(db, o["id"])
                     obs = ex.observe(o, q)
                     if obs.state == "FILLED":
-                        ledger.record_buy_fill(db, o["id"], obs.price, q_id, now)
+                        ledger.record_buy_fill(db, o["id"], obs.qty, obs.price, q_id, now, basis=obs.basis)
                         self.actions["buy_filled"] += 1
 
         for p in positions:

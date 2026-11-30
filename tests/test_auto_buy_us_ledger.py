@@ -13,6 +13,7 @@ from trading.auto_buy_us.store import Store
 
 DAY = "2026-11-30"
 D = Decimal
+BASIS = "CUR_V1:price<=limit"
 
 
 @pytest.fixture
@@ -32,10 +33,11 @@ def quote(price="50", valid=True, as_of=100.0):
     return QuoteEvidence("AAA", "NAS", 99.0, 100.5, as_of, D(price), "SRC", valid, None)
 
 
-def seed_signal(db, ticker="AAA", i=1):
+def seed_signal(db, ticker="AAA", i=1, sector=None):
     cur = db.execute(
         "INSERT INTO abu_signals(session_day,scan_log_id,ticker,signal_key,is_first_detection,raw_json,"
-        "strategy_version,captured_at) VALUES(?,?,?,?,1,'{}','RT1',1.0)", (DAY, i, ticker, f"{ticker}k"))
+        "strategy_version,captured_at,sector_name) VALUES(?,?,?,?,1,'{}','RT1',1.0,?)",
+        (DAY, i, ticker, f"{ticker}k", sector))
     return cur.lastrowid
 
 
@@ -46,12 +48,12 @@ def plan(sid, ticker="AAA", strategy="B00", verdict="PLANNED", qty=10, stop="45"
                      stop_price=D(stop), planned_risk=50.0, reserved_cash=505.0, entry_heat=1.0)
 
 
-def working_buy(store, ticker="AAA", strategy="B00", qty=10, init=True):
+def working_buy(store, ticker="AAA", strategy="B00", qty=10, init=True, sector=None, i=1):
     """sleeve 초기화 후 BUY 를 WORKING 까지 진행. order_id 반환."""
     with store.tx() as db:
         if init:
             ledger.init_sleeves(db, snap("50000"), 1.0)  # 각 15000
-        sid = seed_signal(db, ticker)
+        sid = seed_signal(db, ticker, i, sector)
         oid = ledger.save_plans(db, [plan(sid, ticker, strategy, qty=qty)], 2.0, {}, expires_at=9999.0)[0]
         qid = ledger.record_quote(db, quote())
         ledger.start_buy(db, oid, qid, quote(), OpenVerdict(True), "REF1", 3.0)
@@ -69,9 +71,9 @@ def test_buy_fill_atomic(store):
     with store.tx() as db:
         db.execute("INSERT INTO abu_positions(strategy,ticker,exchange,qty,entry_price,initial_stop,state,"
                    "opened_at,opened_day) VALUES('B00','AAA','NAS',1,'1','0.5','OPEN',1.0,?)", (DAY,))
-    with pytest.raises(sqlite3.IntegrityError):
+    with pytest.raises(StaleState):   # 다른 사이클의 살아 있는 포지션: 유니크 인덱스 이전에 StaleState 로 거부
         with store.tx() as db:
-            ledger.record_buy_fill(db, oid, D("50"), 1, 4.0)
+            ledger.record_buy_fill(db, oid, 10, D("50"), 1, 4.0, basis=BASIS)
     assert one(store, "SELECT state FROM abu_orders WHERE id=?", oid)["state"] == "WORKING"
     assert one(store, "SELECT COUNT(*) c FROM abu_fills")["c"] == 0
     assert one(store, "SELECT cash FROM abu_sleeves WHERE strategy='B00'")["cash"] == "15000.00"
@@ -80,17 +82,17 @@ def test_buy_fill_atomic(store):
 def test_double_fill_rejected(store):
     oid = working_buy(store)
     with store.tx() as db:
-        ledger.record_buy_fill(db, oid, D("50"), 1, 4.0)
+        ledger.record_buy_fill(db, oid, 10, D("50"), 1, 4.0, basis=BASIS)
     with pytest.raises(StaleState):
         with store.tx() as db:
-            ledger.record_buy_fill(db, oid, D("50"), 1, 5.0)
+            ledger.record_buy_fill(db, oid, 10, D("50"), 1, 5.0, basis=BASIS)
     assert one(store, "SELECT COUNT(*) c FROM abu_positions")["c"] == 1
 
 
 def test_cash_math(store):
     oid = working_buy(store)
     with store.tx() as db:
-        pid = ledger.record_buy_fill(db, oid, D("50"), 1, 4.0)
+        pid = ledger.record_buy_fill(db, oid, 10, D("50"), 1, 4.0, basis=BASIS)
     assert one(store, "SELECT cash FROM abu_sleeves WHERE strategy='B00'")["cash"] == "14498.25"
     pos = one(store, "SELECT * FROM abu_positions WHERE id=?", pid)
     assert (pos["state"], pos["qty"], pos["entry_price"], pos["initial_stop"], pos["opened_day"]) == \
@@ -104,14 +106,14 @@ def test_buy_fill_negative_cash_rejected(store):
     oid = working_buy(store, qty=10000)
     with pytest.raises(StaleState):
         with store.tx() as db:
-            ledger.record_buy_fill(db, oid, D("50"), 1, 4.0)
+            ledger.record_buy_fill(db, oid, 10000, D("50"), 1, 4.0, basis=BASIS)
     assert one(store, "SELECT state FROM abu_orders WHERE id=?", oid)["state"] == "WORKING"
 
 
 def _open_position(store):
     oid = working_buy(store)
     with store.tx() as db:
-        return ledger.record_buy_fill(db, oid, D("50"), 1, 4.0)
+        return ledger.record_buy_fill(db, oid, 10, D("50"), 1, 4.0, basis=BASIS)
 
 
 def test_sell_fill_closes_and_realizes(store):
@@ -153,7 +155,7 @@ def test_stop_trigger_and_fill_events_sequence(store):
 def test_buy_order_events_sequence(store):
     oid = working_buy(store)
     with store.tx() as db:
-        ledger.record_buy_fill(db, oid, D("50"), 1, 4.0)
+        ledger.record_buy_fill(db, oid, 10, D("50"), 1, 4.0, basis=BASIS)
     ev = one(store, "SELECT group_concat(COALESCE(from_state,'-')||'>'||to_state, ',') g FROM "
                     "(SELECT * FROM abu_order_events WHERE order_id=? ORDER BY seq)", oid)["g"]
     assert ev == "->PLANNED,PLANNED>WORKING,WORKING>FILLED"
@@ -293,3 +295,246 @@ def test_set_last_price_and_snapshot(store):
     assert (p["last_valid_price"], p["last_valid_at"]) == ("51.2", 9.0)
     s = one(store, "SELECT complete,net_asset_usd,reason FROM abu_account_snapshots")
     assert (s["complete"], s["net_asset_usd"], s["reason"]) == (0, None, "X")
+
+
+# ── 작업 5: 열린 BUY 예약 확장·부분체결·취소와 재주문 ──────────────────────
+def uc(px):
+    return D(repr(ledger.unit_cost(D(px))))
+
+
+def cents(x):
+    return x.quantize(D("0.01"), "ROUND_HALF_UP")
+
+
+def _cancel_requested(store, oid, reason="REPRICE"):
+    with store.tx() as db:
+        ledger.request_cancel(db, oid, reason, 10.0)
+
+
+def test_reservations_include_cancel_requested_and_unknown(store):
+    working_buy(store, "AAA")                                   # B00 현금 15000
+    oid2 = working_buy(store, "BBB", init=False, i=2)           # 다른 종목의 열린 주문
+    with store.read() as db:
+        base = ledger.cash_available(db, "B00", exclude_order_id=oid2)
+        w = ledger.cash_available(db, "B00")
+    assert w == base - cents(10 * uc("50.5"))
+    with store.tx() as db:
+        ledger.request_cancel(db, oid2, "REPRICE", 10.0)
+    with store.read() as db:
+        assert ledger.cash_available(db, "B00") == w
+    with store.tx() as db:
+        ledger.mark_unknown(db, oid2, 11.0, "응답 없음")
+    with store.read() as db:
+        assert ledger.cash_available(db, "B00") == w
+        cash, risk = ledger.open_buy_reservations(db, "B00")
+    assert cash == 2 * cents(10 * uc("50.5"))
+    assert risk == 2 * 10 * (D("50.5") - D("45"))
+    ev = one(store, "SELECT level,kind FROM abu_system_events WHERE kind='ORDER_UNKNOWN'")
+    assert ev["level"] == "WARN"
+
+
+def test_open_reservation_uses_remaining_qty(store):
+    oid = working_buy(store)
+    with store.tx() as db:
+        ledger.record_buy_fill(db, oid, 4, D("50"), 1, 4.0, basis=BASIS)
+    with store.read() as db:
+        cash, risk = ledger.open_buy_reservations(db, "B00")
+        assert ledger.filled_qty(db, oid) == 4
+    assert cash == cents(6 * uc("50.5")) and risk == 6 * D("5.5")
+
+
+def test_reprice_room_excludes_own_reservation(store):
+    oid = working_buy(store, "AAA", sector="Tech")
+    oid2 = working_buy(store, "BBB", init=False, sector="Tech", i=2)
+    with store.tx() as db:
+        ledger.record_buy_fill(db, oid, 4, D("50"), 1, 4.0, basis=BASIS)
+    with store.read() as db:
+        room = ledger.reprice_room(db, oid)
+        st, _ = ledger.sleeve_inputs(db, "B00", exclude_order_id=oid)
+    equity = D(repr(st.equity))
+    other = cents(10 * uc("50.5"))                               # BBB 예약
+    cash0 = D("15000.00") - cents(4 * uc("50"))
+    assert room.cash == cash0 - other                           # 자기 잔량 예약은 빠지고 BBB 예약만 반영
+    lot_value = 4 * D("50")
+    assert equity == cash0 + lot_value
+    assert room.position_value == D("0.15") * equity - lot_value
+    assert room.sector_value == D("0.35") * equity - (lot_value + D(repr(float(other))))
+    assert room.heat_risk == D("0.04") * equity - D(repr(st.entry_heat_usd))
+    assert isinstance(room.cash, D) and isinstance(room.heat_risk, D)
+
+
+def test_partial_fills_accumulate_into_one_lot(store):
+    oid = working_buy(store)
+    with store.tx() as db:
+        p1 = ledger.record_buy_fill(db, oid, 4, D("101"), 1, 4.0, basis=BASIS)
+    pos = one(store, "SELECT qty,entry_price FROM abu_positions WHERE id=?", p1)
+    assert (pos["qty"], pos["entry_price"]) == (4, "101")
+    assert one(store, "SELECT state FROM abu_orders WHERE id=?", oid)["state"] == "WORKING"
+    with store.tx() as db:
+        p2 = ledger.record_buy_fill(db, oid, 6, D("101.5"), 2, 5.0, basis=BASIS)
+    assert p1 == p2
+    pos = one(store, "SELECT * FROM abu_positions WHERE id=?", p1)
+    assert (pos["qty"], pos["entry_price"], pos["state"], pos["initial_stop"]) == (10, "101.30000000", "OPEN", "45")
+    assert one(store, "SELECT state FROM abu_orders WHERE id=?", oid)["state"] == "FILLED"
+    assert one(store, "SELECT COUNT(*) c FROM abu_positions")["c"] == 1
+    cash = one(store, "SELECT cash FROM abu_sleeves WHERE strategy='B00'")["cash"]
+    assert D(cash) == D("15000.00") - cents(4 * uc("101")) - cents(6 * uc("101.5"))
+    with store.read() as db:
+        fills = db.execute("SELECT cum_qty,qty,position_id FROM abu_fills ORDER BY cum_qty").fetchall()
+    assert [(f["cum_qty"], f["qty"], f["position_id"]) for f in fills] == [(4, 4, p1), (10, 6, p1)]
+
+
+def test_fill_over_remaining_rejected(store):
+    oid = working_buy(store)
+    with store.tx() as db:
+        ledger.record_buy_fill(db, oid, 4, D("50"), 1, 4.0, basis=BASIS)
+    for bad in (7, 0, -1):
+        with pytest.raises(StaleState):
+            with store.tx() as db:
+                ledger.record_buy_fill(db, oid, bad, D("50"), 1, 5.0, basis=BASIS)
+    assert one(store, "SELECT COUNT(*) c FROM abu_fills")["c"] == 1
+
+
+def test_fill_allowed_in_cancel_requested_and_unknown_only(store):
+    oid = working_buy(store)
+    _cancel_requested(store, oid)
+    with store.tx() as db:
+        ledger.record_buy_fill(db, oid, 3, D("50"), 1, 11.0, basis=BASIS)       # 늦은 부분체결
+    with store.tx() as db:
+        ledger.mark_unknown(db, oid, 12.0, "x")
+        ledger.record_buy_fill(db, oid, 2, D("50"), 1, 13.0, basis=BASIS)
+    assert one(store, "SELECT state FROM abu_orders WHERE id=?", oid)["state"] == "UNKNOWN"
+    assert one(store, "SELECT end_reason, ended_at FROM abu_orders WHERE id=?", oid)["ended_at"] is None
+    with store.tx() as db:
+        ledger.confirm_cancel_and_replace(db, oid, 14.0)
+    with pytest.raises(StaleState):
+        with store.tx() as db:
+            ledger.record_buy_fill(db, oid, 1, D("50"), 1, 15.0, basis=BASIS)
+
+
+def test_fill_into_other_cycle_live_position_rejected(store):
+    oid = working_buy(store)
+    with store.tx() as db:
+        db.execute("INSERT INTO abu_positions(strategy,ticker,exchange,qty,entry_price,initial_stop,state,"
+                   "opened_at,opened_day) VALUES('B00','AAA','NAS',1,'1','0.5','OPEN',1.0,?)", (DAY,))
+    with pytest.raises(StaleState):
+        with store.tx() as db:
+            ledger.record_buy_fill(db, oid, 4, D("50"), 1, 4.0, basis=BASIS)
+
+
+def _replacement(qty=6, limit="51", ref="R2"):
+    return ledger.Replacement(qty=qty, limit=D(limit), quote_id=1, quote_as_of=100.0, broker_ref=ref)
+
+
+def test_cancel_confirm_with_replacement_is_atomic(store, monkeypatch):
+    oid = working_buy(store)
+    _cancel_requested(store, oid)
+    def boom(*a, **k):
+        raise sqlite3.IntegrityError("forced")
+    monkeypatch.setattr(ledger, "_insert_order", boom)
+    with pytest.raises(sqlite3.IntegrityError):
+        with store.tx() as db:
+            db.execute("SAVEPOINT r")
+            try:
+                ledger.confirm_cancel_and_replace(db, oid, 20.0, replacement=_replacement(), end_reason="REPRICE",
+                                                  max_replaces=3)
+            except sqlite3.IntegrityError:
+                db.execute("ROLLBACK TO r")
+                raise
+    assert one(store, "SELECT state FROM abu_orders WHERE id=?", oid)["state"] == "CANCEL_REQUESTED"
+    monkeypatch.undo()
+    with store.tx() as db:
+        rid = ledger.confirm_cancel_and_replace(db, oid, 20.0, replacement=_replacement(), end_reason="REPRICE",
+                                                max_replaces=3)
+    o = one(store, "SELECT * FROM abu_orders WHERE id=?", oid)
+    r = one(store, "SELECT * FROM abu_orders WHERE id=?", rid)
+    assert (o["state"], o["end_reason"], o["ended_at"]) == ("CANCELLED", "REPRICE", 20.0)
+    assert (r["state"], r["kind"], r["qty"], r["limit_price"], r["decision_id"], r["session_day"], r["expires_at"],
+            r["created_at"], r["broker_ref"], r["created_quote_id"], r["created_quote_as_of"], r["ended_at"]) == \
+        ("WORKING", "REPLACE", 6, "51", o["decision_id"], o["session_day"], o["expires_at"], 20.0, "R2", 1, 100.0, None)
+    assert (r["strategy"], r["ticker"], r["side"], r["executor"]) == ("B00", "AAA", "BUY", "SHADOW")
+
+
+def test_cancel_without_replacement_just_cancels(store):
+    oid = working_buy(store)
+    _cancel_requested(store, oid, "WINDOW_END")
+    with store.tx() as db:
+        assert ledger.confirm_cancel_and_replace(db, oid, 20.0, end_reason="WINDOW_END") is None
+    o = one(store, "SELECT state,end_reason FROM abu_orders WHERE id=?", oid)
+    assert (o["state"], o["end_reason"]) == ("CANCELLED", "WINDOW_END")
+
+
+def test_unknown_never_replaces(store):
+    oid = working_buy(store)
+    _cancel_requested(store, oid)
+    with store.tx() as db:
+        ledger.mark_unknown(db, oid, 11.0, "x")
+    with pytest.raises(ValueError):
+        with store.tx() as db:
+            ledger.confirm_cancel_and_replace(db, oid, 20.0, replacement=_replacement(), end_reason="REPRICE",
+                                              max_replaces=3)
+    assert one(store, "SELECT state FROM abu_orders WHERE id=?", oid)["state"] == "UNKNOWN"
+
+
+def test_replacement_requires_reprice_reason(store):
+    oid = working_buy(store)
+    _cancel_requested(store, oid)
+    for er in (None, "WINDOW_END"):
+        with pytest.raises(ValueError):
+            with store.tx() as db:
+                ledger.confirm_cancel_and_replace(db, oid, 20.0, replacement=_replacement(), end_reason=er,
+                                                  max_replaces=3)
+
+
+def test_replacement_limit_of_three(store):
+    oid = working_buy(store)
+    for n in range(3):
+        _cancel_requested(store, oid)
+        with store.tx() as db:
+            oid = ledger.confirm_cancel_and_replace(db, oid, 20.0 + n, replacement=_replacement(ref=f"R{n}"),
+                                                    end_reason="REPRICE", max_replaces=3)
+    with store.read() as db:
+        did = db.execute("SELECT decision_id FROM abu_orders WHERE id=?", (oid,)).fetchone()[0]
+        assert ledger.replace_count(db, did) == 3
+    _cancel_requested(store, oid)
+    with pytest.raises(ValueError):
+        with store.tx() as db:
+            ledger.confirm_cancel_and_replace(db, oid, 30.0, replacement=_replacement(), end_reason="REPRICE",
+                                              max_replaces=3)
+    assert one(store, "SELECT state FROM abu_orders WHERE id=?", oid)["state"] == "CANCEL_REQUESTED"
+
+
+def test_cycle_fills_across_replacement(store):
+    oid = working_buy(store)
+    with store.tx() as db:
+        ledger.record_buy_fill(db, oid, 4, D("50"), 1, 4.0, basis=BASIS)
+    _cancel_requested(store, oid)
+    with store.tx() as db:
+        rid = ledger.confirm_cancel_and_replace(db, oid, 20.0, replacement=_replacement(), end_reason="REPRICE",
+                                                max_replaces=3)
+        ledger.record_buy_fill(db, rid, 6, D("52"), 1, 21.0, basis=BASIS)
+        did = db.execute("SELECT decision_id FROM abu_orders WHERE id=?", (rid,)).fetchone()[0]
+        qty, risk = ledger.cycle_fills(db, did)
+    assert qty == 10 and risk == 4 * D("5") + 6 * D("7")
+    assert one(store, "SELECT COUNT(*) c FROM abu_positions")["c"] == 1
+    assert one(store, "SELECT qty FROM abu_positions")["qty"] == 10
+
+
+def test_open_order_blocks_second_buy_while_cancel_requested(store):
+    oid = working_buy(store)
+    _cancel_requested(store, oid)
+    with pytest.raises(sqlite3.IntegrityError):
+        with store.tx() as db:
+            ledger._insert_order(db, 12.0, strategy="B00", side="BUY", kind="REPLACE", ticker="AAA", exchange="NAS",
+                                 qty=1, limit_price="51", state="WORKING", executor="SHADOW")
+
+
+def test_buy_cash_short_counts_cancel_requested_reservation(store):
+    working_buy(store, "AAA", qty=295)                          # 예약 ≈ 14.9k
+    oid2 = working_buy(store, "BBB", init=False, i=2, qty=2)
+    with store.tx() as db:
+        db.execute("UPDATE abu_orders SET state='PLANNED' WHERE ticker='BBB'")  # 시작 전 상태 재현
+    with store.tx() as db:
+        ledger.request_cancel(db, 1, "REPRICE", 10.0)
+    with store.read() as db:
+        assert ledger.buy_cash_short(db, oid2) is True
