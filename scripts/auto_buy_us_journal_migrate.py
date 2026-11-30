@@ -52,8 +52,10 @@ def snapshot(path) -> dict:
             data[t] = {"rows": n, "sha256": h.hexdigest()}
         version = [r[0] for r in db.execute(f"SELECT version_num FROM {VERSION_TABLE}")] \
             if VERSION_TABLE in tables else None
+        fk = [list(r) for r in db.execute("PRAGMA foreign_key_check")]
         return {"objects": objects, "tables": data, "version": version,
-                "integrity": db.execute("PRAGMA integrity_check").fetchone()[0]}
+                "integrity": db.execute("PRAGMA integrity_check").fetchone()[0],
+                "foreign_key_violations": len(fk), "foreign_key_sample": fk[:20]}
     finally:
         db.close()
 
@@ -62,8 +64,9 @@ def run(journal, backup_dir, *, allow_create=False, check=False, report_dir=None
     rep = {"journal": str(journal), "expected_schema_version": EXPECTED_SCHEMA_VERSION, "started_at": time.time()}
     if not journal:
         raise Abort(2, "AUTO_BUY_US_RT_JOURNAL_PATH 또는 --journal 이 필요합니다.")
+    problem = target_problem(journal)          # 심볼릭 링크 판정은 resolve 전 경로로
     journal = str(Path(journal).resolve())
-    problem = target_problem(journal)
+    problem = problem or target_problem(journal)
     if problem:
         raise Abort(2, problem)
     exists = os.path.isfile(journal)
@@ -74,9 +77,13 @@ def run(journal, backup_dir, *, allow_create=False, check=False, report_dir=None
     pre = None
     if exists:
         pre = snapshot(journal)
-        rep["before"] = {k: pre[k] for k in ("tables", "version", "integrity")}
+        rep["before"] = {k: pre[k] for k in ("tables", "version", "integrity", "foreign_key_violations")}
         if pre["integrity"] != "ok":
             raise Abort(2, f"기존 저널 무결성 검사 실패: {pre['integrity']}")
+        if pre["foreign_key_violations"]:
+            # 기존 불일치는 자동 수정하지 않는다 (원본 그대로 두고 중단). 표본은 (테이블, rowid, 부모, fk 번호)만.
+            raise Abort(2, f"기존 저널 외래키 위반 {pre['foreign_key_violations']}건 "
+                           f"(예: {pre['foreign_key_sample'][:5]}). 수동 조사 전 Migration 하지 않습니다.")
     if check:
         rep["result"] = "CHECK_ONLY"
         return rep
@@ -106,8 +113,14 @@ def run(journal, backup_dir, *, allow_create=False, check=False, report_dir=None
 
 def _verify(journal, pre, rep) -> list:
     post = snapshot(journal)
-    rep["after"] = {k: post[k] for k in ("tables", "version", "integrity")}
+    rep["after"] = {k: post[k] for k in ("tables", "version", "integrity", "foreign_key_violations")}
     problems = []
+    if post["foreign_key_violations"]:
+        problems.append(f"외래키 위반 {post['foreign_key_violations']}건")
+    import stat as _stat
+    mode = _stat.S_IMODE(os.stat(journal).st_mode)
+    if mode & 0o077:
+        problems.append(f"저널 권한 {oct(mode)} (0600 이어야 함)")
     if post["version"] != [EXPECTED_SCHEMA_VERSION]:
         problems.append(f"버전 {post['version']} ≠ {EXPECTED_SCHEMA_VERSION}")
     if post["integrity"] != "ok":

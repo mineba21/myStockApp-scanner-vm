@@ -17,6 +17,8 @@ EXPECTED_SCHEMA_VERSION = "abu0001"
 VERSION_TABLE = "abu_alembic_version"
 MIGRATIONS_DIR = Path(__file__).with_name("journal_migrations")
 OWNED_PREFIX = "abu_"
+SIDE_SUFFIXES = ("-wal", "-shm", "-journal")
+FILE_MODE = 0o600
 _OWNED_SQL = "SELECT type, name, sql FROM sqlite_master WHERE name GLOB 'abu_*' AND sql IS NOT NULL"
 
 
@@ -96,13 +98,27 @@ def schema_status(path: str | None) -> dict:
 
 
 def target_problem(path: str) -> str | None:
-    """Migration 대상 거부 사유 (None = 진행 가능). S01 주문 저널 경로이거나 abu_ 가 아닌 사용자 객체가 있으면 거부."""
-    target = Path(path).expanduser().resolve()
+    """Migration 대상 거부 사유 (None = 진행 가능).
+
+    거부: 심볼릭 링크 · S01 주문 저널 경로 · 하드 링크가 여럿인 파일(공유 DB) · 다른 사용자 소유 · 그룹/기타 권한이
+    있는 기존 파일(0600 보다 넓음) · 같은 이름의 -wal/-shm/-journal 이 심볼릭 링크 · abu_ 가 아닌 사용자 객체.
+    """
+    raw = Path(path).expanduser()
+    if raw.is_symlink():
+        return f"대상 경로가 심볼릭 링크입니다 (실제 파일 경로를 지정할 것): {raw}"
+    target = raw.resolve()
     s01 = os.getenv("SCANNER_ORDER_JOURNAL_PATH", "").strip()
     if s01 and Path(s01).expanduser().resolve() == target:
         return f"대상 경로가 S01 주문 저널(SCANNER_ORDER_JOURNAL_PATH)과 같습니다: {target}"
+    for side in SIDE_SUFFIXES:
+        if Path(str(target) + side).is_symlink():
+            return f"저널 보조 파일이 심볼릭 링크입니다: {target}{side}"
     if not target.is_file():
         return None
+    st = target.stat()
+    if st.st_nlink > 1:
+        return f"대상 파일의 하드 링크가 {st.st_nlink}개입니다 (공유 DB 거부): {target}"
+
     try:
         db = _ro_connect(str(target))
         try:
@@ -115,7 +131,20 @@ def target_problem(path: str) -> str | None:
         return f"대상 파일을 SQLite 로 읽지 못했습니다: {exc}"
     if foreign:
         return "대상 파일에 abu_ 가 아닌 객체가 있습니다 (별도 저널 파일만 허용): " + ", ".join(foreign)
+    if hasattr(os, "getuid") and st.st_uid != os.getuid():
+        return f"대상 파일 소유자가 현재 사용자와 다릅니다: {target}"
+    if st.st_mode & 0o077:
+        return (f"대상 파일 권한 {oct(st.st_mode & 0o777)} 이 0600 보다 넓습니다 "
+                f"(chmod 600 후 다시 실행): {target}")
     return None
+
+
+def secure_files(path: str) -> None:
+    """저널과 남아 있는 보조 파일을 0600 으로 (현재 사용자 소유의 일반 파일만, 링크는 건드리지 않음)."""
+    for candidate in (path,) + tuple(path + side for side in SIDE_SUFFIXES):
+        p = Path(candidate)
+        if p.is_file() and not p.is_symlink() and (not hasattr(os, "getuid") or p.stat().st_uid == os.getuid()):
+            os.chmod(p, FILE_MODE)
 
 
 def upgrade_journal(path: str, *, allow_create: bool = False) -> str:
@@ -132,7 +161,22 @@ def upgrade_journal(path: str, *, allow_create: bool = False) -> str:
     cfg = Config()
     cfg.set_main_option("script_location", str(MIGRATIONS_DIR))
     cfg.attributes["journal_path"] = path
-    command.upgrade(cfg, "head")
+    created = False
+    if not os.path.isfile(path):
+        # 새 저널은 소유자 전용(0600)으로 먼저 만든다 (umask 와 무관, 기존 파일·링크는 따라가지 않음).
+        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0), FILE_MODE)
+        os.close(fd)
+        created = True
+    old_umask = os.umask(0o077)            # SQLite 보조 파일(-journal/-wal/-shm)도 소유자 전용
+    try:
+        command.upgrade(cfg, "head")
+    except BaseException:
+        if created and os.path.getsize(path) == 0:
+            os.unlink(path)                # 이번에 만든 빈 파일은 남기지 않는다
+        raise
+    finally:
+        os.umask(old_umask)
+    secure_files(path)
     st = schema_status(path)
     if not st["schema_ready"]:
         raise RuntimeError(f"Migration 후 스키마 검증 실패: {st['schema_error']}")

@@ -664,3 +664,93 @@ def test_p2_quote_auth_failure_stops_tick_and_forces_refresh_next(env):
     env.market.token_invalid = False
     env.tick(at(TUE, 9, 32, 31), eng)
     assert forced == [False, True]                                          # 다음 tick 에 1회 강제 갱신
+
+
+# ── P2-7: Migration 외래키 검사·파일 권한 ─────────────────────────────
+
+import os  # noqa: E402
+import sqlite3  # noqa: E402
+import stat  # noqa: E402
+
+
+def _fk_violating_journal(tmp_path):
+    from trading.auto_buy_us.schema import upgrade_journal
+    p = str(tmp_path / "fk.sqlite")
+    upgrade_journal(p, allow_create=True)
+    db = sqlite3.connect(p)
+    db.execute("PRAGMA foreign_keys=OFF")
+    db.execute("INSERT INTO abu_order_events(order_id, seq, at, from_state, to_state, evidence_json) "
+               "VALUES(999, 1, 1.0, NULL, 'PLANNED', '{}')")
+    db.commit()
+    db.close()
+    return p
+
+
+def test_p2_check_mode_fails_on_foreign_key_violation(tmp_path):
+    from scripts.auto_buy_us_journal_migrate import main
+    p = _fk_violating_journal(tmp_path)
+    before = open(p, "rb").read()
+    code = main(["--journal", p, "--backup-dir", str(tmp_path / "bk"), "--check"])
+    assert code == 2
+    assert open(p, "rb").read() == before                      # --check 는 읽기 전용
+    assert not (tmp_path / "bk").exists() or not list((tmp_path / "bk").glob("*.sqlite3"))
+
+
+def test_p2_migration_refuses_foreign_key_violation_and_keeps_db(tmp_path):
+    from scripts.auto_buy_us_journal_migrate import main
+    p = _fk_violating_journal(tmp_path)
+    before = open(p, "rb").read()
+    code = main(["--journal", p, "--backup-dir", str(tmp_path / "bk")])
+    assert code == 2
+    assert open(p, "rb").read() == before                      # 자동 수정 없이 중단
+
+
+def test_p2_new_journal_is_0600_under_umask_022(tmp_path):
+    from scripts.auto_buy_us_journal_migrate import main
+    old = os.umask(0o022)
+    try:
+        p = tmp_path / "new.sqlite"
+        assert main(["--journal", str(p), "--backup-dir", str(tmp_path / "bk"), "--allow-create"]) == 0
+    finally:
+        os.umask(old)
+    assert stat.S_IMODE(os.stat(p).st_mode) == 0o600
+    for side in ("-wal", "-shm", "-journal"):
+        q = tmp_path / ("new.sqlite" + side)
+        if q.exists():
+            assert stat.S_IMODE(os.stat(q).st_mode) == 0o600
+
+
+def test_p2_migration_refuses_symlink_target(tmp_path):
+    from scripts.auto_buy_us_journal_migrate import main
+    real = tmp_path / "real.sqlite"
+    link = tmp_path / "link.sqlite"
+    link.symlink_to(real)
+    assert main(["--journal", str(link), "--backup-dir", str(tmp_path / "bk"), "--allow-create"]) == 2
+    assert not real.exists()
+
+
+def test_p2_migration_refuses_world_readable_existing_journal(tmp_path):
+    from scripts.auto_buy_us_journal_migrate import main
+    from trading.auto_buy_us.schema import upgrade_journal
+    p = tmp_path / "wide.sqlite"
+    upgrade_journal(str(p), allow_create=True)
+    os.chmod(p, 0o644)
+    assert main(["--journal", str(p), "--backup-dir", str(tmp_path / "bk"), "--check"]) == 2
+
+
+def test_p2_migration_refuses_hard_linked_shared_file(tmp_path):
+    from scripts.auto_buy_us_journal_migrate import main
+    from trading.auto_buy_us.schema import upgrade_journal
+    p = tmp_path / "a.sqlite"
+    upgrade_journal(str(p), allow_create=True)
+    os.link(p, tmp_path / "b.sqlite")
+    assert main(["--journal", str(p), "--backup-dir", str(tmp_path / "bk"), "--check"]) == 2
+
+
+def test_p2_off_mode_creates_no_file(tmp_path, monkeypatch):
+    from trading.auto_buy_us import runner
+    p = tmp_path / "off.sqlite"
+    monkeypatch.setenv("AUTO_BUY_US_RT_MODE", "OFF")
+    monkeypatch.setenv("AUTO_BUY_US_RT_JOURNAL_PATH", str(p))
+    assert runner.auto_buy_us_tick()["status"] == "OFF"
+    assert not p.exists()

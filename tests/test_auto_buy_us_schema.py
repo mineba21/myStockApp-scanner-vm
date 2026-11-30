@@ -266,6 +266,7 @@ def test_migrate_script_failure_exit3_rolls_back(tmp_path, monkeypatch):
     db.execute("CREATE TABLE abu_runtime(key TEXT)")      # 다른 정의의 기존 객체 → 중단
     db.commit()
     db.close()
+    os.chmod(p, 0o600)                                    # 권한 검사는 통과시키고 Migration 실패 경로를 본다
     before = Path(p).read_bytes()
     assert run_script("--journal", str(p), "--backup-dir", str(tmp_path / "bk")) == 3
     db = sqlite3.connect(p)
