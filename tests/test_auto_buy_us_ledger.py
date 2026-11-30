@@ -538,3 +538,41 @@ def test_buy_cash_short_counts_cancel_requested_reservation(store):
         ledger.request_cancel(db, 1, "REPRICE", 10.0)
     with store.read() as db:
         assert ledger.buy_cash_short(db, oid2) is True
+
+
+def test_late_fill_into_needs_review_lot_is_recorded(store):
+    oid = working_buy(store)
+    with store.tx() as db:
+        pid = ledger.record_buy_fill(db, oid, 4, D("101"), 1, 4.0, basis=BASIS)
+    _cancel_requested(store, oid)
+    with store.tx() as db:
+        ledger.needs_review(db, pid, "TEST", 11.0)
+    cash0 = D(one(store, "SELECT cash FROM abu_sleeves WHERE strategy='B00'")["cash"])
+    with store.tx() as db:
+        p2 = ledger.record_buy_fill(db, oid, 6, D("101.5"), 2, 12.0, basis=BASIS)
+    assert p2 == pid
+    pos = one(store, "SELECT qty,entry_price,state FROM abu_positions WHERE id=?", pid)
+    assert (pos["qty"], pos["entry_price"], pos["state"]) == (10, "101.30000000", "NEEDS_REVIEW")
+    assert one(store, "SELECT position_id FROM abu_fills WHERE cum_qty=10")["position_id"] == pid
+    cash = D(one(store, "SELECT cash FROM abu_sleeves WHERE strategy='B00'")["cash"])
+    assert cash == cash0 - cents(6 * uc("101.5"))
+    assert one(store, "SELECT state FROM abu_orders WHERE id=?", oid)["state"] == "FILLED"
+
+
+def test_second_partial_fill_failure_after_writes_rolls_back_all(store, monkeypatch):
+    oid = working_buy(store)
+    with store.tx() as db:
+        pid = ledger.record_buy_fill(db, oid, 4, D("101"), 1, 4.0, basis=BASIS)
+    cash0 = one(store, "SELECT cash FROM abu_sleeves WHERE strategy='B00'")["cash"]
+
+    def boom(*a, **k):
+        raise sqlite3.IntegrityError("forced after lot update and fill insert")
+    monkeypatch.setattr(ledger, "_sleeve_set", boom)
+    with pytest.raises(sqlite3.IntegrityError):
+        with store.tx() as db:
+            ledger.record_buy_fill(db, oid, 6, D("101.5"), 2, 5.0, basis=BASIS)
+    pos = one(store, "SELECT qty,entry_price FROM abu_positions WHERE id=?", pid)
+    assert (pos["qty"], pos["entry_price"]) == (4, "101")
+    assert one(store, "SELECT COUNT(*) c FROM abu_fills")["c"] == 1
+    assert one(store, "SELECT cash FROM abu_sleeves WHERE strategy='B00'")["cash"] == cash0
+    assert one(store, "SELECT state FROM abu_orders WHERE id=?", oid)["state"] == "WORKING"

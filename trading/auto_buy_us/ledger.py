@@ -355,14 +355,14 @@ def record_buy_fill(db, order_id: int, qty: int, price: Decimal, q_id: int | Non
             (o["strategy"], o["ticker"], o["exchange"], qty, str(price), str(K), now, o["session_day"],
              str(price), now)).lastrowid
     else:
-        if lot["state"] != "OPEN":
-            raise StaleState(f"position {lot['id']}: OPEN 이 아니라 체결을 더할 수 없습니다 ({lot['state']}).")
+        if lot["state"] not in ("OPEN", "NEEDS_REVIEW"):   # 늦은 체결은 빠짐없이 기록, 상태는 유지
+            raise StaleState(f"position {lot['id']}: 체결을 더할 수 없는 상태입니다 ({lot['state']}).")
         position_id = lot["id"]
         new_qty = lot["qty"] + qty
         avg = ((lot["qty"] * Decimal(lot["entry_price"]) + qty * price) / new_qty).quantize(
             Decimal("0.00000001"), ROUND_HALF_UP)
         cur = db.execute("UPDATE abu_positions SET qty=?, entry_price=?, last_valid_price=?, last_valid_at=? "
-                         "WHERE id=? AND state='OPEN' AND qty=?",
+                         "WHERE id=? AND state IN ('OPEN','NEEDS_REVIEW') AND qty=?",
                          (new_qty, str(avg), str(price), now, position_id, lot["qty"]))
         if cur.rowcount != 1:
             raise StaleState(f"position {position_id}: 변경되었습니다.")
