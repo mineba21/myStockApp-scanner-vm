@@ -169,7 +169,7 @@ def _verify(journal, pre, rep) -> list:
                                 "abu_order_events)가 이관 전후 다릅니다")
             if "abu_runtime" in pre["tables"] and runtime_digest(db) != pre.get("runtime"):
                 problems.append("abu_runtime 의 유지 키(heartbeat 등)가 이관 전후 다릅니다")
-            if "abu_fills" in pre["tables"] and db.execute(
+            if pre["version"] == ["abu0001"] and "abu_fills" in pre["tables"] and db.execute(
                     "SELECT COUNT(*) FROM abu_fills WHERE position_id IS NOT NULL").fetchone()[0]:
                 problems.append("기존 체결 행의 abu_fills.position_id 가 NULL 이 아닙니다")
         finally:

@@ -415,3 +415,15 @@ def test_migrate_script_reports_nonnull_fill_position_id(tmp_path, monkeypatch):
     assert run_script("--journal", p, "--backup-dir", str(tmp_path / "bk")) == 4
     reports = list((tmp_path / "bk").glob("auto_buy_us_migrate-*.json"))
     assert reports and "position_id 가 NULL 이 아닙니다" in reports[0].read_text()
+
+
+def test_migrate_script_rerun_on_v2_allows_fill_position_id(tmp_path, v2):
+    db = conn(v2)
+    d = _signal_decision(db)
+    oid = _order(db, d, state="WORKING")
+    pid = _position(db)
+    db.execute("INSERT INTO abu_fills(order_id, cum_qty, qty, price, at, position_id) VALUES(?,?,?,?,1.0,?)",
+               (oid, 10, 10, "10", pid))
+    db.commit()
+    db.close()
+    assert run_script("--journal", v2, "--backup-dir", str(tmp_path / "bk")) == 0
