@@ -7,182 +7,28 @@ from __future__ import annotations
 
 import pytest
 
-from tests.test_auto_buy_us_engine import MON, TUE, Env, at
-from trading.auto_buy_us.store import LeaseLost, Store
+from tests.test_auto_buy_us_engine import TUE, Env, at
+from trading.auto_buy_us.store import Store
 
 
 @pytest.fixture
 def env(tmp_path):
     e = Env(tmp_path)
     yield e
+    e.lock.close()
     e.session.close()
     e.eng.dispose()
 
 
 # ── P1-1: lease 상실 후 원장 쓰기 ─────────────────────────────────────
-
-def _take_over_after_next_renew(env, owner="B"):
-    """A 의 다음 lease 갱신이 성공한 직후 lease 가 만료되고 B 가 인수한다 (갱신과 쓰기 사이의 틈)."""
-    real = env.store.renew_lease
-    state = {"armed": True}
-
-    def renew(*a, **k):
-        out = real(*a, **k)
-        if state["armed"]:
-            state["armed"] = False
-            env.clock.advance(env.settings.lease_sec + 1)
-            assert env.store.acquire_lease(owner, env.clock(), env.settings.lease_sec)
-        return out
-    env.store.renew_lease = renew
-    return state
-
-
-def test_p1_lease_takeover_between_renew_and_write_commits_nothing(env):
-    env.plan_monday()
-    env.market.set_price("AAA", 100)
-    env.market.set_price("BBB", 100)
-    armed = {"on": False}
-
-    def hook(kind, ticker):
-        if kind == "quote" and not armed["on"]:
-            armed["on"] = True
-            _take_over_after_next_renew(env)      # 시세 조회 직후 갱신 성공 → 만료 → B 인수
-    env.market.hook = hook
-    out = env.tick(at(TUE, 9, 31))
-    assert out["status"] == "LEASE_LOST"
-    assert env.q("SELECT * FROM abu_quotes") == []
-    assert all(o["state"] == "PLANNED" for o in env.orders())
-    with env.store.read() as db:
-        assert Store.get_runtime(db, "lease")["owner"] == "B"     # A 가 B 의 lease 를 해제하지 않았다
-
-
-def test_p1_fenced_tx_rejects_after_takeover_and_rolls_back(env):
-    tok = env.store.acquire_lease("A", env.clock(), 90)
-    env.store.set_fence("A", tok, env.clock)
-    env.clock.advance(91)
-    assert env.store.acquire_lease("B", env.clock(), 90)
-    with pytest.raises(LeaseLost):
-        with env.store.tx() as db:
-            Store.set_runtime(db, "probe", 1)
-    with env.store.read() as db:
-        assert Store.get_runtime(db, "probe") is None
-
-
-def test_p1_fenced_tx_rejects_when_lease_expires_during_tx(env):
-    tok = env.store.acquire_lease("A", env.clock(), 90)
-    env.store.set_fence("A", tok, env.clock)
-    with pytest.raises(LeaseLost):
-        with env.store.tx() as db:
-            Store.set_runtime(db, "probe", 1)
-            env.clock.advance(91)                # 커밋 직전 만료
-    with env.store.read() as db:
-        assert Store.get_runtime(db, "probe") is None
-
-
-def test_p1_same_owner_name_old_incarnation_is_fenced(env):
-    """같은 owner 문자열(같은 프로세스 이름)이라도 다시 획득하면 이전 fencing token 은 무효다."""
-    old = env.store.acquire_lease("A", env.clock(), 90)
-    new = env.store.acquire_lease("A", env.clock(), 90)
-    assert new != old
-    stale = Store(env.path)
-    stale.set_fence("A", old, env.clock)
-    with pytest.raises(LeaseLost):
-        with stale.tx() as db:
-            Store.set_runtime(db, "probe", 1)
-    stale.release_lease("A", token=old)          # 이전 작업자는 새 lease 를 해제하지 못한다
-    with env.store.read() as db:
-        assert Store.get_runtime(db, "lease")["token"] == new
-
-
-def test_p1_fencing_token_monotonic_across_release(env):
-    t1 = env.store.acquire_lease("A", env.clock(), 90)
-    env.store.release_lease("A", token=t1)
-    t2 = env.store.acquire_lease("B", env.clock(), 90)
-    assert t2 > t1
-
+# Lease·fencing 은 수명 flock 으로 바뀌었다(작업 3). 실행권·프로세스 종료 복구는 test_auto_buy_us_worker /
+# test_auto_buy_us_restart 가 확인한다. 알림 재전송 규칙은 작업 10 에서 다시 쓴다.
 
 def test_p1_read_connection_is_query_only(env):
     import sqlite3
     with pytest.raises(sqlite3.OperationalError):
         with env.store.read() as db:
             Store.set_runtime(db, "probe", 1)
-
-
-def test_p1_notify_stops_when_lease_lost_and_keeps_event_pending(env):
-    with env.store.tx() as db:
-        Store.event(db, "WARN", "E1", env.clock())
-        Store.event(db, "WARN", "E2", env.clock())
-    sent = []
-
-    def notifier(sev, text):
-        sent.append(text)
-        env.clock.advance(env.settings.lease_sec + 1)
-        env.store.acquire_lease("B", env.clock(), env.settings.lease_sec)
-        return True
-    eng = env.new_engine("A")
-    eng.notifier = notifier
-    env.tick(at(MON, 17), eng)
-    assert len(sent) == 1                        # 두 번째 이벤트는 lease 를 잃었으므로 보내지 않는다
-    rows = env.q("SELECT kind, notified FROM abu_system_events WHERE kind IN ('E1','E2') ORDER BY id")
-    assert [r["notified"] for r in rows] == [0, 0]   # 표시도 못 했다 (다음 작업자가 '중복 가능'으로 다시 보냄)
-
-
-def test_p1_notify_inflight_resend_is_marked_possible_duplicate(env):
-    with env.store.tx() as db:
-        Store.event(db, "WARN", "E1", env.clock())
-        Store.set_runtime(db, "notify_inflight", {"1": env.clock()})   # 이전 작업자가 보내다 중단
-    texts = []
-    eng = env.new_engine("A")
-    eng.notifier = lambda sev, text: texts.append(text) or True
-    env.tick(at(MON, 17), eng)
-    assert any("#1" in t and "중복 가능" in t for t in texts)
-    with env.store.read() as db:
-        assert (Store.get_runtime(db, "notify_inflight") or {}) == {}
-
-
-def test_p1_fencing_under_concurrent_workers(env):
-    """실제 시계·여러 스레드·짧은 lease: 커밋된 쓰기의 token 순서가 절대 뒤로 가지 않는다 (이전 작업자 쓰기 없음)."""
-    import random
-    import threading
-    import time as _t
-
-    path = env.path
-    stop = _t.monotonic() + 2.0
-    errors = []
-
-    def worker(name):
-        store = Store(path, clock=_t.time)
-        rnd = random.Random(name)
-        while _t.monotonic() < stop:
-            tok = store.acquire_lease(name, _t.time(), 0.05)
-            if not tok:
-                _t.sleep(rnd.uniform(0, 0.01))
-                continue
-            store.set_fence(name, tok, _t.time)
-            try:
-                for _ in range(3):
-                    _t.sleep(rnd.uniform(0, 0.04))          # 일부는 lease 만료 뒤에 쓰기를 시도한다
-                    with store.tx() as db:
-                        hist = Store.get_runtime(db, "fence_hist") or []
-                        hist.append(tok)
-                        Store.set_runtime(db, "fence_hist", hist[-2000:])
-            except LeaseLost:
-                pass
-            except Exception as exc:                        # pragma: no cover - 진단용
-                errors.append(repr(exc))
-            finally:
-                store.clear_fence()
-
-    threads = [threading.Thread(target=worker, args=(f"W{i}",)) for i in range(4)]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join()
-    assert errors == []
-    with env.store.read() as db:
-        hist = Store.get_runtime(db, "fence_hist") or []
-    assert len(hist) > 10
-    assert hist == sorted(hist)
 
 
 # ── P1-2: 마감 이월 실패 후 전날 매도 체결 ────────────────────────────
@@ -361,18 +207,6 @@ def _settings():
     return Settings(mode="SHADOW", mode_block=None, journal_path="", kill=False)
 
 
-def _journal_budget(env, clock, owner="A"):
-    """저널 영속 상태를 붙인 CallBudget (엔진 tick 과 같은 방식: lease 를 쥔 Store)."""
-    from trading.auto_buy_us.limiter import CallBudget, JournalBudgetState
-    store = Store(env.path, clock=clock)
-    tok = store.acquire_lease(owner, clock(), 3600)
-    store.set_fence(owner, tok, clock)
-    budget = CallBudget(_settings(), clock=clock, sleep=clock.sleep, require_state=True)
-    budget.attach_state(JournalBudgetState(store, clock))
-    budget.start_tick()
-    return budget, store
-
-
 def test_p1_peak_boundary_rechecked_after_spacing_wait():
     """08:59:59 호출 뒤 간격 대기(1초)를 마치면 09:00:00 이다 → 보내지 않는다."""
     from trading.auto_buy_us.limiter import BudgetExhausted, CallBudget
@@ -384,46 +218,6 @@ def test_p1_peak_boundary_rechecked_after_spacing_wait():
     with pytest.raises(BudgetExhausted):
         budget.acquire("usa20101")
     assert budget.calls_this_tick == 1
-
-
-def test_p1_429_cooldown_survives_new_budget_and_process(env):
-    from trading.auto_buy_us.limiter import BudgetExhausted, RateLimited
-    clock = FakeClock(at(TUE, 10, 2))
-    b1, s1 = _journal_budget(env, clock, "A")
-    b1.acquire("usa20101")
-    with pytest.raises(RateLimited):
-        b1.on_response("usa20101", 429)
-    s1.release_lease("A")
-    clock.advance(5)
-    b2, _ = _journal_budget(env, clock, "B")            # 새 프로세스: 새 CallBudget·새 lease
-    with pytest.raises(BudgetExhausted):
-        b2.acquire("ust21110")
-    clock.advance(60)
-    b2.acquire("ust21110")                              # 쿨다운 뒤 허용
-
-
-def test_p1_spacing_holds_across_workers(env):
-    clock = FakeClock(at(TUE, 10, 2))
-    b1, s1 = _journal_budget(env, clock, "A")
-    b1.acquire("usa20101")
-    s1.release_lease("A")
-    clock.advance(0.2)
-    b2, _ = _journal_budget(env, clock, "B")
-    b2.acquire("usa20101")
-    assert clock.slept and abs(sum(clock.slept) - 0.8) < 1e-6   # 다른 작업자의 직전 전송 기준 1초 간격
-
-
-def test_p1_unreadable_persistent_state_holds_sending(env):
-    from trading.auto_buy_us.limiter import BudgetExhausted, CallBudget, JournalBudgetState
-    clock = FakeClock(at(TUE, 10, 2))
-    budget = CallBudget(_settings(), clock=clock, sleep=clock.sleep, require_state=True)
-    budget.start_tick()
-    with pytest.raises(BudgetExhausted):                # 상태가 붙지 않았다
-        budget.acquire("usa20101")
-    budget.attach_state(JournalBudgetState(Store(env.path + ".missing", clock=clock), clock))
-    with pytest.raises(BudgetExhausted):                # 저널을 읽을 수 없다
-        budget.acquire("usa20101")
-    assert ("usa20101", "sent") not in budget.drain_stats()
 
 
 class _RedirectAdapter(FakeKiwoomAdapter):
@@ -476,8 +270,9 @@ def test_p1_engine_persists_cooldown_after_429(env):
     env.market.set_price("AAA", 100)
     env.market.rate_limited.add("AAA")
     env.tick(at(TUE, 9, 31))
-    with env.store.read() as db:
-        assert (Store.get_runtime(db, "api_budget") or {}).get("cooldown_until", 0) > at(TUE, 9, 31)
+    with env.store.read() as db:                        # 429 쿨다운은 runtime api_cooldown_until 에 남는다 (작업 3)
+        assert (Store.get_runtime(db, "api_cooldown_until") or 0) == pytest.approx(at(TUE, 9, 31) + 60)
+        assert Store.get_runtime(db, "api_budget") is None
 
 
 # ── P2-5: 급변 시세 재확인 실패 → NEEDS_REVIEW ───────────────────────

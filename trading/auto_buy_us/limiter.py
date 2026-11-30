@@ -1,36 +1,40 @@
-"""SHADOW 호출 예산 (설계 §9.3).
+"""SHADOW 호출 예산 (설계 §9.3, 단순화 설계 10.3).
 
 account1 App Key 의 조회 한도(초당 5회)를 S01·주문·화면 조회와 공유하므로 SHADOW 는
 전체 초당 1회·TR별 초당 1회·tick 당 20회, KST 09:00~10:00 호출 0, 429 즉시 정지 후 60초 쿨다운.
 RateLimited·BudgetExhausted 는 KiwoomError 가 아니다: S01 의 429 재시도(_read_retry)와
 QuoteUnavailable 변환을 타지 않고 호출자까지 그대로 올라간다 (재시도 루프 없음).
 
-실제 전송 단위 보장 (Codex P1-4):
-- 피크 시간·쿨다운·tick 상한·간격은 간격 대기 '뒤', 실제 전송 직전에 다시 검사한다.
-- 429 쿨다운과 직전 전송 시각(전체·TR별)은 SHADOW 저널 runtime `api_budget` 에 영속한다(JournalBudgetState).
-  프로세스 재시작·새 CallBudget·lease 인수 뒤에도 남은 쿨다운과 간격을 지킨다. 영속 상태를 확인할 수 없으면
-  (require_state 인데 상태 없음·저널 읽기 실패) 보내지 않는다.
+실제 전송 단위 보장 (메모리만, 단일 작업자):
+- 전송 직전 검사 순서: 피크 시간 → 쿨다운(`max(429 쿨다운, not_before)`) → tick 상한 → 간격 대기 → 대기 뒤 같은 검사를
+  다시 → 전송. `acquire` 는 DB 에 접근하지 않는다(전송 직전 DB 대기로 검사와 전송 사이가 벌어지지 않게).
+- `not_before` 는 엔진의 복구 점검이 `hold_until` 로 건다: 잠금 획득 + 60초와 저널 `api_cooldown_until` 중 늦은 시각.
+- 429 는 메모리 쿨다운을 건 뒤 `on_cooldown(until)` 으로 저널 기록을 요청한다. 기록이 실패해도(콜백 예외는 삼킨다)
+  이 프로세스는 메모리 쿨다운으로 지키고, 다음 작업자는 잠금 획득 + 60초로 지킨다.
 - ThrottledSession 은 리다이렉트를 따라가지 않고(allow_redirects=False) 어댑터 재시도 0 이다. 모든 HTTP 메서드가
   예산을 거친다. 전송마다 'sent' 를 세고, 보내지 않은 호출은 'budget_skip' 으로만 센다.
 이 보장은 SHADOW 자체 호출 제한이다. account1 App Key 전체에서 S01 우선권을 보장하지는 않는다.
 """
 from __future__ import annotations
 
+import logging
 import math
 import time
 from collections import Counter
 from datetime import datetime
+from typing import Callable
 from zoneinfo import ZoneInfo
 
 import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
+log = logging.getLogger(__name__)
+
 KST = ZoneInfo("Asia/Seoul")
 PEAK_START_HOUR, PEAK_END_HOUR = 9, 10
 OAUTH_API_ID = "oauth"
 OUTCOMES = ("sent", "ok", "err", "http_429", "timeout", "budget_skip")
-STATE_KEY = "api_budget"
 _MAX_WAIT_ROUNDS = 8
 
 
@@ -39,7 +43,7 @@ class RateLimited(Exception):
 
 
 class BudgetExhausted(Exception):
-    """쿨다운·tick 상한·피크 시간·영속 상태 불명이라 이번 호출을 보내지 않았다.
+    """쿨다운·tick 상한·피크 시간이라 이번 호출을 보내지 않았다.
 
     not_sent: web.kiwoom_holdings.get_token_entry 는 이 표시가 있는 예외를 '발급 시도·실패'로 기록하지 않는다.
     (기록되면 같은 발급 잠금을 기다리던 S01 발급이 TokenIssueSkipped(peer_failed) 로 끝난다.)
@@ -47,80 +51,47 @@ class BudgetExhausted(Exception):
     not_sent = True
 
 
-class JournalBudgetState:
-    """SHADOW 저널 runtime `api_budget` = {cooldown_until, last_any, last_by_tr}.
-
-    reserve 는 lease fencing 이 걸린 쓰기 tx 안에서 판단·기록한다 (lease 를 잃었으면 LeaseLost, 전송하지 않음).
-    쿨다운 기록은 늘리기만 하는 안전 방향 쓰기라 lease 와 무관하게 남긴다 (lease 를 잃은 직후의 429 도 다음 작업자가
-    지키도록).
-    """
-
-    def __init__(self, store, clock=time.time):
-        self.store, self.clock = store, clock
-
-    def reserve(self, api_id: str, now: float, gap_any: float, gap_tr: float) -> tuple[str, float]:
-        """('cooldown', 남은초) · ('wait', 대기초) · ('ok', 0). 'ok' 면 전송 시각을 이미 기록했다."""
-        from trading.auto_buy_us.store import Store
-        with self.store.tx() as db:
-            st = dict(Store.get_runtime(db, STATE_KEY) or {})
-            until = float(st.get("cooldown_until") or 0)
-            if now < until:
-                return "cooldown", until - now
-            by_tr = dict(st.get("last_by_tr") or {})
-            due = max(float(st.get("last_any") or -math.inf) + gap_any,
-                      float(by_tr.get(api_id, -math.inf)) + gap_tr)
-            if due > now:
-                return "wait", due - now
-            by_tr[api_id] = now
-            st.update(last_any=now, last_by_tr=by_tr)
-            Store.set_runtime(db, STATE_KEY, st)
-            return "ok", 0.0
-
-    def extend_cooldown(self, until: float) -> None:
-        from trading.auto_buy_us.store import Store
-        with self.store._raw_tx(fenced=False) as db:
-            st = dict(Store.get_runtime(db, STATE_KEY) or {})
-            st["cooldown_until"] = max(float(st.get("cooldown_until") or 0), until)
-            Store.set_runtime(db, STATE_KEY, st)
-
-
 class CallBudget:
-    """tick 단위 SHADOW 호출 예산. 프로세스당 하나(runner), 영속 상태는 엔진이 tick 마다 붙인다."""
+    """SHADOW 호출 예산. 프로세스당 하나(runner): 429 쿨다운·간격·not_before 가 tick 을 넘어 유지된다."""
 
-    def __init__(self, settings, clock=time.time, sleep=time.sleep, *, require_state: bool = False):
+    def __init__(self, settings, clock=time.time, sleep=time.sleep):
         self.settings = settings
         self.clock, self.sleep = clock, sleep
-        self.require_state = require_state
-        self.state: JournalBudgetState | None = None
         self.calls_this_tick = 0
         self.cooldown_until = -math.inf
+        self.not_before: float = -math.inf
+        self.on_cooldown: Callable[[float], None] | None = None
         self._last_any = -math.inf
         self._last_by_tr: dict[str, float] = {}
         self._stats: Counter = Counter()
 
-    def attach_state(self, state: JournalBudgetState | None) -> None:
-        self.state = state
-
     def start_tick(self) -> None:
         self.calls_this_tick = 0
+
+    def hold_until(self, ts: float) -> None:
+        """이 시각 전에는 보내지 않는다. 늘리기만 한다."""
+        self.not_before = max(self.not_before, float(ts))
+
+    def wait_remaining(self, now: float) -> float:
+        """429 쿨다운·not_before 가 끝날 때까지 남은 초 (0 이면 보낼 수 있다). 피크 시간·tick 상한은 보지 않는다."""
+        return max(0.0, max(self.cooldown_until, self.not_before) - now)
 
     def _skip(self, api_id: str, reason: str):
         self._stats[(api_id, "budget_skip")] += 1
         raise BudgetExhausted(f"{api_id}: {reason}")
 
     def _gate(self, api_id: str, now: float) -> None:
-        """전송 직전 검사 (대기 뒤에도 다시 부른다)."""
+        """전송 직전 검사 (대기 뒤에도 다시 부른다). 메모리만 본다."""
         if PEAK_START_HOUR <= datetime.fromtimestamp(now, KST).hour < PEAK_END_HOUR:
             self._skip(api_id, "KST 09:00~10:00 피크 시간에는 SHADOW 조회를 하지 않습니다.")
-        if now < self.cooldown_until:
-            self._skip(api_id, f"429 쿨다운 중입니다 ({int(self.cooldown_until - now) + 1}초 남음).")
+        hold = max(self.cooldown_until, self.not_before)
+        if now < hold:
+            what = "429 쿨다운" if self.cooldown_until >= self.not_before else "재시작 쿨다운(잠금 획득 후 대기)"
+            self._skip(api_id, f"{what} 중입니다 ({int(hold - now) + 1}초 남음).")
         if self.calls_this_tick >= self.settings.max_calls_per_tick:
             self._skip(api_id, f"tick 당 호출 상한 {self.settings.max_calls_per_tick}회에 도달했습니다.")
-        if self.require_state and self.state is None:
-            self._skip(api_id, "영속 호출 제한 상태가 없어 보내지 않습니다.")
 
     def acquire(self, api_id: str) -> None:
-        from trading.auto_buy_us.store import LeaseLost
         gap_any = 1.0 / self.settings.calls_per_sec
         gap_tr = 1.0 / self.settings.per_tr_per_sec
         for _ in range(_MAX_WAIT_ROUNDS):
@@ -130,21 +101,6 @@ class CallBudget:
             if wait > 0:
                 self.sleep(wait)
                 continue
-            if self.state is not None:
-                try:
-                    verdict, sec = self.state.reserve(api_id, now, gap_any, gap_tr)
-                except LeaseLost as exc:
-                    exc.not_sent = True               # 토큰 발급 경로에서 '발급 실패'로 기록되지 않게
-                    self._stats[(api_id, "budget_skip")] += 1
-                    raise
-                except Exception as exc:
-                    self._skip(api_id, f"영속 호출 제한 상태를 확인할 수 없어 보내지 않습니다 ({type(exc).__name__}).")
-                if verdict == "cooldown":
-                    self.cooldown_until = max(self.cooldown_until, now + sec)
-                    self._skip(api_id, f"429 쿨다운 중입니다 ({int(sec) + 1}초 남음, 영속 상태).")
-                if verdict == "wait":
-                    self.sleep(sec)
-                    continue
             self._last_any = now
             self._last_by_tr[api_id] = now
             self.calls_this_tick += 1
@@ -159,11 +115,11 @@ class CallBudget:
             self._stats[(api_id, "http_429")] += 1
             until = self.clock() + self.settings.cooldown_429_sec
             self.cooldown_until = max(self.cooldown_until, until)
-            if self.state is not None:
+            if self.on_cooldown is not None:
                 try:
-                    self.state.extend_cooldown(until)
+                    self.on_cooldown(until)               # 저널 기록 요청. 실패해도 메모리 쿨다운은 이미 걸렸다
                 except Exception:
-                    self.state = None if self.require_state else self.state   # 기록 실패: 이후 전송 보류
+                    log.warning("[자동매수 SHADOW] 429 쿨다운 기록 콜백 실패", exc_info=True)
             raise RateLimited(f"{api_id}: HTTP 429 — SHADOW 조회를 멈추고 "
                               f"{self.settings.cooldown_429_sec}초 쉽니다.")
         self._stats[(api_id, "ok" if status_code == 200 else "err")] += 1

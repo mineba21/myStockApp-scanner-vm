@@ -194,8 +194,12 @@ class FakeMarket:
                                snap.complete, snap.reason)
 
 
-def make_engine(store, settings, clock, market, budget, session_factory, *, owner="A", notifier=None,
+def make_engine(store, settings, clock, market, budget, session_factory, *, lock=None, notifier=None,
                 reporter=None, executor=None):
+    """lock 이 None 이면 그 저널의 새 WorkerLock 을 만든다 (같은 프로세스의 다른 잠금이 쥐고 있으면 BUSY)."""
     from trading.auto_buy_us.engine import Engine
+    from trading.auto_buy_us.worker import WorkerLock
+    if lock is None:
+        lock = WorkerLock(store.path, clock)
     return Engine(store, lambda b, force: market, settings, session_factory=session_factory, budget=budget,
-                  clock=clock, owner=owner, executor=executor, notifier=notifier, reporter=reporter)
+                  lock=lock, clock=clock, executor=executor, notifier=notifier, reporter=reporter)

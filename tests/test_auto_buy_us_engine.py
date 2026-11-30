@@ -11,6 +11,7 @@ from trading.auto_buy_us.market import AccountSnapshot
 from trading.auto_buy_us.schema import upgrade_journal
 from trading.auto_buy_us.settings import Settings
 from trading.auto_buy_us.store import Store
+from trading.auto_buy_us.worker import WorkerLock
 from trading.auto_stop.us_calendar import NEW_YORK
 
 D = Decimal
@@ -35,17 +36,20 @@ class Env:
         upgrade_journal(self.path, allow_create=True)
         self.store = Store(self.path)
         self.settings = dataclasses.replace(Settings.from_env(), mode="SHADOW", journal_path=self.path,
-                                            calls_per_sec=1000.0, per_tr_per_sec=1000.0)
+                                            calls_per_sec=1000.0, per_tr_per_sec=1000.0,
+                                            startup_cooldown_sec=0)    # 재시작 쿨다운은 test_auto_buy_us_restart 몫
         self.clock = FakeClock(at(MON, 17))
+        self.lock = WorkerLock(self.path, self.clock)                  # 이 Env 의 모든 엔진이 같은 작업자(같은 잠금)
         self.budget = CallBudget(self.settings, self.clock, self.clock.sleep)
         self.market = FakeMarket(self.clock, self.budget)
         self.notes: list = []
         self.reports: list = []
         self.engine = self.new_engine("A")
 
-    def new_engine(self, owner, settings=None, market=None):
+    def new_engine(self, label, settings=None, market=None, lock=None):
+        """label 은 표시용이다. lock 을 주지 않으면 Env 공용 잠금(같은 작업자)을 쓴다."""
         return make_engine(self.store, settings or self.settings, self.clock, market or self.market, self.budget,
-                           self.factory, owner=owner, notifier=lambda sev, text: self.notes.append((sev, text)) or True,
+                           self.factory, lock=lock or self.lock, notifier=lambda sev, text: self.notes.append((sev, text)) or True,
                            reporter=lambda db, day, now: self.reports.append(day))
 
     def scan(self, day, tickers, **extra):
@@ -89,11 +93,12 @@ class Env:
 def env(tmp_path):
     e = Env(tmp_path)
     yield e
+    e.lock.close()
     e.session.close()
     e.eng.dispose()
 
 
-# ── OFF / kill / lease ───────────────────────────────────────────────
+# ── OFF / kill (잠금·재시작은 test_auto_buy_us_restart) ───────────────────────────────────────────────
 def test_off_mode_does_nothing(env):
     eng = env.new_engine("A", dataclasses.replace(env.settings, mode="OFF"))
     out = env.tick(at(TUE, 9, 31), eng)
@@ -111,41 +116,6 @@ def test_kill_switch(env):
     with env.store.read() as db:
         assert Store.get_runtime(db, "heartbeat") == pytest.approx(at(TUE, 9, 31))
     assert all(o["state"] == "PLANNED" for o in env.orders())
-
-
-def test_two_engines_same_tick_no_duplicates(env):
-    env.plan_monday()
-    env.market.set_price("AAA", 100)
-    env.market.set_price("BBB", 100)
-    other = env.new_engine("B")
-    seen = []
-    def hook(kind, ticker):
-        if not seen:
-            seen.append(other.tick())
-    env.market.hook = hook
-    env.tick(at(TUE, 9, 31))
-    assert seen[0]["status"] == "LEASE_BUSY"
-    buys = env.orders(side="BUY")
-    assert len(buys) == len({(o["strategy"], o["ticker"]) for o in buys})
-    assert env.q("SELECT order_id, COUNT(*) n FROM abu_order_events WHERE to_state='WORKING' "
-                 "GROUP BY order_id HAVING n > 1") == []
-    assert env.q("SELECT * FROM abu_fills") == []
-
-
-def test_lease_lost_stops_writes(env):
-    env.plan_monday()
-    env.market.set_price("AAA", 100)
-    env.market.set_price("BBB", 100)
-    def steal(kind, ticker):
-        with Store(env.path).tx() as db:              # 다른 작업자 (fence 없는 별도 연결)
-            Store.set_runtime(db, "lease", {"owner": "X", "until": env.clock() + 1000, "token": 999})
-    env.market.hook = steal
-    n_events = len(env.q("SELECT * FROM abu_system_events"))
-    out = env.tick(at(TUE, 9, 31))
-    assert out["status"] == "LEASE_LOST"
-    assert env.q("SELECT * FROM abu_quotes") == []
-    assert all(o["state"] == "PLANNED" for o in env.orders())
-    assert len(env.q("SELECT * FROM abu_system_events")) == n_events
 
 
 # ── 계획 ─────────────────────────────────────────────────────────────
@@ -286,8 +256,8 @@ def test_restart_gap_marks_unobserved(env):
     env.market.set_price("AAA", 105)
     env.run(TUE, (9, 31), (10, 0), engine=env.engine)
     assert {o["state"] for o in env.orders()} == {"WORKING"}
-    with env.store.tx() as db:            # A 가 죽은 상황: lease 가 10:05 에 만료
-        Store.set_runtime(db, "lease", {"owner": "A", "until": at(TUE, 10, 5)})
+    env.lock.close()                      # A 가 죽은 상황 (OS 가 잠금을 푼다): 새 프로세스 B 가 이어받는다
+    env.lock = WorkerLock(env.path, env.clock)
     other = env.new_engine("B")
     env.run(TUE, (10, 20), (15, 58), engine=other)
     env.tick(at(TUE, 16, 1), other)
@@ -406,7 +376,7 @@ def test_token_invalid_forces_next_build(env):
         return env.market
     from trading.auto_buy_us.engine import Engine
     eng = Engine(env.store, factory, env.settings, session_factory=env.factory, budget=env.budget,
-                 clock=env.clock, owner="A")
+                 clock=env.clock, lock=env.lock)
     env.market.token_invalid = True
     env.tick(at(TUE, 9, 31), eng)
     env.market.token_invalid = False
@@ -458,7 +428,7 @@ def test_stale_planned_buy_not_started_next_session(env, monkeypatch):
     assert {o["state"] for o in env.orders()} == {"NOT_STARTED"}
 
 
-# ── 계획 단계 오류·lease (F2, F3) ─────────────────────────────────────
+# ── 계획 단계 오류 (F2, F3) ─────────────────────────────────────
 def test_save_plans_integrity_error_is_recorded_and_tick_finishes(env, monkeypatch):
     import sqlite3
     from trading.auto_buy_us import engine as eng_mod
@@ -473,32 +443,18 @@ def test_save_plans_integrity_error_is_recorded_and_tick_finishes(env, monkeypat
     assert ev and ev[0]["level"] == "URGENT" and "save_plans" in ev[0]["details_json"]
     with env.store.read() as db:
         assert Store.get_runtime(db, "heartbeat") == pytest.approx(at(MON, 17))
-        assert Store.get_runtime(db, "lease") is None
+        assert Store.get_runtime(db, "api_phase") is None          # 마무리 쓰기까지 정상 종료
     assert any(sev == "URGENT" for sev, _ in env.notes)
 
 
-def test_unexpected_exception_records_tick_error_and_releases_lease(env, monkeypatch):
+def test_unexpected_exception_records_tick_error(env, monkeypatch):
     env.engine._after_close = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("bug"))
     out = env.tick(at(MON, 17))
     assert out["status"] == "ERROR"
     ev = env.events("TICK_ERROR")
     assert ev and ev[0]["level"] == "URGENT"
     with env.store.read() as db:
-        assert Store.get_runtime(db, "heartbeat") is not None and Store.get_runtime(db, "lease") is None
-
-
-def test_lease_lost_during_exchange_resolution_writes_nothing(env):
-    env.scan(MON, ["AAA", "BBB"])
-    env.market.exchanges.update({"AAA": "NAS", "BBB": "NAS"})
-    def steal(kind, ticker):
-        if kind == "resolve":
-            with env.store.tx() as db:
-                Store.set_runtime(db, "lease", {"owner": "X", "until": env.clock() + 1000})
-    env.market.hook = steal
-    assert env.tick(at(MON, 17))["status"] == "LEASE_LOST"
-    with env.store.read() as db:
-        assert Store.get_runtime(db, "exchanges") is None
-    assert env.q("SELECT * FROM abu_decisions") == []
+        assert Store.get_runtime(db, "heartbeat") is not None
 
 
 # ── 장애 격리 ────────────────────────────────────────────────────────
@@ -696,7 +652,7 @@ def test_insufficient_sleeve_cash_blocks_before_start(env):
     assert env.events("LEDGER_ERROR") == []
 
 
-# ── I6·m8·lease: 알림 중복 억제와 마무리 쓰기 ─────────────────────────
+# ── I6·m8: 알림 중복 억제와 마무리 쓰기 ─────────────────────────
 def test_error_dedupe_per_step_and_message(env):
     from trading.auto_buy_us.ledger import StaleState
     e = env.engine
@@ -729,25 +685,12 @@ def test_read_access_block_is_warn_and_deduped(env, monkeypatch):
     env.plan_monday(("AAA",))
     monkeypatch.setattr(s01_settings, "read_access_block_reason", lambda: "조회 스위치 꺼짐")
     eng = Engine(env.store, lambda b, f: market_mod.build_market_data(env.settings, b), env.settings,
-                 session_factory=env.factory, budget=env.budget, clock=env.clock, owner="A")
+                 session_factory=env.factory, budget=env.budget, clock=env.clock, lock=env.lock)
     env.tick(at(TUE, 9, 31), eng)
     env.tick(at(TUE, 9, 33), eng)
     assert env.events("LEDGER_ERROR") == []
     ev = env.events("READ_BLOCKED")
     assert len(ev) == 1 and ev[0]["level"] == "WARN"
-
-
-def test_lease_lost_before_finish_skips_finish_writes(env):
-    def work(now, clk):
-        with Store(env.path).tx() as db:            # tick 도중 lease 를 다른 작업자가 가져갔다 (별도 연결)
-            Store.set_runtime(db, "lease", {"owner": "X", "until": env.clock() + 1000, "token": 999})
-        return "OK"
-    env.engine._work = work
-    out = env.tick(at(MON, 17))
-    assert out["status"] == "LEASE_LOST"
-    with env.store.read() as db:
-        assert Store.get_runtime(db, "heartbeat") is None
-        assert Store.get_runtime(db, "lease")["owner"] == "X"
 
 
 # ── T8: 주문가능금액 불명 → LIVE 차단 표시 ────────────────────────────

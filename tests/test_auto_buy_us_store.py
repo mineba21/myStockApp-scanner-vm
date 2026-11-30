@@ -1,7 +1,7 @@
 import pytest
 
 from trading.auto_buy_us.schema import upgrade_journal
-from trading.auto_buy_us.store import LeaseLost, Store
+from trading.auto_buy_us.store import Store
 
 
 @pytest.fixture
@@ -41,35 +41,6 @@ def test_event_details_and_level_validation(store):
             store.event(db, "DEBUG", "k", 5.0)
     r = _events(store)[0]
     assert r["details_json"] == '{"a": "한글", "b": 1}' and r["notified"] == 0
-
-
-def test_lease_exclusive(store):
-    assert store.acquire_lease("a", 100, 90) and not store.acquire_lease("b", 150, 90)
-    assert not store.acquire_lease("b", 189, 90)
-    assert store.acquire_lease("b", 190, 90)  # until 시각 정각은 만료
-    assert store.acquire_lease("b", 191, 90)  # 같은 소유자 재획득
-
-
-def test_renew_after_takeover_raises(store):
-    assert store.acquire_lease("a", 100, 90)
-    assert store.acquire_lease("b", 191, 90)
-    with pytest.raises(LeaseLost):
-        store.renew_lease("a", 192, 90)
-    store.renew_lease("b", 200, 90)
-
-
-def test_renew_expired_raises(store):
-    store.acquire_lease("a", 100, 90)
-    with pytest.raises(LeaseLost):
-        store.renew_lease("a", 190, 90)
-
-
-def test_release_only_owner(store):
-    store.acquire_lease("a", 100, 90)
-    store.release_lease("b")
-    assert not store.acquire_lease("b", 110, 90)
-    store.release_lease("a")
-    assert store.acquire_lease("b", 110, 90)
 
 
 def test_count_api_accumulates(store):

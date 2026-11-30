@@ -75,7 +75,7 @@ class Settings:
     max_watch: int = 40
     cooldown_429_sec: int = 60
     max_consecutive_errors: int = 5
-    lease_sec: int = 90
+    startup_cooldown_sec: int = 60     # 잠금 획득 뒤 첫 HTTP 까지 최소 대기 (설계 10.1-5). env 로 받지 않는다 (C10)
     extra_closed_dates: frozenset = frozenset()
     extra_early_close_dates: frozenset = frozenset()
 

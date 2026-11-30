@@ -1,13 +1,22 @@
-"""자동매수 SHADOW 엔진: 단일 작업자 30초 tick (설계 §8.2).
+"""자동매수 SHADOW 엔진: 단일 작업자 30초 tick (설계 §8.2, 단순화 설계 10장).
 
-- 모든 키움 호출은 DB 트랜잭션 밖에서 하고, 호출 전후로 lease 를 갱신한다 (잃으면 즉시 중단·쓰기 없음).
-- 종목당 시세는 tick 안에서 한 번만 조회하고, 그 종목의 모든 주문·포지션을 한 트랜잭션에서 처리한다.
+- 작업자는 하나다: `<저널>.lock` 수명 flock(`WorkerLock`)을 첫 SHADOW tick 에서 잡고 프로세스가 끝날 때까지 쥔다.
+  잡지 못하면 BUSY, 잠금 파일이 안전하지 않거나 교체되었으면 LOCK_REFUSED (HTTP·저널 쓰기 없음).
+- 잠금 획득 직후 복구 점검(HTTP 없음)을 통과해야 정상 tick 이 시작된다. `recovery_hold` 가 있거나 정합성이 깨졌으면
+  ERROR_HOLD (사람이 키를 지울 때까지, 자동 해소 없음), DB 잠금 대기 초과면 RECOVERY_RETRY.
+- HTTP 는 잠금 획득 + `startup_cooldown_sec`(60초)과 저널 `api_cooldown_until` 중 늦은 시각 이후에만 보낸다.
+- tick 의 첫 HTTP 전에 `api_phase` 를 기록하고 tick 이 끝나면 지운다. 남아 있으면 직전 작업자가 응답을 다 받지 못했다.
+- 모든 키움 호출은 DB 트랜잭션 밖에서 한다. 종목당 시세는 tick 안에서 한 번만 조회하고, 그 종목의 모든 주문·포지션을
+  한 트랜잭션에서 처리한다.
 - 원장 오류(StaleState·IntegrityError·ValueError 등)는 항목 단위 SAVEPOINT 로 격리하고 URGENT 이벤트를 남긴다 (R10).
+  SQLite 잠금 대기 초과는 WARN `LEDGER_BUSY` 로 집계하고 다음 tick 에 다시 처리한다.
 """
 from __future__ import annotations
 
 import json
 import logging
+import os
+import sqlite3
 import time
 from collections import Counter
 from contextlib import contextmanager
@@ -19,11 +28,12 @@ from trading.auto_buy_us import ledger, strategy
 from trading.auto_buy_us.decision import confirm_stop, exit_limit, open_check, plan_entries, stop_check
 from trading.auto_buy_us.executor import ShadowExecutor
 from trading.auto_buy_us.fill_model import has_gap
-from trading.auto_buy_us.limiter import BudgetExhausted, CallBudget, JournalBudgetState, RateLimited
+from trading.auto_buy_us.limiter import BudgetExhausted, CallBudget, RateLimited
 from trading.auto_buy_us.market import AFTER_CLOSE, AccountSnapshot, AuthFailed, ReadBlocked, auth_failure, close_guard
 from trading.auto_buy_us.settings import STRATEGIES
 from trading.auto_buy_us.signals import capture_day
-from trading.auto_buy_us.store import LeaseLost, Store
+from trading.auto_buy_us.store import Store
+from trading.auto_buy_us.worker import LockFileRefused, WorkerLock, consistency_problems
 from trading.auto_stop.us_calendar import market_clock, next_session, ny_date, session_for
 
 log = logging.getLogger(__name__)
@@ -40,24 +50,34 @@ RT_CLOSE_FAILED = "close_failed"
 RT_AUTH = "auth_state"
 AUTH_RETRY_SEC = 60        # 인증 실패 뒤 시장 어댑터(토큰 발급) 재시도 간격. 키움 공식 제한이 아니라 반복 발급 방지용 내부 정책
 RT_ERROR_DEDUPE = "error_dedupe"
+RT_COOLDOWN = "api_cooldown_until"   # 429 쿨다운 종료 시각 (늘리기만 한다)
+RT_PHASE = "api_phase"               # 미확정 전송 표지 {pid, lock_acquired_at, started_at}
+RT_WORKER = "worker"                 # 잠금 보유자 {pid, lock_acquired_at, at}
+RT_HOLD = "recovery_hold"            # 복구 점검 실패 영속 보류 {reason, at, pid}. 사람만 지운다
 
 
 def _dec(v) -> Decimal | None:
     return None if v is None else Decimal(str(v))
 
 
+def _ledger_busy(exc: BaseException) -> bool:
+    if not isinstance(exc, sqlite3.OperationalError):
+        return False
+    msg = str(exc).lower()
+    return "locked" in msg or "busy" in msg
+
+
 class Engine:
     def __init__(self, store: Store, market_factory: Callable[[CallBudget, bool], object], settings, *,
-                 session_factory, budget: CallBudget, clock=time.time, owner: str, executor=None, notifier=None,
-                 reporter=None):
+                 session_factory, budget: CallBudget, lock: WorkerLock, clock=time.time, executor=None,
+                 notifier=None, reporter=None):
         self.store, self.market_factory, self.settings = store, market_factory, settings
-        self.session_factory, self.budget, self.clock, self.owner = session_factory, budget, clock, owner
+        self.session_factory, self.budget, self.lock, self.clock = session_factory, budget, lock, clock
         self.executor = executor or ShadowExecutor()
         self.notifier, self.reporter = notifier, reporter
         self._reset()
 
     def _reset(self):
-        self._token = None
         self._market = None
         self._market_failed = False
         self._forced = False
@@ -74,63 +94,106 @@ class Engine:
         clk = market_clock(now, s)
         phase = "REGULAR" if clk.is_open else ("AFTER_CLOSE" if clk.after_close else "CLOSED")
         out = {"status": "OK", "phase": phase, "calls": 0, "actions": {}}
-        token = self.store.acquire_lease(self.owner, now, s.lease_sec)
-        if not token:
-            out["status"] = "LEASE_BUSY"
+        # 잠금 확인까지는 저널을 열지 않는다 (잠금 파일 이상이면 HTTP·저널 쓰기 없음).
+        try:
+            got = self.lock.try_acquire()
+        except LockFileRefused as exc:
+            log.error("[자동매수 SHADOW] 잠금 파일 거부: %s", exc)
+            out.update(status="LOCK_REFUSED", reason=str(exc))
             return out
-        self._token = token
-        self.store.set_fence(self.owner, token, self.clock)    # 이후 모든 쓰기 tx 가 lease·token 을 확인한다
-        self.budget.attach_state(JournalBudgetState(self.store, self.clock))   # 호출 제한 영속 상태 (lease 안에서만)
-        try:
-            return self._tick_owned(now, clk, out)
-        finally:
-            self.budget.attach_state(None)
-            self.store.clear_fence()
-
-    def _tick_owned(self, now, clk, out) -> dict:
-        s = self.settings
-        lost = False
-        try:
-            if s.kill:
-                out["status"] = "KILLED"
-                self._expire_killed(now, clk)          # DB 전용 (호출 없음): 기한이 지난 PLANNED → BLOCKED(KILLED)
-            else:
-                self.budget.start_tick()
-                out["status"] = self._work(now, clk)
-        except LeaseLost:
-            lost = True
-            out["status"] = "LEASE_LOST"
-        except Exception as exc:
-            out["status"] = "ERROR"
-            self._note_error("tick", {}, exc, kind="TICK_ERROR")   # _finish 에서 중복 억제 후 기록
-        out["calls"] = self.budget.calls_this_tick
-        out["actions"] = dict(self.actions)
-        if not lost:
-            try:
-                self._renew()                  # 마무리 쓰기 전 lease 확인: 잃었으면 쓰지도 해제하지도 않는다
-            except LeaseLost:
-                lost = True
-                out["status"] = "LEASE_LOST"
-        if not lost:
-            try:
-                self._finish()
-            except LeaseLost:
-                out["status"] = "LEASE_LOST"          # 마무리 쓰기 도중 lease 상실: 해제도 하지 않는다
+        if not got:
+            out["status"] = "BUSY"
+            return out
+        if not self.lock.intact():
+            reason = (f"쥐고 있는 잠금 파일이 삭제되었거나 교체되었습니다: {self.lock.path}. "
+                      "다른 작업자가 생겼을 수 있어 API 호출과 주문 처리를 멈춥니다. 사람이 확인한 뒤 프로세스를 다시 시작해야 합니다.")
+            log.error("[자동매수 SHADOW] %s", reason)
+            out.update(status="LOCK_REFUSED", reason=reason)
+            return out
+        if not self.lock.recovered:
+            held = self._recover(now)
+            if held is not None:
+                out["status"] = held
+                if held == "ERROR_HOLD":
+                    self._notify_safely()               # RECOVERY_FAILED(URGENT) 를 보낸다. 알림 표시 외에는 쓰지 않는다
                 return out
-            except BaseException:
-                self.store.release_lease(self.owner, token=self._token)
+        return self._tick_locked(now, clk, out)
+
+    def _recover(self, now) -> str | None:
+        """잠금 획득 직후 복구 점검 (HTTP 없음). 통과하면 None, 아니면 tick 상태 값."""
+        try:
+            try:
+                with self.store.read() as db:
+                    hold = Store.get_runtime(db, RT_HOLD)
+                    cooldown = Store.get_runtime(db, RT_COOLDOWN)
+                    phase = Store.get_runtime(db, RT_PHASE)
+                    problems = [] if hold is not None else consistency_problems(db)
+                cooldown = float(cooldown or 0)
+            except sqlite3.OperationalError:
                 raise
-            self.store.release_lease(self.owner, token=self._token)
+            except Exception as exc:                   # 읽지 못한 값 = 확인할 수 없음 → 보류
+                hold, phase, cooldown = None, None, 0.0
+                problems = [f"복구 점검 중 저널을 읽을 수 없습니다: {type(exc).__name__}: {str(exc)[:200]}"]
+            if hold is not None:
+                self.actions["recovery_hold"] += 1
+                return "ERROR_HOLD"                       # 사람이 키를 지우면 다음 tick 에 다시 점검한다
+            if problems:
+                reason = "; ".join(problems)
+                log.error("[자동매수 SHADOW] 복구 점검 실패, 자동매수를 보류합니다: %s", reason)
+                try:
+                    with self.store.tx() as db:
+                        Store.set_runtime(db, RT_HOLD, {"reason": reason, "at": now, "pid": os.getpid()})
+                        Store.event(db, "URGENT", "RECOVERY_FAILED", now, reason=reason, problems=problems[:20])
+                except Exception:                      # 잠금 대기 초과 포함: 이번 tick 은 보류, 다음 tick 에 다시 점검
+                    log.error("[자동매수 SHADOW] recovery_hold 기록 실패 (다음 tick 에 다시 점검)", exc_info=True)
+                return "ERROR_HOLD"
+            if phase is not None:
+                with self.store.tx() as db:
+                    Store.event(db, "WARN", "API_PHASE_UNCLOSED", now, previous=phase,
+                                note="직전 작업자가 tick 의 응답을 다 받기 전에 끝났습니다. 잠금 획득 후 쿨다운을 적용합니다.")
+        except sqlite3.OperationalError as exc:
+            log.warning("[자동매수 SHADOW] 복구 점검 DB 대기 초과, 다음 tick 에 다시 점검: %r", exc)
+            self.actions["recovery_retry"] += 1
+            return "RECOVERY_RETRY"
+        self.budget.hold_until(max(self.lock.acquired_at + self.settings.startup_cooldown_sec, cooldown))
+        self.lock.recovered = True
+        return None
+
+    def _tick_locked(self, now, clk, out) -> dict:
+        s = self.settings
+        self.budget.on_cooldown = self._persist_cooldown
+        try:
+            try:
+                if s.kill:
+                    out["status"] = "KILLED"
+                    self._expire_killed(now, clk)          # DB 전용 (호출 없음): 기한이 지난 PLANNED → BLOCKED(KILLED)
+                else:
+                    self.budget.start_tick()
+                    out["status"] = self._work(now, clk)
+            except Exception as exc:
+                out["status"] = "ERROR"
+                self._note_error("tick", {}, exc, kind="TICK_ERROR")   # _finish 에서 중복 억제 후 기록
+            out["calls"] = self.budget.calls_this_tick
+            out["actions"] = dict(self.actions)
+            self._finish()
+        finally:
+            self.budget.on_cooldown = None
         return out
 
-    def _renew(self):
-        self.store.renew_lease(self.owner, self.clock(), self.settings.lease_sec, token=self._token)
+    def _persist_cooldown(self, until: float) -> None:
+        """429 쿨다운을 저널에 남긴다 (늘리기만). 실패해도 메모리 쿨다운은 걸려 있다 → URGENT."""
+        try:
+            with self.store.tx() as db:
+                cur = Store.get_runtime(db, RT_COOLDOWN)
+                Store.set_runtime(db, RT_COOLDOWN, max(float(cur or 0), float(until)))
+        except Exception as exc:
+            self._note_error("cooldown_persist", {"until": until}, exc, level="URGENT",
+                             kind="COOLDOWN_PERSIST_FAILED", busy_as_warn=False)
 
     def _work(self, now, clk) -> str:
         s = self.settings
         with self.store.read() as db:
             errors = Store.get_runtime(db, RT_ERRORS) or 0
-            auth = dict(Store.get_runtime(db, RT_AUTH) or {})
         # 인증 미복구 중에는 재시도 간격 동안 조회 자체를 하지 않으므로 신규 판단이 생기지 않는다. 재시도에서 실제 유효
         # 응답을 받으면 그것이 복구 근거라 그 tick 의 판단은 정상 진행한다 (held 에 섞지 않는다).
         held = errors >= s.max_consecutive_errors
@@ -165,8 +228,15 @@ class Engine:
 
     # ── 오류 격리 ────────────────────────────────────────────────
     def _note_error(self, step: str, ctx: dict, exc: BaseException, *, level: str = "URGENT",
-                    kind: str = "LEDGER_ERROR"):
+                    kind: str = "LEDGER_ERROR", busy_as_warn: bool = True):
+        """오류를 모은다 (_finish 에서 기록). SQLite 잠금 대기 초과는 WARN LEDGER_BUSY 로 낮춘다 (다음 tick 에 재처리).
+
+        busy_as_warn=False 는 안전 장치 기록 실패(429 쿨다운 등)처럼 원인과 관계없이 URGENT 여야 하는 경우다.
+        """
         log.error("[자동매수 SHADOW] %s 오류 %s: %r", step, ctx, exc, exc_info=exc)
+        if busy_as_warn and _ledger_busy(exc):
+            level, kind = "WARN", "LEDGER_BUSY"
+            self.actions["ledger_busy"] += 1
         key = f"{step}|{type(exc).__name__}: {str(exc)[:ERROR_KEY_CHARS]}"
         self._errors.append((level, kind, step, ctx, f"{type(exc).__name__}: {exc}", key))
 
@@ -176,8 +246,6 @@ class Engine:
         db.execute("SAVEPOINT abu_guard")
         try:
             yield
-        except LeaseLost:
-            raise
         except Exception as exc:
             db.execute("ROLLBACK TO abu_guard")
             db.execute("RELEASE abu_guard")
@@ -206,18 +274,28 @@ class Engine:
         with self.store.read() as db:
             force = bool(Store.get_runtime(db, RT_TOKEN))
             auth = dict(Store.get_runtime(db, RT_AUTH) or {})
-        if auth.get("open") and self.clock() < float(auth.get("next_retry_at") or 0):
+        now = self.clock()
+        if auth.get("open") and now < float(auth.get("next_retry_at") or 0):
             self._market_failed = True                 # 인증 실패 뒤 재시도 간격 안: 토큰 발급·조회를 하지 않는다
             self.actions["auth_retry_wait"] += 1
             return None
-        self._renew()
+        if self.budget.wait_remaining(now) > 0:
+            self._market_failed = True                 # 429·재시작 쿨다운 중: 이번 tick 은 로컬 처리만 한다
+            self.actions["api_cooldown_wait"] += 1
+            return None
+        try:
+            with self.store.tx() as db:                # 첫 HTTP 전에 미확정 전송 표지를 남긴다 (실패하면 보내지 않는다)
+                Store.set_runtime(db, RT_PHASE, {"pid": os.getpid(), "lock_acquired_at": self.lock.acquired_at,
+                                                 "started_at": now})
+        except Exception as exc:
+            self._market_failed = True
+            self._note_error("api_phase", {}, exc, kind="API_PHASE_WRITE_FAILED")
+            return None
         try:
             self._market = self.market_factory(self.budget, force)
             self._forced = force
         except (BudgetExhausted, RateLimited):
             self._market_failed = True
-        except LeaseLost:
-            raise
         except ReadBlocked as exc:
             self._market_failed = True
             self._note_error("market_build", {}, exc, level="WARN", kind="READ_BLOCKED")
@@ -226,12 +304,13 @@ class Engine:
             if auth_failure(exc):
                 raise AuthFailed(f"시장 어댑터 생성(토큰 발급) 인증 실패: {type(exc).__name__}: {exc}") from exc
             self._note_error("market_build", {}, exc)
-        else:
-            self._renew()
         return self._market
 
     def _auth_failed(self, now, exc, where):
-        """인증 실패 기록: auth_state 열기·재시도 시각, 연속 오류 +1, URGENT AUTH_FAILED (중복 억제)."""
+        """인증 실패 기록: auth_state 열기·재시도 시각, 연속 오류 +1, URGENT AUTH_FAILED (중복 억제).
+
+        재시도 시각은 실패를 확인한 시각(now) + 60초다 (tick 종료 시각이 아니다).
+        """
         self.actions["auth_failed"] += 1
         with self.store.tx() as db:
             st = dict(Store.get_runtime(db, RT_AUTH) or {})
@@ -262,13 +341,6 @@ class Engine:
         if flag or self._forced:
             with self.store.tx() as db:
                 Store.set_runtime(db, RT_TOKEN, flag)
-
-    def _call(self, fn, *args):
-        """키움 호출 1건: 전후 lease 갱신. Budget/RateLimited 는 호출자가 처리."""
-        self._renew()
-        result = fn(*args)
-        self._renew()
-        return result
 
     # ── 세션 계산 ────────────────────────────────────────────────
     def _session(self, day):
@@ -319,8 +391,6 @@ class Engine:
                             to = "NOT_STARTED"
                             ledger.end_buy(db, o["id"], to, "NO_VALID_QUOTE", now)
                         self.actions[to.lower()] += 1
-            except LeaseLost:
-                raise
             except Exception as exc:
                 self._note_error("session_close_tx", {"order_id": o["id"]}, exc)
 
@@ -350,8 +420,6 @@ class Engine:
                         self.reporter(db, day, now)
                 Store.set_runtime(db, RT_CLOSED, day)
                 Store.set_runtime(db, RT_CLOSE_FAILED, None)
-        except LeaseLost:
-            raise
         except Exception as exc:
             self.actions["close_failed"] += 1
             self._note_error("close_session", {"session_day": day}, exc, kind="CLOSE_FAILED")
@@ -375,8 +443,6 @@ class Engine:
         if status is None:
             try:
                 status = capture_day(self.store, self.session_factory, last.day, now, self.settings)
-            except LeaseLost:
-                raise
             except Exception as exc:
                 self._note_error("capture", {"session_day": day}, exc)
                 return
@@ -410,14 +476,12 @@ class Engine:
             market = self._mkt()
             if market is None:
                 return
-            fresh = self._call(market.account_snapshot)
+            fresh = market.account_snapshot()
             if fresh.complete:
                 self._auth_ok(self.clock())
             try:
                 with self.store.tx() as db:
                     ledger.record_account_snapshot(db, fresh)
-            except LeaseLost:
-                raise
             except Exception as exc:
                 self._note_error("record_account_snapshot", {}, exc)
                 return
@@ -431,8 +495,6 @@ class Engine:
                     ok = True
                 except ValueError:
                     ok = False
-                except LeaseLost:
-                    raise
                 except Exception as exc:
                     self._note_error("init_sleeves", {}, exc)
                     return
@@ -456,9 +518,9 @@ class Engine:
                 return
             try:
                 for t in missing:
-                    exchanges[t] = self._call(market.resolve_exchange, t)
+                    exchanges[t] = market.resolve_exchange(t)
             except (BudgetExhausted, RateLimited, AuthFailed):
-                self._save_exchanges(exchanges)      # 진행분 보존 (LeaseLost 는 쓰기 없이 전파)
+                self._save_exchanges(exchanges)      # 진행분 보존
                 raise
             self._save_exchanges(exchanges)
         all_plans = []
@@ -472,8 +534,6 @@ class Engine:
             with self.store.tx() as db:
                 ledger.save_plans(db, all_plans, now, live_block, expires_at=nxt.close_ts)
                 Store.set_runtime(db, RT_EXCHANGES, {t: e for t, e in exchanges.items() if e is not None})
-        except LeaseLost:
-            raise
         except Exception as exc:
             self._note_error("save_plans", {"session_day": pday}, exc)
             return
@@ -539,9 +599,7 @@ class Engine:
                 self.actions["after_close_stop"] += 1
                 break                                   # 마감 이후에는 조회하지 않는다
             try:
-                self._renew()
                 q = close_guard(market.quote(ticker, ex), clk.session)
-                self._renew()
             except RateLimited:
                 rate_limited = True
                 self.actions["rate_limited"] += 1
@@ -591,8 +649,6 @@ class Engine:
                 self.actions["quotes"] += 1
                 if q.valid:
                     confirms = self._apply_quote(db, ticker, q, q_id, now, clk, held)
-        except LeaseLost:
-            raise
         except Exception as exc:
             self._note_error("ticker_tx", {"ticker": ticker}, exc)
             return
@@ -712,14 +768,12 @@ class Engine:
     def _confirm(self, market, ticker, ex, items: list, clk):
         """급변 시세 확인: 같은 tick 안에서 종목당 1회 재조회 (호출은 tx 밖, 두 번째 시세는 별도 tx 로 기록)."""
         s = self.settings
-        self._renew()
         try:
             q2 = close_guard(market.quote(ticker, ex), clk.session)
         except (RateLimited, BudgetExhausted, AuthFailed) as exc:
             # 재확인 조회 실패: 급변을 확인할 수 없으므로 자동 판정을 멈추고 운영자 확인으로 넘긴다 (가상 체결 없음)
             self._review_unconfirmed(ticker, items, "JUMP_RECONFIRM_FAILED", f"{type(exc).__name__}: {exc}", None)
             raise
-        self._renew()
         now = self.clock()
         if not q2.valid:
             self._review_unconfirmed(ticker, items, "JUMP_RECONFIRM_INVALID", q2.invalid_reason, q2)
@@ -745,8 +799,6 @@ class Engine:
                             else:
                                 ledger.defer_stop(db, pos_id, now)
                                 self.actions["stop_deferred"] += 1
-        except LeaseLost:
-            raise
         except Exception as exc:
             self._note_error("confirm_tx", {"ticker": ticker}, exc)
 
@@ -765,27 +817,48 @@ class Engine:
                                              "reconfirm_quote_id": q2_id}, ensure_ascii=False)
                         ledger.needs_review(db, pos_id, reason, now)
                         self.actions["needs_review"] += 1
-        except LeaseLost:
-            raise
         except Exception as exc:
             self._note_error("confirm_review_tx", {"ticker": ticker}, exc)
 
     # ── tick 마무리 ──────────────────────────────────────────────
     def _finish(self):
+        """오류 이벤트 → API 집계·heartbeat·worker → api_phase 삭제 → 알림. 한 단계가 실패해도 다음 단계를 실행한다.
+
+        여기까지 오면 이 tick 의 HTTP 는 모두 응답을 받았거나 실패로 끝났다 (동기 호출). 그래서 api_phase 를 지운다.
+        """
         now = self.clock()
         stats = self.budget.drain_stats()
-        self._flush_errors(now)
+        steps = (("flush_errors", lambda: self._flush_errors(now)),
+                 ("heartbeat", lambda: self._write_heartbeat(now, stats)),
+                 ("api_phase_clear", self._clear_phase),
+                 ("notify", self._notify))
+        for name, fn in steps:
+            try:
+                fn()
+            except Exception:
+                log.error("[자동매수 SHADOW] tick 마무리 단계 실패: %s", name, exc_info=True)
+
+    def _write_heartbeat(self, now, stats):
         with self.store.tx() as db:
             for (api_id, outcome), n in stats.items():
                 Store.count_api(db, now, api_id, outcome, n)
             Store.set_runtime(db, RT_HEARTBEAT, now)
-        self._notify()
+            Store.set_runtime(db, RT_WORKER, {"pid": os.getpid(), "lock_acquired_at": self.lock.acquired_at, "at": now})
+
+    def _clear_phase(self):
+        with self.store.tx() as db:
+            db.execute("DELETE FROM abu_runtime WHERE key=?", (RT_PHASE,))
+
+    def _notify_safely(self):
+        try:
+            self._notify()
+        except Exception:
+            log.error("[자동매수 SHADOW] 알림 처리 실패", exc_info=True)
 
     def _notify(self):
         """알림은 쓰기 트랜잭션 밖에서 보낸다. 외부 알림은 정확히 한 번을 보장할 수 없다 (최소 한 번, 중복 가능 표시).
 
-        - 보내기 전에 fenced tx 로 `notify_inflight[event_id]` 를 기록하고, 보낸 뒤 같은 tx 에서 notified=1·inflight 제거.
-        - lease 를 잃으면(갱신 실패·fenced tx 거부) 즉시 멈춘다. 남은 이벤트는 다음 작업자가 보낸다.
+        - 보내기 전에 `notify_inflight[event_id]` 를 기록하고, 보낸 뒤 같은 tx 에서 notified=1·inflight 제거.
         - 이전 작업자가 inflight 로 남긴 이벤트는 보냈는지 알 수 없으므로 '#id 중복 가능' 을 붙여 다시 보낸다.
         """
         if self.notifier is None:
@@ -803,7 +876,6 @@ class Engine:
                 text = json.loads(r["details_json"] or "{}").get("text") or text
             if key in inflight:
                 text = f"[#{key} 중복 가능: 이전 전송 결과 미확인] {text}"
-            self._renew()                                       # LeaseLost 면 여기서 멈춘다
             with self.store.tx() as db:
                 cur = dict(Store.get_runtime(db, RT_NOTIFY_INFLIGHT) or {})
                 cur[key] = self.clock()
@@ -813,7 +885,7 @@ class Engine:
             except Exception:
                 log.warning("[자동매수 SHADOW] 알림 전송 실패", exc_info=True)
                 sent = False
-            with self.store.tx() as db:                         # lease 를 잃었으면 LeaseLost (inflight 유지)
+            with self.store.tx() as db:
                 cur = dict(Store.get_runtime(db, RT_NOTIFY_INFLIGHT) or {})
                 if sent:
                     db.execute("UPDATE abu_system_events SET notified=1 WHERE id=? AND notified=0", (r["id"],))
