@@ -504,6 +504,29 @@ def test_replacement_limit_of_three(store):
     assert one(store, "SELECT state FROM abu_orders WHERE id=?", oid)["state"] == "CANCEL_REQUESTED"
 
 
+def test_replacement_qty_bounded_by_plan_target_minus_cycle_fills(store):
+    """REPLACE 수량 상한은 계획 목표 − 사이클 누적 체결이다 (설계 8.2-5). 직전 주문의 잔량보다 커도 된다."""
+    oid = working_buy(store, qty=10)
+    with store.tx() as db:
+        ledger.record_buy_fill(db, oid, 2, D("50"), 1, 4.0, basis=BASIS)    # 사이클 체결 2 → 상한 8
+    _cancel_requested(store, oid)
+    with store.tx() as db:                                                 # 한도 여유 때문에 줄어든 REPLACE1
+        r1 = ledger.confirm_cancel_and_replace(db, oid, 20.0, replacement=_replacement(qty=3, ref="R1"),
+                                               end_reason="REPRICE", max_replaces=3)
+    _cancel_requested(store, r1)
+    for bad in (9, 0):                                                     # 목표 − 사이클 체결 초과, 0
+        with pytest.raises(ValueError):
+            with store.tx() as db:
+                ledger.confirm_cancel_and_replace(db, r1, 21.0, replacement=_replacement(qty=bad, ref="R2"),
+                                                  end_reason="REPRICE", max_replaces=3)
+        assert one(store, "SELECT state FROM abu_orders WHERE id=?", r1)["state"] == "CANCEL_REQUESTED"
+    with store.tx() as db:                                                 # 여유가 늘면 REPLACE1 잔량(3)보다 크게
+        r2 = ledger.confirm_cancel_and_replace(db, r1, 21.0, replacement=_replacement(qty=8, ref="R2"),
+                                               end_reason="REPRICE", max_replaces=3)
+    assert one(store, "SELECT qty, state FROM abu_orders WHERE id=?", r2)["qty"] == 8
+    assert one(store, "SELECT state FROM abu_orders WHERE id=?", r1)["state"] == "CANCELLED"
+
+
 def test_cycle_fills_across_replacement(store):
     oid = working_buy(store)
     with store.tx() as db:

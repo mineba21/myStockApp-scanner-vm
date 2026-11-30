@@ -426,6 +426,30 @@ def test_confirm_recheck_uses_current_cash(env):
     assert [(o["state"], o["end_reason"]) for o in buys(env, "B00N")] == [("CANCELLED", "INSUFFICIENT_CASH")]
 
 
+def test_replace_grows_again_when_room_is_restored(env):
+    """한도 여유로 줄어든 REPLACE 뒤에 여유가 돌아오면 다음 재주문은 직전 잔량보다 큰 수량으로 만든다 (오류 없음)."""
+    ex = env.use(ScriptedExecutor(never_fill=True))
+    env.plan_monday(("AAA",))
+    env.market.set_price("AAA", 103)
+    env.tick(at(TUE, 9, 31))
+    entry = buys(env)[0]
+    ex.cancel_script[entry["id"]] = [CancelResult("PENDING"), CancelResult("PENDING"), CancelResult("CANCELLED")]
+    env.tick(at(TUE, 9, 36))
+    _move_cash_to_other_position(env, "B00", cents(10 * uc("104.03")))
+    env.tick(at(TUE, 9, 37))
+    assert [o["qty"] for o in buys(env) if o["kind"] == "REPLACE"] == [10]
+    with env.store.tx() as db:                       # 다른 활동이 끝나 현금이 돌아왔다
+        db.execute("DELETE FROM abu_positions WHERE strategy='B00' AND ticker='ZZZ'")
+        db.execute("UPDATE abu_sleeves SET cash='30000.00' WHERE strategy='B00'")
+    env.tick(at(TUE, 9, 42, 30))
+    orders = buys(env)
+    cap = risk_cap(decision(env), "104.03")
+    assert [(o["kind"], o["state"], o["qty"]) for o in orders] == [
+        ("ENTRY", "CANCELLED", entry["qty"]), ("REPLACE", "CANCELLED", 10), ("REPLACE", "WORKING", cap)]
+    assert cap > 10
+    assert env.events("LEDGER_ERROR") == []
+
+
 def test_sector_room_shrinks_replace_qty(env, monkeypatch):
     from trading.auto_buy_us import ledger
     env.use(ScriptedExecutor(never_fill=True))

@@ -401,8 +401,8 @@ def confirm_cancel_and_replace(db, order_id: int, now: float, *, replacement: Re
                                end_reason: str | None = None, max_replaces: int | None = None) -> int | None:
     """취소 확인(CANCEL_REQUESTED/UNKNOWN → CANCELLED) 과 REPLACE 생성을 호출 측 tx 안에서 한꺼번에 한다.
 
-    replacement 는 원래 상태가 CANCEL_REQUESTED, end_reason 이 REPRICE, 재주문 수가 max_replaces 미만일 때만
-    허용한다(아니면 ValueError, 아무것도 바꾸지 않는다). 도중에 실패하면 예외를 올린다: 호출 측 SAVEPOINT 가 되돌린다.
+    replacement 는 원래 상태가 CANCEL_REQUESTED, end_reason 이 REPRICE, 재주문 수가 max_replaces 미만이고
+    수량이 0 < qty ≤ 계획 목표 − 사이클 누적 체결일 때만 허용한다(아니면 ValueError, 아무것도 바꾸지 않는다). 도중에 실패하면 예외를 올린다: 호출 측 SAVEPOINT 가 되돌린다.
     """
     o = db.execute("SELECT * FROM abu_orders WHERE id=?", (order_id,)).fetchone()
     if o is None or o["side"] != "BUY" or o["state"] not in ("CANCEL_REQUESTED", "UNKNOWN"):
@@ -414,8 +414,13 @@ def confirm_cancel_and_replace(db, order_id: int, now: float, *, replacement: Re
             raise ValueError("재주문은 사유가 REPRICE 일 때만 허용됩니다.")
         if max_replaces is None or replace_count(db, o["decision_id"]) >= max_replaces:
             raise ValueError("재주문 한도에 도달했습니다.")
-        if not 0 < replacement.qty <= o["qty"] - filled_qty(db, order_id):
-            raise ValueError("재주문 수량이 잔량 범위를 벗어났습니다.")
+        # 상한은 계획 목표 − 사이클 누적 체결이다 (설계 8.2-5). 직전 주문의 잔량이 아니다: 한도 여유로 줄었던
+        # REPLACE 뒤에 여유가 돌아오면 다음 REPLACE 는 직전 잔량보다 클 수 있다.
+        target = db.execute("SELECT qty FROM abu_decisions WHERE id=?", (o["decision_id"],)).fetchone()
+        if target is None:
+            raise StaleState(f"order {order_id}: 결정(decision {o['decision_id']})이 없습니다.")
+        if not 0 < replacement.qty <= target["qty"] - cycle_fills(db, o["decision_id"])[0]:
+            raise ValueError("재주문 수량이 계획 목표 − 사이클 누적 체결 범위를 벗어났습니다.")
     sets = {} if end_reason is None else {"end_reason": end_reason}
     _move(db, order_id, o["state"], "CANCELLED", now, sets, {"from": o["state"], "reason": end_reason})
     if replacement is None:
