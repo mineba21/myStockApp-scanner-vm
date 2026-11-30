@@ -427,9 +427,13 @@ class Engine:
         last = self._last_closed_session(now)
         if self.reporter is None or last is None:
             return
-        with self.store.read() as db:
-            last_day = Store.get_runtime(db, RT_LAST_REPORT)
-            has_sleeves = db.execute("SELECT 1 FROM abu_sleeves LIMIT 1").fetchone() is not None
+        try:
+            with self.store.read() as db:
+                last_day = Store.get_runtime(db, RT_LAST_REPORT)
+                has_sleeves = db.execute("SELECT 1 FROM abu_sleeves LIMIT 1").fetchone() is not None
+        except Exception as exc:
+            self._note_error("report_read", {}, exc, kind="REPORT_FAILED")
+            return
         if not has_sleeves:
             return
         if last_day is None:
@@ -488,20 +492,18 @@ class Engine:
         """계획을 만들면 안 되는 사유 코드 (모든 전략을 함께 보류한다). 걸리면 URGENT PLAN_HELD 를 남긴다.
 
         - OPEN_PRIOR_BUY: pday 보다 이전 세션의 BUY 가 아직 열려 있다 (만료·취소 확정 실패 등)
-        - RECOVERY_HOLD: 복구 점검 보류 키가 남아 있다
-        - ERROR_HOLD: 연속 오류가 한도에 이르렀다
+        - RECOVERY_HOLD: 복구 점검 보류 키(사람만 지운다)가 남아 있다
+        연속 오류 보류는 계획 보류 사유가 아니다: 시세 조회가 있어야 오류가 풀리므로 계획까지 막으면 교착된다. 그 보류는 다음
+        세션의 주문 시작(BLOCKED ERROR_HOLD, 8.1-6)만 막고 첫 유효 시세에서 풀린다.
         """
         with self.store.read() as db:
             prior = db.execute(f"SELECT 1 FROM abu_orders WHERE side='BUY' AND state IN ({_OPEN_MARKS}) "
                                "AND session_day<? LIMIT 1", (*OPEN_STATES, pday)).fetchone() is not None
             hold = Store.get_runtime(db, RT_HOLD) is not None
-            errors = Store.get_runtime(db, RT_ERRORS) or 0
         if prior:
             code = "OPEN_PRIOR_BUY"
         elif hold:
             code = "RECOVERY_HOLD"
-        elif errors >= self.settings.max_consecutive_errors:
-            code = "ERROR_HOLD"
         else:
             return None
         self.actions["plan_held"] += 1

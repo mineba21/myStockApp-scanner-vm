@@ -1,5 +1,6 @@
 """자동매수 SHADOW 엔진 tick (Task 11): 가짜 시계·가짜 시장·임시 운영 DB·임시 저널."""
 import dataclasses
+import sqlite3
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 
@@ -852,7 +853,7 @@ def test_plan_held_while_prior_buy_unresolved(env):
     assert env.orders(ticker="CCC")
 
 
-def test_plan_held_on_recovery_hold_and_error_hold(env):
+def test_plan_held_on_recovery_hold(env):
     env.scan(MON, ["AAA"])
     env.market.exchanges["AAA"] = "NAS"
     env.tick(at(MON, 15))                                            # 잠금·복구 점검 통과 (이후 _recover 는 다시 안 돈다)
@@ -864,16 +865,32 @@ def test_plan_held_on_recovery_hold_and_error_hold(env):
     assert len(ev) == 1 and ev[0]["level"] == "URGENT" and '"reason": "RECOVERY_HOLD"' in ev[0]["details_json"]
     with env.store.tx() as db:
         db.execute("DELETE FROM abu_runtime WHERE key='recovery_hold'")
-        Store.set_runtime(db, "consecutive_errors", env.settings.max_consecutive_errors)
     env.tick(at(MON, 17, 5))
-    assert env.q("SELECT * FROM abu_decisions") == []
-    ev = env.events("PLAN_HELD")
-    assert len(ev) == 2 and '"reason": "ERROR_HOLD"' in ev[1]["details_json"]
-    with env.store.tx() as db:
-        Store.set_runtime(db, "consecutive_errors", 0)
-    env.tick(at(MON, 17, 10))
     assert env.q("SELECT * FROM abu_decisions WHERE session_day='2026-11-24'")
-    assert len(env.events("PLAN_HELD")) == 2
+
+
+def test_consecutive_error_hold_does_not_hold_plan_and_clears_on_first_quote(env):
+    """연속 오류 보류는 계획을 막지 않는다 (교착 방지). 다음 세션 첫 유효 시세에서 주문은 BLOCKED(ERROR_HOLD), 오류 해제,
+    그 다음 세션 계획은 정상 시작한다. (사람이 지우는 recovery_hold 만 ERROR_HOLD 계획 보류로 남는 대신 RECOVERY_HOLD 다.)"""
+    env.scan(MON, ["AAA"])
+    env.market.exchanges["AAA"] = "NAS"
+    env.market.set_price("AAA", 103)
+    env.tick(at(MON, 15))
+    with env.store.tx() as db:
+        Store.set_runtime(db, "consecutive_errors", env.settings.max_consecutive_errors)
+    env.tick(at(MON, 17))
+    assert env.events("PLAN_HELD") == []
+    assert env.q("SELECT * FROM abu_decisions WHERE session_day='2026-11-24' AND verdict='PLANNED'")
+    assert _runtime(env, "consecutive_errors") >= env.settings.max_consecutive_errors
+    env.tick(at(TUE, 9, 31))
+    assert {(o["state"], o["end_reason"]) for o in env.orders(side="BUY")} == {("BLOCKED", "ERROR_HOLD")}
+    assert not _runtime(env, "consecutive_errors")
+    env.scan(TUE, ["BBB"])
+    env.market.exchanges["BBB"] = "NAS"
+    env.market.set_price("BBB", 103)
+    env.tick(at(TUE, 17))
+    env.tick(at(WED, 9, 31))
+    assert {o["state"] for o in env.orders(ticker="BBB")} == {"WORKING"}
 
 
 def test_expire_failure_then_retry_plans_once(env, monkeypatch):
@@ -931,3 +948,41 @@ def test_notify_marks_after_send_and_retries_on_failure(env):
         Store.event(db, "URGENT", "Y_URGENT", 2.0)
     eng2._notify()
     assert env.q("SELECT notified FROM abu_system_events WHERE kind='Y_URGENT'")[0]["notified"] == 0
+
+
+def test_notify_send_ok_but_mark_fails_resends_next_tick(env, monkeypatch):
+    """전송 성공 뒤 notified=1 기록 tx 가 실패하면 표시되지 않아 다음 tick 에 다시 보낸다 (최소 한 번, 결정 8)."""
+    with env.store.tx() as db:
+        Store.event(db, "URGENT", "Z_URGENT", 1.0)
+    sent = []
+    eng = make_engine(env.store, env.settings, env.clock, env.market, env.budget, env.factory, lock=env.lock,
+                      notifier=lambda sev, text: sent.append(text) or True)
+    real = eng.store.tx
+
+    def broken():
+        raise sqlite3.OperationalError("database is locked")
+    monkeypatch.setattr(eng.store, "tx", broken)
+    eng._notify()
+    assert len(sent) == 1 and env.q("SELECT notified FROM abu_system_events")[0]["notified"] == 0
+    monkeypatch.setattr(eng.store, "tx", real)
+    eng._notify()
+    assert len(sent) == 2 and env.q("SELECT notified FROM abu_system_events")[0]["notified"] == 1
+
+
+def test_report_read_failure_does_not_skip_plan(env, monkeypatch):
+    """_catch_up_reports 의 첫 읽기가 실패해도 오류만 남기고 이어서 계획한다."""
+    from trading.auto_buy_us import engine as eng_mod
+    env.plan_monday()                                                # 슬리브 생성
+    env.scan(TUE, ["CCC"])
+    env.market.exchanges["CCC"] = "NAS"
+    orig = eng_mod.Store.get_runtime
+
+    def flaky(db, key):
+        if key == "last_report_day":
+            raise sqlite3.OperationalError("database is locked")
+        return orig(db, key)
+    monkeypatch.setattr(eng_mod.Store, "get_runtime", staticmethod(flaky))
+    env.tick(at(TUE, 17))
+    assert env.q("SELECT * FROM abu_decisions WHERE ticker='CCC' AND verdict='PLANNED'")
+    ev = env.events("LEDGER_BUSY") + env.events("REPORT_FAILED")
+    assert ev
