@@ -30,3 +30,12 @@ def test_doc_s01_compat_and_activation_prerequisites():
                    "SHADOW 단독 호출 제한 준수 ≠ 전체 시스템 API 안정성", "SHADOW 활성화 선행 조건",
                    "공통 호출 관리 없음", "발급 잠금 경합", "S01 우선권 미보장"):
         assert needle in text, needle
+
+
+def test_doc_codex_157ffad_fixes():
+    text = DOC.read_text(encoding="utf-8")
+    for needle in ("### Lease fencing (Codex P1-1", "fencing token", "CLOSE_FAILED", "CLOSE_HOLD", "STALE_SELL_ORDER",
+                   "max(쓰기 시각, 시세 수신 시각)", "api_budget", "08:59:59", "require_state", "리다이렉트",
+                   "`sent`", "AuthFailed", "AUTH_RECOVERED", "foreign_key_check", "O_NOFOLLOW", "최소 한 번 전송",
+                   "2026-11-30-kiwoom-api-priority-design.md"):
+        assert needle in text, needle

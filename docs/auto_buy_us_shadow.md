@@ -49,13 +49,34 @@ VM 배포, 저널 Migration 실행, SHADOW 활성화는 **하지 않았고** 각
 ## tick (30초, 뉴욕 시각 기준)
 
 1. 모드 확인. `OFF`/`mode_block`이면 저널을 열지 않고 종료한다 (`mode_block`은 같은 내용을 하루 한 번 경고). 저널 경로 없음은 `NO_JOURNAL`, 스키마 미준비는 `SCHEMA_NOT_READY` (하루 한 번 경고).
-2. lease 획득(`BEGIN IMMEDIATE`). 실패하면 `LEASE_BUSY`. 킬스위치가 켜져 있으면 `KILLED`로 heartbeat를 남기고, 키움 호출 없이 DB 만료 처리만 한다 (기한이 지난 PLANNED → `BLOCKED(KILLED)`, WORKING BUY 마감 만료).
-3. 직전 마감 세션이 있으면 미체결 BUY 만료·SELL 이월·일 마감 보고를 처리한다.
-4. 정규장이면 먼저 개장 30분 기한이 지난 PLANNED를 `NOT_STARTED`로 끝낸다(재시작·늦은 tick에도 기한 뒤 시작 없음). 그다음 시세 조회 대상(열린 주문 종목 ∪ 보유 종목(`NEEDS_REVIEW` 포함) ∪ 첫 시세 대기 종목, 중복 제거)을 우선순위 순으로 예산만큼 조회하고, 개장 검사 → 체결 판정 → 손절 판정을 한다. 종목마다 조회 전에 마감 시각을 다시 확인해 지났으면 멈춘다. 연속 오류 보류(`ERROR_HOLD`) 중이면 회복 조회 1건만 한다.
+2. lease 획득(`BEGIN IMMEDIATE`). 실패하면 `LEASE_BUSY`. 성공하면 단조 증가 fencing token을 받고, 이 tick의 **모든 쓰기 트랜잭션**이 시작 직후와 커밋 직전에 lease owner·token·만료를 확인한다(아래 "Lease fencing"). 킬스위치가 켜져 있으면 `KILLED`로 heartbeat를 남기고, 키움 호출 없이 DB 만료 처리만 한다 (기한이 지난 PLANNED → `BLOCKED(KILLED)`, WORKING BUY 마감 만료).
+3. 직전 마감 세션이 있으면 미체결 BUY 만료를 하고, SELL 이월·일 마감 보고·마감 완료 기록을 **한 트랜잭션**으로 처리한다. 이월이 하나라도 실패하면 전부 되돌리고 마감 완료를 기록하지 않는다(`URGENT CLOSE_FAILED`, runtime `close_failed`). 그 상태로 정규장이면 시세 조회·체결을 하지 않고 `CLOSE_HOLD`로 끝낸다. 다음 tick에 처음부터 다시 한다.
+4. 정규장이면 먼저 개장 30분 기한이 지난 PLANNED를 `NOT_STARTED`로 끝낸다(재시작·늦은 tick에도 기한 뒤 시작 없음). PLANNED→WORKING 전환 직전에도 `max(쓰기 시각, 시세 수신 시각)`으로 기한을 다시 본다(09:59:59에 보낸 조회가 10:00:01에 돌아오면 시작하지 않음). 이미 개시된 WORKING 매수의 체결 허용 기간(만료 시각까지)은 이와 별개다. 이전 거래일 SELL은 체결·재가격하지 않는다(`STALE_SELL_ORDER`). 그다음 시세 조회 대상(열린 주문 종목 ∪ 보유 종목(`NEEDS_REVIEW` 포함) ∪ 첫 시세 대기 종목, 중복 제거)을 우선순위 순으로 예산만큼 조회하고, 개장 검사 → 체결 판정 → 손절 판정을 한다. 종목마다 조회 전에 마감 시각을 다시 확인해 지났으면 멈춘다. 연속 오류 보류(`ERROR_HOLD`) 중이면 회복 조회 1건만 한다.
 5. 정규장 밖(마감 후)에는 신호 수집, 진입 계획(BUY `PLANNED`), 신규 종목 거래소 확정, 계좌 참고 스냅샷, 가상 자금 초기화(`SLEEVE_INIT_PENDING`이면 재시도)를 한다.
-6. lease를 다시 확인한다(잃었으면 `LEASE_LOST`로 아래 쓰기와 해제를 모두 건너뛴다). 오류 이벤트 기록, heartbeat, 알림 outbox 전송(`WARN`/`URGENT`/`DAILY_REPORT`), lease 해제.
+6. lease를 다시 확인한다(잃었으면 `LEASE_LOST`로 아래 쓰기와 해제를 모두 건너뛴다). 오류 이벤트 기록, heartbeat, 알림 outbox 전송(`WARN`/`URGENT`/`DAILY_REPORT`), lease 해제(자기 token일 때만).
 
 키움 호출은 모두 트랜잭션 밖에서 하고 결과를 받은 뒤 짧은 트랜잭션에 쓴다. lease는 호출 전후에 갱신하고 상실하면(`LEASE_LOST`) 이후 쓰기를 멈춘다.
+
+### Lease fencing (Codex P1-1, 2026-11-30)
+
+- `acquire_lease`는 runtime `lease_seq`를 1 올려 fencing token으로 준다. 해제해도 줄지 않는다. 같은 owner 문자열로 다시 얻어도 새 token이다.
+- 엔진은 tick 동안 `Store.set_fence(owner, token)`을 건다.
+  - 모든 `tx()`는 `BEGIN IMMEDIATE` 직후와 `COMMIT` 직전에 lease를 확인하고, 다르면 `ROLLBACK` 후 `LeaseLost`를 낸다.
+  - 쓰기 잠금을 쥔 채 확인하므로 그 사이에 인수될 수 없다.
+- `renew_lease`·`release_lease`도 token을 확인한다. 이전 작업자는 새 lease를 연장하거나 지우지 못한다.
+- `read()`는 `query_only` 연결이다.
+- lease 보호 밖의 쓰기는 두 가지뿐이다.
+  - lease 자체(획득·갱신·해제).
+  - 429 쿨다운 연장(`api_budget.cooldown_until`). 늘리기만 하는 안전 방향이다.
+- Migration 스크립트는 앱을 멈춘 상태에서 쓰는 별도 관리 경로다.
+
+### 알림 전송 (정확히 한 번이 아님)
+
+- 알림은 쓰기 트랜잭션 밖에서 보낸다.
+- 보내기 전에 fenced tx로 `notify_inflight[event_id]`를 기록하고, 보낸 뒤 같은 방식으로 `notified=1`로 표시하고 inflight를 지운다.
+- 이벤트마다 보내기 전에 lease를 갱신한다. 잃으면 멈추고, 남은 이벤트는 다음 작업자가 보낸다.
+- 이전 작업자가 inflight로 남긴 이벤트는 실제로 갔는지 모른다. 그래서 `[#id 중복 가능: 이전 전송 결과 미확인]`을 붙여 다시 보낸다.
+- **외부 알림(Slack)은 최소 한 번 전송이며 중복될 수 있다.** 원장 안전성(fencing)과는 별개 문제다.
 
 - **예외 (LIVE 선행 조건):** 지금은 `executor.submit`/`observe`를 종목별 쓰기 트랜잭션 **안에서** 부른다. `ShadowExecutor`는 브로커를 부르지 않으므로 SHADOW에서는 문제가 없지만, LIVE Executor를 만들기 전에 이 호출을 트랜잭션 밖으로 옮기고 `SENDING`/`UNKNOWN` 같은 중간 상태를 두어야 한다.
 
@@ -156,7 +177,12 @@ account1 App Key 단위 조회 한도(초당 5회, 피크 3회)를 S01·주문·
 | 감시 종목 상한 | 40종목 (`max_watch`). 초과분은 우선순위 낮은 것부터 그 주기 건너뜀 |
 | 종목별 조회 간격 | 60초 (`quote_interval_sec`) |
 | 피크 시간 | KST 09:00~10:00에는 SHADOW 조회 0 |
-| 429 | 즉시 그 tick 조회 중단, 60초 쿨다운, `abu_api_calls`에 집계. 재시도 루프 없음 |
+| 429 | 즉시 그 tick 조회 중단, 60초 쿨다운(**저널 `api_budget`에 영속**: 재시작·새 CallBudget·lease 인수 뒤에도 유지), `abu_api_calls`에 집계. 재시도 루프 없음 |
+| 전송 직전 재검사 | 간격 대기 **뒤에** 피크·쿨다운·tick 상한·간격을 다시 본다 (08:59:59 대기 → 09:00:00 전송 없음) |
+| 작업자 간 간격 | 직전 전송 시각(전체·TR별)도 `api_budget`에 영속 → 다른 프로세스·새 작업자도 1초 간격을 지킨다 |
+| 영속 상태 불명 | 운영 예산(`require_state`)은 저널 상태를 붙이지 못하거나 읽지 못하면 보내지 않는다 |
+| 리다이렉트·재시도 | 따라가지 않음(3xx는 오류, 본문 미사용), 어댑터 재시도 0. 요청 1건 = 전송 1건 |
+| 계측 | 실제 전송 `sent`, 미전송 `budget_skip`, 결과 `ok`/`err`/`http_429`/`timeout` (`abu_api_calls`) |
 | 오류·timeout | 연속 5회 오류면 신규 판단 보류(`ERROR_HOLD`), 회복 조회만 |
 | 캐시 | 같은 tick 안에서 종목별 시세 1회, 결과를 전략들이 공유 |
 | 예산 공유 | 프로세스당 `CallBudget` 하나 (tick·전략 공통) |
@@ -175,6 +201,9 @@ SHADOW 쪽에서 맞춘 것 (S01 코드는 바꾸지 않음):
 | 보내지 않은 발급 | `BudgetExhausted.not_sent=True`: 피크·쿨다운·tick 상한으로 보내지 않은 발급은 발급 시도·실패로 기록되지 않는다(같은 잠금을 기다리던 S01 발급이 `peer_failed`로 끝나지 않게) |
 | 인증·장애 상태 | SHADOW 조회 대역에는 S01 `AuthRecovery`·조회 시간 예산·`quote_health`를 붙이지 않는다. SHADOW는 S01 저널(`auth_state`·종목 장애·감시 슬롯)을 읽거나 쓰지 않는다. HTTP 집계(`HttpMeter`)는 SHADOW 전용 세션에만 붙는다 |
 
+| 인증 실패 (Codex P2, 2026-11-30) | 최신 main 분류 계약(8005·HTTP 401, 토큰 발급 실패)만 인증 실패로 본다. 403·1903·5xx는 아니다. 시세·잔고·거래소 확정에서 감지하면 `AuthFailed`로 tick을 멈추고 `auth_state`(open, count, next_retry_at)·연속 오류 +1·`URGENT AUTH_FAILED`, 상태 `AUTH_ERROR`. 시장 어댑터(토큰 발급) 재시도는 60초에 1회. 실제 응답(유효 시세·완전한 스냅샷)을 받으면 `INFO AUTH_RECOVERED`. 거래소 확정은 원인을 보존하는 `reader.quote`로 직접 판단한다(S01 `probe_exchange`는 원인을 버림) |
+| 토큰 재발급 계약 | 같은 App Key 재발급은 기존 토큰을 그대로 돌려주고 이전 토큰도 유효하다(운영 실측, `web/kiwoom_holdings.py`). SHADOW 강제 재발급이 S01 토큰을 무효화하지 않는다 |
+
 **구분: SHADOW 단독 호출 제한 준수 ≠ 전체 시스템 API 안정성.** SHADOW는 자기 호출을 초당 1회·tick 20회·피크 0회로 제한하고 429에 즉시 멈추지만, 이것이 account1 App Key 전체(S01·화면 조회·수동 주문 합산)의 한도 준수나 S01 우선권을 보장하지는 않는다. 아래는 **SHADOW 활성화 선행 조건**으로 남긴다. 공통 호출 관리기나 S01 변경이 필요한 항목이라 이번 범위에서는 구현하지 않았고, 별도 설계로 다룬다.
 
 1. 공통 호출 관리 없음: S01은 자체 호출 간격 제한이 없고 SHADOW와 같은 스케줄러 스레드 풀에서 동시에 돈다(둘 다 30초 tick). 키움 429는 App Key 단위이므로 SHADOW 호출이 겹친 순간 S01이 429를 받아 종목별 시세 장애·감시 슬롯 누락으로 기록될 수 있다.
@@ -182,6 +211,10 @@ SHADOW 쪽에서 맞춘 것 (S01 코드는 바꾸지 않음):
 3. S01 발급 cooldown 미적용: S01의 발급 실패 cooldown은 S01 저널에 있어 SHADOW는 모른다. SHADOW는 cooldown 중에도 발급할 수 있다(SHADOW tick당 최대 1회, 예산 안). 실제로 보낸 SHADOW 발급이 실패하면 그 순간 같은 잠금을 기다리던 S01 발급은 S01 설계대로 `peer_failed`로 끝난다.
 4. 발급 기록 공유: SHADOW 발급 기록도 S01 저널 `auth_token_events`(최근 50건)에 들어가 S01 기록을 밀어낼 수 있다(발급은 드물다).
 5. S01 우선권 미보장: SHADOW는 S01의 감시 상태·장애 상태를 보지 않으므로 S01이 바쁜 순간을 피하지 못한다.
+
+설계 비교와 권장안: `docs/superpowers/specs/2026-11-30-kiwoom-api-priority-design.md`.
+- 결론: S01을 바꾸지 않고는 S01 우선권을 입증할 수 없다(격리 모의 검증 `tests/test_auto_buy_us_api_priority_sim.py`).
+- **App Key 단위 공통 호출 승인기(B)를 SHADOW 활성화 선행 조건으로 제안한다.** 이것은 S01 변경이라 별도 승인이 필요하다.
 
 ## 저널 스키마와 Migration
 
@@ -228,7 +261,7 @@ python -m scripts.auto_buy_us_journal_migrate --journal "$AUTO_BUY_US_RT_JOURNAL
 | 종료 코드 | 의미 |
 |---|---|
 | 0 | 성공 (`--check`는 `CHECK_ONLY`) |
-| 2 | 사전 점검 실패 (경로 없음, 저널 없음+`--allow-create` 없음, 무결성 실패, 대상 거부, 백업 실패) |
+| 2 | 사전 점검 실패 (경로 없음, 저널 없음+`--allow-create` 없음, 무결성 실패, **외래키 위반**, 대상 거부, 백업 실패) |
 | 3 | Migration 실패 (트랜잭션 롤백, 저널 원본 유지) |
 | 4 | 사후 검증 실패 — 운영 배포를 진행하지 말 것 |
 
@@ -236,6 +269,22 @@ python -m scripts.auto_buy_us_journal_migrate --journal "$AUTO_BUY_US_RT_JOURNAL
 - 스케줄러·웹·store는 저널 스키마를 자동 생성하지 않는다. 준비되지 않으면 tick은 `SCHEMA_NOT_READY`로 건너뛴다.
 - 저널 경로가 S01 `SCANNER_ORDER_JOURNAL_PATH`와 같으면 OFF로 처리한다. 두 저널은 반드시 다른 파일이다.
 - Migration도 대상을 거부한다(종료 코드 2, `--check` 포함): 대상 경로가 `SCANNER_ORDER_JOURNAL_PATH`와 같거나, 기존 파일에 `abu_`로 시작하지 않는 사용자 테이블·인덱스·트리거·뷰가 있으면(`sqlite_*` 제외) 진행하지 않는다. `schema.upgrade_journal`도 같은 검사로 `ValueError`를 낸다.
+- 무결성 (Codex P2, 2026-11-30):
+  - `PRAGMA integrity_check`와 `PRAGMA foreign_key_check`를 둘 다 본다.
+  - 기존 외래키 위반이 있으면 자동 수정하지 않고 종료 코드 2로 멈춘다. 이때 백업·변경은 없다.
+  - `--check`는 읽기 전용(`mode=ro`) 연결이다.
+  - 사후 검증에서도 위반 0건, 권한 0600을 확인한다.
+- 파일 권한 (Codex P2):
+  - 새 저널은 `O_CREAT|O_EXCL|O_NOFOLLOW` 0600으로 먼저 만들고, umask 077에서 upgrade한다.
+  - 보조 파일(`-journal`/`-wal`/`-shm`)도 0600이다. SQLite는 보조 파일을 DB 파일 권한으로 만든다.
+  - 실패로 남은 빈 새 파일은 지운다.
+  - 백업 사본은 공용 백업 함수가 0600으로 만든다.
+- 추가 거부 대상:
+  - 심볼릭 링크 저널이나 심볼릭 링크 보조 파일.
+  - 하드 링크가 둘 이상인 파일(공유 DB).
+  - 다른 사용자 소유 파일.
+  - 0600보다 넓은 기존 파일(`chmod 600` 후 다시 실행).
+- 리비전은 `abu0001` 그대로다(스키마 변경 없음, `abu0002` 불필요).
 
 ## 환경변수
 
