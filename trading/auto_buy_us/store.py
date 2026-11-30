@@ -53,12 +53,12 @@ class Store:
         if not Path(self.path).is_file():
             raise FileNotFoundError(self.path)
         try:
-            db = sqlite3.connect(self._uri, uri=True, timeout=30, isolation_level=None)
+            db = sqlite3.connect(self._uri, uri=True, timeout=2, isolation_level=None)
         except sqlite3.OperationalError as e:
             raise FileNotFoundError(self.path) from e
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA foreign_keys=ON")
-        db.execute("PRAGMA busy_timeout=30000")
+        db.execute("PRAGMA busy_timeout=2000")
         return db
 
     @contextmanager
