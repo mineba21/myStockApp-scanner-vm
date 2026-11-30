@@ -10,7 +10,7 @@ downgrade 는 지원하지 않는다.
 """
 from alembic import op
 
-from trading.auto_buy_us.journal_migrations.ddl_v2 import DDL_V2, OBSOLETE_RUNTIME_KEYS
+from trading.auto_buy_us.journal_migrations.ddl_v2 import DDL_V2, REMOVED_RUNTIME_KEYS
 from trading.auto_buy_us.schema import (abu_foreign_key_violations, preservation_digest, v2_incompatibilities)
 
 revision = "abu0002"
@@ -25,7 +25,7 @@ def upgrade():
     reasons = v2_incompatibilities(raw)
     if reasons:
         raise RuntimeError(f"[{','.join(reasons)}] abu0002 와 호환되지 않는 미종료 상태가 있어 Migration 을 중단합니다.")
-    for key in OBSOLETE_RUNTIME_KEYS:
+    for key in REMOVED_RUNTIME_KEYS:
         op.execute(f"DELETE FROM abu_runtime WHERE key='{key}'")
     before = preservation_digest(raw)
     seq = raw.execute("SELECT seq FROM sqlite_sequence WHERE name='abu_orders'").fetchone()

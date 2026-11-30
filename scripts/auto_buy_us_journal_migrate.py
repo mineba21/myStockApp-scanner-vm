@@ -22,7 +22,7 @@ import time
 from pathlib import Path
 
 from scripts.auto_stop_journal_backup import backup
-from trading.auto_buy_us.journal_migrations.ddl_v2 import REBUILT
+from trading.auto_buy_us.journal_migrations.ddl_v2 import REBUILT, REMOVED_RUNTIME_KEYS
 from trading.auto_buy_us.schema import (EXPECTED_SCHEMA_VERSION, VERSION_TABLE, expected_objects,
                                         preservation_digest, schema_status, structure_diff, target_problem,
                                         upgrade_journal, v2_incompatibilities)
@@ -62,6 +62,20 @@ def snapshot(path) -> dict:
         db.close()
 
 
+def runtime_digest(db) -> tuple:
+    """abu_runtime 에서 이관 때 지우는 키를 뺀 행의 (건수, SHA-256). 남는 키가 이관 전후 같은지 확인한다."""
+    marks = ",".join("?" * len(REMOVED_RUNTIME_KEYS))
+    h, n = hashlib.sha256(), 0
+    try:
+        for row in db.execute(f"SELECT key, value FROM abu_runtime WHERE key NOT IN ({marks}) ORDER BY key",
+                              REMOVED_RUNTIME_KEYS):
+            h.update(json.dumps(row, default=str).encode())
+            n += 1
+    except sqlite3.Error:                  # 정의가 다른 표는 Migration 이 중단시킨다 (여기서는 판정하지 않음)
+        return -1, "unreadable"
+    return n, h.hexdigest()
+
+
 def run(journal, backup_dir, *, allow_create=False, check=False, report_dir=None) -> dict:
     rep = {"journal": str(journal), "expected_schema_version": EXPECTED_SCHEMA_VERSION, "started_at": time.time()}
     if not journal:
@@ -91,6 +105,7 @@ def run(journal, backup_dir, *, allow_create=False, check=False, report_dir=None
             try:
                 reasons = v2_incompatibilities(db)
                 pre["digest"] = preservation_digest(db)
+                pre["runtime"] = runtime_digest(db) if "abu_runtime" in pre["tables"] else None
             finally:
                 db.close()
             if reasons:
@@ -101,6 +116,7 @@ def run(journal, backup_dir, *, allow_create=False, check=False, report_dir=None
             db = _ro(journal)
             try:
                 pre["digest"] = preservation_digest(db)
+                pre["runtime"] = runtime_digest(db)
             finally:
                 db.close()
     if check:
@@ -151,6 +167,11 @@ def _verify(journal, pre, rep) -> list:
             if preservation_digest(db) != pre["digest"]:
                 problems.append("원장 보존 해시(abu_orders·abu_fills·abu_positions·abu_sleeves·abu_daily_perf·"
                                 "abu_order_events)가 이관 전후 다릅니다")
+            if "abu_runtime" in pre["tables"] and runtime_digest(db) != pre.get("runtime"):
+                problems.append("abu_runtime 의 유지 키(heartbeat 등)가 이관 전후 다릅니다")
+            if "abu_fills" in pre["tables"] and db.execute(
+                    "SELECT COUNT(*) FROM abu_fills WHERE position_id IS NOT NULL").fetchone()[0]:
+                problems.append("기존 체결 행의 abu_fills.position_id 가 NULL 이 아닙니다")
         finally:
             db.close()
         skip = {"abu_orders", "abu_fills", "abu_runtime", VERSION_TABLE}   # 재작성·열 추가·키 정리·버전 갱신

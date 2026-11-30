@@ -52,6 +52,9 @@ GUARDS = (
 
 OBSOLETE_RUNTIME_KEYS = ("lease", "lease_seq", "api_budget", "notify_inflight", "closed_day")
 
+# 이관 때 지우는 runtime 키 전부: 폐기 키 + 구 마감 미완료 표지(거부 조건을 통과한 값은 JSON null 뿐이다)
+REMOVED_RUNTIME_KEYS = OBSOLETE_RUNTIME_KEYS + ("close_failed",)
+
 # 정의가 바뀌는 객체 (배포 스크립트의 "기존 객체 정의 변경" 검사에서 제외)
 REBUILT = ("abu_orders", "abu_order_open", "abu_orders_terminal_no_update", "abu_orders_terminal_no_delete",
            "abu_fills")

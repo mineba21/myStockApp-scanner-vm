@@ -279,7 +279,7 @@ def test_v2_removes_obsolete_runtime_keys(tmp_path):
     db = sqlite3.connect(p)
     keys = {r[0] for r in db.execute("SELECT key FROM abu_runtime")}
     db.close()
-    assert keys == {"heartbeat", "exchanges", "close_failed"}
+    assert keys == {"heartbeat", "exchanges"}            # JSON null 인 close_failed 도 지운다
 
 
 def test_digest_mismatch_rolls_back(tmp_path, monkeypatch):
@@ -323,12 +323,24 @@ def test_v2_rerun_is_idempotent(v2):
     assert upgrade_journal(v2) == "abu0002"
 
 
-def test_migration_connection_only_turns_foreign_keys_off(v2):
-    db = conn(v2)                                         # 런타임 방식 연결은 ON
-    assert db.execute("PRAGMA foreign_keys").fetchone()[0] == 1
-    db.close()
-    src = (Path(schema.MIGRATIONS_DIR) / "env.py").read_text()
-    assert "PRAGMA foreign_keys=OFF" in src and "defer_foreign_keys" not in src
+def test_migration_connection_only_turns_foreign_keys_off(tmp_path, monkeypatch):
+    p = make_v1_journal(tmp_path, seed_history)
+    seen = []
+    real = schema.preservation_digest
+
+    def spy(db):
+        seen.append(db.execute("PRAGMA foreign_keys").fetchone()[0])
+        return real(db)
+    monkeypatch.setattr(schema, "preservation_digest", spy)
+    assert upgrade_journal(p) == "abu0002"
+    assert seen == [0, 0]                                  # 마이그레이션 연결은 OFF
+    from trading.auto_buy_us.store import Store
+    rt = Store(p).connect()                                # 런타임 연결은 ON
+    try:
+        assert rt.execute("PRAGMA foreign_keys").fetchone()[0] == 1
+    finally:
+        rt.close()
+    assert "defer_foreign_keys" not in (Path(schema.MIGRATIONS_DIR) / "env.py").read_text()
 
 
 # ── 배포 스크립트 ───────────────────────────────────────────────
@@ -363,3 +375,43 @@ def test_migrate_script_check_ok_on_clean_v1_does_not_change(tmp_path):
     h = file_sha(p)
     assert run_script("--journal", p, "--backup-dir", str(tmp_path / "bk"), "--check") == 0
     assert file_sha(p) == h
+
+
+def test_migrate_script_reports_changed_retained_runtime_key(tmp_path, monkeypatch):
+    import scripts.auto_buy_us_journal_migrate as m
+
+    def seed(db):
+        db.execute("INSERT INTO abu_runtime VALUES('heartbeat','1.0')")
+        db.execute("INSERT INTO abu_runtime VALUES('lease','{}')")
+    p = make_v1_journal(tmp_path, seed)
+    real, calls = m.runtime_digest, []
+
+    def fake(db):
+        calls.append(1)
+        out = real(db)
+        return (out[0], "tampered") if len(calls) == 2 else out
+    monkeypatch.setattr(m, "runtime_digest", fake)
+    assert run_script("--journal", p, "--backup-dir", str(tmp_path / "bk")) == 4
+    # 정상 실행은 유지 키가 같다
+    monkeypatch.undo()
+    p2 = make_v1_journal(tmp_path, seed, name="v1b.sqlite")
+    assert run_script("--journal", p2, "--backup-dir", str(tmp_path / "bk2")) == 0
+
+
+def test_migrate_script_reports_nonnull_fill_position_id(tmp_path, monkeypatch):
+    import scripts.auto_buy_us_journal_migrate as m
+    p = make_v1_journal(tmp_path, seed_history)
+    real = m.upgrade_journal
+
+    def bad(path, **kw):
+        out = real(path, **kw)
+        db = sqlite3.connect(path)
+        db.execute("DROP TRIGGER abu_fills_no_update")
+        db.execute("UPDATE abu_fills SET position_id=1 WHERE rowid=1")
+        db.commit()
+        db.close()
+        return out
+    monkeypatch.setattr(m, "upgrade_journal", bad)
+    assert run_script("--journal", p, "--backup-dir", str(tmp_path / "bk")) == 4
+    reports = list((tmp_path / "bk").glob("auto_buy_us_migrate-*.json"))
+    assert reports and "position_id 가 NULL 이 아닙니다" in reports[0].read_text()
