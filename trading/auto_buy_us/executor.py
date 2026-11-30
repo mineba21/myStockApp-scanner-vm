@@ -19,6 +19,7 @@ class SubmitResult:
 
 @dataclass(frozen=True)
 class Observation:
+    """observe 결과. qty 는 그 주문의 **누적** 체결 수량이다 (이번 보고분이 아니다)."""
     state: Literal["WORKING", "PARTIAL", "FILLED"]
     price: Decimal | None
     basis: str
@@ -27,6 +28,7 @@ class Observation:
 
 @dataclass(frozen=True)
 class CancelResult:
+    """cancel 결과. fill_qty 는 그 주문의 **누적** 체결 수량이다 (취소 전 체결 보고)."""
     status: Literal["CANCELLED", "PENDING", "UNKNOWN"]
     fill_qty: int = 0
     fill_price: Decimal | None = None
@@ -45,8 +47,9 @@ class ShadowExecutor:
             price = buy_fill(order, q) if buy else sell_fill(order, q)
         if price is None:
             return Observation("WORKING", None, "CUR_V1:no_fill")
-        qty = order.get("qty", 0) - order.get("filled_qty", 0) if buy else order.get("qty", 0)
-        return Observation("FILLED", price, "CUR_V1:price<=limit" if buy else "CUR_V1:price>=limit", qty)
+        # 체결 보고는 그 주문의 누적 체결 수량이다 (CUR_V1 은 전량 체결만 만든다). 엔진이 원장 누적과의 차이만 반영한다.
+        return Observation("FILLED", price, "CUR_V1:price<=limit" if buy else "CUR_V1:price>=limit",
+                           order.get("qty", 0))
 
     def cancel(self, order: dict) -> CancelResult:
         return CancelResult("CANCELLED")

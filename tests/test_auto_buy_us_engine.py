@@ -46,11 +46,17 @@ class Env:
         self.reports: list = []
         self.engine = self.new_engine("A")
 
-    def new_engine(self, label, settings=None, market=None, lock=None):
+    def new_engine(self, label, settings=None, market=None, lock=None, executor=None):
         """label 은 표시용이다. lock 을 주지 않으면 Env 공용 잠금(같은 작업자)을 쓴다."""
         return make_engine(self.store, settings or self.settings, self.clock, market or self.market, self.budget,
                            self.factory, lock=lock or self.lock, notifier=lambda sev, text: self.notes.append((sev, text)) or True,
-                           reporter=lambda db, day, now: self.reports.append(day))
+                           reporter=lambda db, day, now: self.reports.append(day), executor=executor)
+
+    def use(self, executor):
+        """기본 엔진을 이 executor 로 바꾼다 (같은 잠금·같은 작업자)."""
+        self.executor = executor
+        self.engine = self.new_engine("A", executor=executor)
+        return executor
 
     def scan(self, day, tickers, **extra):
         rows = [{"ticker": t, "strict_filter_passed": True, "first_detected_at": utc_naive(
@@ -170,6 +176,16 @@ def test_full_day_fill_and_stop(env):
     assert {o["state"] for o in env.orders(ticker="AAA", side="BUY")} == {"FILLED"}
     pos = env.q("SELECT * FROM abu_positions WHERE ticker='AAA' AND strategy='B00'")[0]
     assert pos["state"] == "OPEN" and pos["entry_price"] == "101.00"
+    # BBB(P=105) 는 ENTRY 101.00 에 체결되지 않는다 → 5분 뒤 REPLACE min(floor(105×1.01), 106.99) = 106.05 → 다음 분 체결
+    env.tick(at(TUE, 9, 36))
+    bbb = env.orders(ticker="BBB", side="BUY", strategy="B00")
+    assert [(o["kind"], o["state"], o["end_reason"], o["limit_price"]) for o in bbb] == [
+        ("ENTRY", "CANCELLED", "REPRICE", "101.00"), ("REPLACE", "WORKING", None, "106.05")]
+    env.tick(at(TUE, 9, 38))
+    bbb = env.orders(ticker="BBB", side="BUY", strategy="B00")
+    assert [o["state"] for o in bbb] == ["CANCELLED", "FILLED"]
+    bbb_pos = env.q("SELECT * FROM abu_positions WHERE ticker='BBB' AND strategy='B00'")[0]
+    assert bbb_pos["entry_price"] == "106.05" and bbb_pos["qty"] == bbb[1]["qty"]
     env.tick(at(TUE, 11))
     pos = env.q("SELECT * FROM abu_positions WHERE id=?", pos["id"])[0]
     assert pos["state"] == "EXITING"
@@ -183,27 +199,71 @@ def test_full_day_fill_and_stop(env):
     qty = env.orders(side="BUY", ticker="AAA", strategy="B00")[0]["qty"]
     cost = ledger._cents(qty * ledger._per_unit(unit_cost, D("101.00")))
     proceeds = ledger._cents(qty * ledger._per_unit(unit_proceeds, D("90.54")))
+    bbb_cost = ledger._cents(bbb[1]["qty"] * ledger._per_unit(unit_cost, D("106.05")))
     cash = env.q("SELECT cash FROM abu_sleeves WHERE strategy='B00'")[0]["cash"]
-    assert D(cash) == D("30000.00") - cost + proceeds
+    assert D(cash) == D("30000.00") - cost + proceeds - bbb_cost
     for o in env.orders(ticker="AAA"):
         seqs = [e["seq"] for e in env.q("SELECT seq FROM abu_order_events WHERE order_id=? ORDER BY seq", o["id"])]
         assert seqs == list(range(1, len(seqs) + 1))
-    assert len(env.q("SELECT * FROM abu_fills")) == 6      # 세 전략 × (매수 + 매도)
+    assert len(env.q("SELECT * FROM abu_fills")) == 9      # 세 전략 × (AAA 매수 + AAA 매도 + BBB REPLACE 매수)
 
     env.tick(at(TUE, 16, 1))
     env.tick(at(TUE, 16, 2))
     assert env.reports == ["2026-11-24"]
-    assert {o["state"] for o in env.orders(ticker="BBB")} <= {"EXPIRED", "EXPIRED_UNOBSERVED"}
+    assert {(o["kind"], o["state"]) for o in env.orders(ticker="BBB")} == {("ENTRY", "CANCELLED"), ("REPLACE", "FILLED")}
 
 
 def test_expired_vs_unobserved(env):
+    """미체결 WORKING 은 장 마감까지 남지 않는다: 10:30 에 WINDOW_END 로 끝난다 (작업 7). 만료 분류는 아래 두 테스트."""
+    from tests.auto_buy_us_fakes import ScriptedExecutor
+    env.use(ScriptedExecutor(never_fill=True))
     env.plan_monday()
+    env.market.set_price("AAA", 105)
+    env.market.set_price("BBB", lambda t: None if at(TUE, 9, 50) <= t < at(TUE, 10) else D(105))
+    env.run(TUE, (9, 31), (10, 28))
+    for s in ("B00", "B00N", "B01"):
+        for t in ("AAA", "BBB"):
+            states = [o["state"] for o in env.orders(strategy=s, ticker=t)]
+            assert states[-1] == "WORKING" and set(states[:-1]) <= {"CANCELLED"}
+    env.tick(at(TUE, 10, 30))
+    env.run(TUE, (10, 33), (15, 58), step=15)
+    env.tick(at(TUE, 16, 1))
+    orders = env.orders(side="BUY")
+    assert {o["state"] for o in orders} == {"CANCELLED"}
+    last = {(o["strategy"], o["ticker"]): o for o in orders}       # 사이클마다 마지막 주문
+    assert {o["end_reason"] for o in last.values()} == {"WINDOW_END"}
+    assert {o["ended_at"] for o in last.values()} == {at(TUE, 10, 30)}
+
+
+def test_missed_window_end_expires_by_observation_gap(env, monkeypatch):
+    """10:30 처리를 놓친 WORKING(여기서는 WINDOW_END 취소 쓰기 실패)은 장 마감 만료가 안전망이다.
+
+    관측이 이어진 종목은 EXPIRED, 관측 공백이 있으면 EXPIRED_UNOBSERVED (부분체결 포지션이 있어 10:30 뒤에도 시세를 본다).
+    """
+    from tests.auto_buy_us_fakes import ScriptedExecutor
+    from trading.auto_buy_us import engine as eng_mod
+    from trading.auto_buy_us.executor import Observation
+    ex = env.use(ScriptedExecutor(never_fill=True))
+    env.plan_monday()
+    for o in env.orders(side="BUY", kind="ENTRY"):
+        ex.observe_script[o["id"]] = [Observation("PARTIAL", D("101.00"), "SCRIPTED:partial", 4)]
+    real = eng_mod.ledger.request_cancel
+
+    def fail_window_end(db, order_id, reason, now):
+        if reason == "WINDOW_END":
+            raise ValueError("injected WINDOW_END write failure")
+        return real(db, order_id, reason, now)
+    monkeypatch.setattr(eng_mod.ledger, "request_cancel", fail_window_end)
     env.market.set_price("AAA", 105)
     env.market.set_price("BBB", lambda t: None if at(TUE, 11) <= t < at(TUE, 11, 10) else D(105))
     env.run(TUE, (9, 31), (15, 58))
+    open_ = [o for o in env.orders(side="BUY") if o["state"] == "WORKING"]
+    assert len(open_) == 6                                          # 10:30 취소를 못 했다
+    assert env.events("LEDGER_ERROR") and env.events("LEDGER_ERROR")[0]["level"] == "URGENT"
     env.tick(at(TUE, 16, 1))
-    assert {o["state"] for o in env.orders(ticker="AAA")} == {"EXPIRED"}
-    assert {o["state"] for o in env.orders(ticker="BBB")} == {"EXPIRED_UNOBSERVED"}
+    last = {(o["strategy"], o["ticker"]): o for o in env.orders(side="BUY")}
+    assert {o["state"] for k, o in last.items() if k[1] == "AAA"} == {"EXPIRED"}
+    assert {o["state"] for k, o in last.items() if k[1] == "BBB"} == {"EXPIRED_UNOBSERVED"}
 
 
 def test_not_started_without_quote(env):
@@ -236,6 +296,9 @@ def test_shared_ticker_queried_once_per_tick(env):
 
 
 def test_early_close_day_expires_at_1300(env):
+    """조기폐장일(13:00)에도 매수 관리 창은 개장 + 60분(10:30)이다. 미체결 AAA 는 10:30 에 WINDOW_END 로 끝난다."""
+    from tests.auto_buy_us_fakes import ScriptedExecutor
+    env.use(ScriptedExecutor(never_fill={"AAA"}))
     env.scan(WED, ["AAA", "BBB"])
     env.market.exchanges.update({"AAA": "NAS", "BBB": "NAS"})
     env.tick(at(WED, 17))
@@ -243,25 +306,37 @@ def test_early_close_day_expires_at_1300(env):
     env.market.set_price("AAA", 105)
     env.market.set_price("BBB", lambda t: D(91) if t >= at(FRI, 12, 55) else D(100))
     env.run(FRI, (9, 31), (12, 58))
+    for s in ("B00", "B00N", "B01"):
+        aaa = env.orders(strategy=s, ticker="AAA")
+        assert [o["kind"] for o in aaa] == ["ENTRY", "REPLACE", "REPLACE", "REPLACE"]
+        assert (aaa[-1]["state"], aaa[-1]["end_reason"], aaa[-1]["ended_at"]) == (
+            "CANCELLED", "WINDOW_END", at(FRI, 10, 31))             # 10:30 뒤 첫 tick
     pos = env.q("SELECT * FROM abu_positions WHERE ticker='BBB'")
     assert pos and env.orders(side="SELL") == []
     assert env.events("STOP_AFTER_CUTOFF")
     env.tick(at(FRI, 13, 0, 30))
-    assert {o["state"] for o in env.orders(ticker="AAA")} == {"EXPIRED"}
+    assert {o["state"] for o in env.orders(ticker="AAA")} == {"CANCELLED"}   # 13:00 만료까지 남지 않는다
     assert env.reports[-1] == "2026-11-27"
 
 
 def test_restart_gap_marks_unobserved(env):
+    """재시작 지연으로 10:30 처리를 놓친 WORKING 은 장 마감에 EXPIRED_UNOBSERVED 로 만료한다 (관측 공백)."""
+    from tests.auto_buy_us_fakes import ScriptedExecutor
+    ex = env.use(ScriptedExecutor(never_fill=True))
     env.plan_monday(("AAA",))
     env.market.set_price("AAA", 105)
     env.run(TUE, (9, 31), (10, 0), engine=env.engine)
-    assert {o["state"] for o in env.orders()} == {"WORKING"}
-    env.lock.close()                      # A 가 죽은 상황 (OS 가 잠금을 푼다): 새 프로세스 B 가 이어받는다
+    last = {o["strategy"]: o for o in env.orders()}
+    assert {o["state"] for o in last.values()} == {"WORKING"}
+    env.lock.close()                      # A 가 죽은 상황 (OS 가 잠금을 푼다): 새 프로세스 B 가 장 마감 뒤에 이어받는다
     env.lock = WorkerLock(env.path, env.clock)
-    other = env.new_engine("B")
-    env.run(TUE, (10, 20), (15, 58), engine=other)
+    other = env.new_engine("B", executor=ex)
     env.tick(at(TUE, 16, 1), other)
-    assert {o["state"] for o in env.orders()} == {"EXPIRED_UNOBSERVED"}
+    orders = env.orders()
+    last = {o["strategy"]: o for o in orders}
+    assert {(o["state"], o["end_reason"]) for o in last.values()} == {("EXPIRED_UNOBSERVED", "SESSION_CLOSE")}
+    assert {(o["state"], o["end_reason"]) for o in orders if o["id"] not in {x["id"] for x in last.values()}} == {
+        ("CANCELLED", "REPRICE")}
 
 
 def test_error_hold_after_5_errors(env):
@@ -569,11 +644,13 @@ def test_quote_received_after_close_is_invalid_and_not_used(env):
 
 
 def test_regular_loop_stops_at_close(env):
+    # 장중 내내 조회 대상이 되도록 포지션을 연다 (WORKING 매수는 10:30 에 끝나 그 뒤에는 조회 대상이 아니다)
     env.plan_monday(("AAA", "BBB"))
-    env.market.set_price("AAA", 105)    # 지정가 위: WORKING 유지
-    env.market.set_price("BBB", 105)
+    env.market.set_price("AAA", 100)
+    env.market.set_price("BBB", 100)
     env.tick(at(TUE, 9, 31))
-    assert {o["state"] for o in env.orders(side="BUY")} == {"WORKING"}
+    env.tick(at(TUE, 9, 33))
+    assert {o["state"] for o in env.orders(side="BUY")} == {"FILLED"}
 
     def late(kind, ticker):             # 첫 종목 조회 중에 마감 시각이 지난다
         env.clock.set(at(TUE, 16, 0, 1))

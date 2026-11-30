@@ -61,6 +61,7 @@ class Settings:
     quote_max_age_sec: int = 120
     signal_cutoff_et: str = "22:00"
     open_check_wait_min: int = 30
+    buy_manage_min: int = 60           # 매수 주문 관리 창: 개장 후 분 (10:30 ET, 조기폐장일도 같다). env 로 받지 않는다
     gap_max_sec: int = 300
     slip_bps: int = 50
     replace_after_sec: int = 300

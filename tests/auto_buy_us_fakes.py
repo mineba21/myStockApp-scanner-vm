@@ -203,3 +203,51 @@ def make_engine(store, settings, clock, market, budget, session_factory, *, lock
         lock = WorkerLock(store.path, clock)
     return Engine(store, lambda b, force: market, settings, session_factory=session_factory, budget=budget,
                   lock=lock, clock=clock, executor=executor, notifier=notifier, reporter=reporter)
+
+
+# ---------------------------------------------------------------------------
+# 매수 상태 머신 대역 (작업 7): 주문 id 별 대본 executor. LIVE 대비 경로(부분체결·취소 대기·불명확)를 검증한다.
+# ---------------------------------------------------------------------------
+from trading.auto_buy_us.executor import CancelResult, Observation, ShadowExecutor  # noqa: E402
+
+
+class ScriptedExecutor(ShadowExecutor):
+    """주문 id 별 대본을 차례로 쓰고 마지막 항목은 반복한다. 대본이 없으면 부모(SHADOW) 동작을 따른다.
+
+    - 체결 보고(`Observation.qty`, `CancelResult.fill_qty`)는 그 주문의 **누적** 체결 수량으로 쓴다.
+    - never_fill=True 면 대본 없는 observe 가 늘 WORKING 이다. 종목 집합을 주면 그 종목만 그렇다.
+    - calls 에 (종류, 주문 id) 를 남긴다.
+    """
+
+    def __init__(self, observe_script: dict | None = None, cancel_script: dict | None = None, *,
+                 never_fill=False):
+        self.observe_script = {k: list(v) for k, v in (observe_script or {}).items()}
+        self.cancel_script = {k: list(v) for k, v in (cancel_script or {}).items()}
+        self.never_fill = never_fill
+        self.calls: list = []
+
+    @staticmethod
+    def _next(script: list):
+        return script.pop(0) if len(script) > 1 else script[0]
+
+    def _never(self, order) -> bool:
+        nf = self.never_fill
+        if isinstance(nf, bool):
+            return nf
+        return order.get("ticker") in set(nf or ())
+
+    def observe(self, order, q):
+        self.calls.append(("observe", order.get("id")))
+        script = self.observe_script.get(order.get("id"))
+        if script:
+            return self._next(script)
+        if self._never(order):
+            return Observation("WORKING", None, "SCRIPTED:never_fill")
+        return super().observe(order, q)
+
+    def cancel(self, order):
+        self.calls.append(("cancel", order.get("id")))
+        script = self.cancel_script.get(order.get("id"))
+        if script:
+            return self._next(script)
+        return super().cancel(order)

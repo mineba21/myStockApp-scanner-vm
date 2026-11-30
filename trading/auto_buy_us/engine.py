@@ -10,6 +10,10 @@
   한 트랜잭션에서 처리한다.
 - 원장 오류(StaleState·IntegrityError·ValueError 등)는 항목 단위 SAVEPOINT 로 격리하고 URGENT 이벤트를 남긴다 (R10).
   SQLite 잠금 대기 초과는 WARN `LEDGER_BUSY` 로 집계하고 다음 tick 에 다시 처리한다.
+- 매수 상태 머신(단순화 설계 7장): 개장 30분 안에 시작, 개장 60분(10:30 ET)까지 5분 미체결이면 재주문(최대 3회),
+  7%·손절가·위험 조건이면 잔량 취소, 취소 확인 전에는 새 주문 없음. 취소 확인과 REPLACE 는 한 SAVEPOINT 에서 처리한다(C5).
+  시각 판정은 max(쓰기 시각, 시세 수신 시각)으로 한다(C6). executor 체결 보고는 주문 누적 수량이며 원장 누적과의
+  차이만 반영한다(늦은 부분체결 중복 방지).
 """
 from __future__ import annotations
 
@@ -20,12 +24,13 @@ import sqlite3
 import time
 from collections import Counter
 from contextlib import contextmanager
-from datetime import timedelta
+from datetime import date, timedelta
 from decimal import Decimal
 from typing import Callable
 
 from trading.auto_buy_us import ledger, strategy
-from trading.auto_buy_us.decision import confirm_stop, exit_limit, open_check, plan_entries, stop_check
+from trading.auto_buy_us.decision import (OpenVerdict, Reprice, chase_hit, confirm_stop, end_condition, exit_limit,
+                                          open_check, plan_entries, reprice_check, stop_check)
 from trading.auto_buy_us.executor import ShadowExecutor
 from trading.auto_buy_us.fill_model import has_gap
 from trading.auto_buy_us.limiter import BudgetExhausted, CallBudget, RateLimited
@@ -54,6 +59,12 @@ RT_COOLDOWN = "api_cooldown_until"   # 429 쿨다운 종료 시각 (늘리기만
 RT_PHASE = "api_phase"               # 미확정 전송 표지 {pid, lock_acquired_at, started_at}
 RT_WORKER = "worker"                 # 잠금 보유자 {pid, lock_acquired_at, at}
 RT_HOLD = "recovery_hold"            # 복구 점검 실패 영속 보류 {reason, at, pid}. 사람만 지운다
+OPEN_STATES = ledger.OPEN_BUY_STATES          # 열린 주문 상태 (BUY 4개, SELL 은 WORKING 만 쓴다)
+_OPEN_MARKS = ",".join("?" * len(OPEN_STATES))
+_UNSETTLED = ("CANCEL_REQUESTED", "UNKNOWN")   # 취소 결과를 기다리는 BUY (예약 유지, 만료하지 않음)
+# 주문 + 사이클 결정 값 (S=decision_price, K=stop_price, 계획 위험, 목표 수량). SELL 은 결정이 없어 NULL 이다.
+_ORDER_SQL = ("SELECT o.*, d.decision_price AS dec_price, d.stop_price AS dec_stop, d.planned_risk AS dec_risk, "
+              "d.qty AS dec_qty FROM abu_orders o LEFT JOIN abu_decisions d ON d.id=o.decision_id ")
 # 저널 기록 실패 시 직접 알림의 중복 억제 (프로세스 메모리만, 저널 상태 없음): (저널 경로, 오류 키) → 마지막 전송 시각
 _DIRECT_SENT: dict[tuple[str, str], float] = {}
 
@@ -216,6 +227,7 @@ class Engine:
     def _work_inner(self, now, clk, held: bool) -> str:
         last = self._last_closed_session(now)
         self._expire_due(now)
+        self._settle_without_quote(now, clk)           # 재시작 직후에도 남은 CANCEL_REQUESTED/UNKNOWN 확인부터 (HTTP 없음)
         closed = True
         if last is not None:
             closed = self._close_session(last, now)
@@ -374,6 +386,7 @@ class Engine:
     # ── 만료 처리 (DB 전용) ───────────────────────────────────────
     def _expire_killed(self, now, clk):
         self._expire_due(now, killed=True)
+        self._settle_without_quote(now, clk)           # DB 전용: 남은 취소 확인·10:30 WINDOW_END (재주문 없음)
         if clk.is_open and clk.session.open_ts + self.settings.open_check_wait_min * 60 <= now:
             self._expire_not_started(now, clk.session.day.isoformat(), killed=True)
 
@@ -574,26 +587,44 @@ class Engine:
         return block
 
     # ── 정규장 ───────────────────────────────────────────────────
-    def _watch(self, now, today: str, held: bool) -> list:
+    def _watch(self, now, clk, held: bool) -> list:
+        """조회 대상. 매수 중인 종목은 매 tick, 포지션(·매도)만 있는 종목은 quote_interval_sec 간격.
+
+        매수 중 = 그날 PLANNED(시작 기한 전), 그날 WORKING/CANCEL_REQUESTED/UNKNOWN(관리 창 10:30 전).
+        """
         s = self.settings
+        today = clk.session.day.isoformat()
+        start_deadline = clk.session.open_ts + s.open_check_wait_min * 60
+        manage_end = clk.session.open_ts + s.buy_manage_min * 60
+        buy_sql = []
+        if now < manage_end:
+            buy_sql.append(("SELECT ticker, exchange FROM abu_orders WHERE side='BUY' "
+                            "AND state IN ('WORKING','CANCEL_REQUESTED','UNKNOWN') AND session_day=? AND expires_at>? "
+                            "ORDER BY id", (today, now)))
+        if now < start_deadline:
+            buy_sql.append(("SELECT ticker, exchange FROM abu_orders WHERE side='BUY' AND state='PLANNED' "
+                            "AND session_day=? AND expires_at>? ORDER BY id", (today, now)))
         with self.store.read() as db:
-            rows = []
+            rows, buying = [], set()
             for sql, args in (
                 ("SELECT ticker, exchange FROM abu_orders WHERE side='SELL' AND state='WORKING' ORDER BY id", ()),
                 ("SELECT ticker, exchange FROM abu_positions WHERE state IN ('OPEN','EXITING','NEEDS_REVIEW') "
-                 "ORDER BY id", ()),                    # ② 보유 (NEEDS_REVIEW 는 가격만 감시)
-                ("SELECT ticker, exchange FROM abu_orders WHERE side='BUY' AND state='WORKING' AND session_day=? "
-                 "AND expires_at>? ORDER BY id", (today, now)),
-                ("SELECT ticker, exchange FROM abu_orders WHERE side='BUY' AND state='PLANNED' AND session_day=? "
-                 "AND expires_at>? ORDER BY id", (today, now))):
+                 "ORDER BY id", ())):                    # ② 보유 (NEEDS_REVIEW 는 가격만 감시)
                 rows.extend((r["ticker"], r["exchange"]) for r in db.execute(sql, args))
+            for sql, args in buy_sql:
+                for r in db.execute(sql, args):
+                    rows.append((r["ticker"], r["exchange"]))
+                    buying.add(r["ticker"])
             seen, watch = set(), []
             for ticker, ex in rows:
                 if ex is None or ticker in seen:
                     continue
                 seen.add(ticker)
+                if held or ticker in buying:
+                    watch.append((ticker, ex))
+                    continue
                 last = db.execute("SELECT MAX(requested_at) FROM abu_quotes WHERE ticker=?", (ticker,)).fetchone()[0]
-                if held or last is None or now - last >= s.quote_interval_sec - QUOTE_JITTER_SEC:
+                if last is None or now - last >= s.quote_interval_sec - QUOTE_JITTER_SEC:
                     watch.append((ticker, ex))
         return watch[:1] if held else watch[:s.max_watch]
 
@@ -602,7 +633,7 @@ class Engine:
         today = clk.session.day.isoformat()
         if clk.session.open_ts + s.open_check_wait_min * 60 <= now:
             self._expire_not_started(now, today)       # 시세 루프 전: 기한이 지난 PLANNED 는 시작하지 않는다
-        watch = self._watch(now, today, held)
+        watch = self._watch(now, clk, held)
         valid_n = invalid_n = 0
         rate_limited = False
         market = self._mkt() if watch else None
@@ -670,50 +701,22 @@ class Engine:
     def _apply_quote(self, db, ticker, q, q_id, now, clk, held: bool) -> list:
         s, ex = self.settings, self.executor
         orders = [dict(r) for r in db.execute(
-            "SELECT o.*, d.stop_price AS dec_stop FROM abu_orders o LEFT JOIN abu_decisions d "
-            "ON d.id=o.decision_id WHERE o.ticker=? AND o.state IN ('PLANNED','WORKING') ORDER BY o.id", (ticker,))]
-        positions = [dict(r) for r in db.execute(
-            "SELECT * FROM abu_positions WHERE ticker=? AND state IN ('OPEN','EXITING','NEEDS_REVIEW') ORDER BY id",
-            (ticker,))]
-        pos_by_id = {p["id"]: p for p in positions}
-        sell_open = {o["position_id"] for o in orders if o["side"] == "SELL"}
+            _ORDER_SQL + f"WHERE o.ticker=? AND o.state IN ({_OPEN_MARKS}) ORDER BY o.id", (ticker, *OPEN_STATES))]
         confirms: list = []
 
         today = clk.session.day.isoformat()
         for o in orders:
             if o["side"] != "BUY" or o["session_day"] != today or not (o["expires_at"] or 0) > now:
-                continue            # 이전 세션 BUY 는 만료 처리 몫이다 (다음 세션 시세로 시작·체결 금지)
+                continue            # 이전 세션 BUY 는 만료·시세 없는 확인 몫이다 (다음 세션 시세로 시작·체결·재주문 금지)
             with self._guard(db, "buy", order_id=o["id"], ticker=ticker):
-                if o["state"] == "PLANNED":
-                    # 개장 30분 개시 기한을 상태 전환 직전에 다시 본다 (tick 시작 시각이 아니라 시세 수신·쓰기 시각).
-                    if max(self.clock(), q.received_at) >= clk.session.open_ts + s.open_check_wait_min * 60:
-                        ledger.end_buy(db, o["id"], "NOT_STARTED", "NO_VALID_QUOTE_30M", now)
-                        self.actions["not_started"] += 1
-                        continue
-                    if held:            # 오류 보류 중 유효 시세: 시작하지 않고 BLOCKED
-                        ledger.end_buy(db, o["id"], "BLOCKED", "ERROR_HOLD", now)
-                        self.actions["blocked"] += 1
-                        continue
-                    verdict = open_check(Decimal(o["dec_stop"]), q.price)
-                    ref = ""
-                    if verdict.ok and ledger.buy_cash_short(db, o["id"]):
-                        ledger.end_buy(db, o["id"], "BLOCKED", "INSUFFICIENT_CASH", now)
-                        self.actions["blocked"] += 1
-                        continue
-                    if verdict.ok:
-                        res = ex.submit(o)
-                        if res.status != "ACCEPTED":
-                            ledger.end_buy(db, o["id"], "BLOCKED", f"SUBMIT_{res.status}", now)
-                            self.actions["blocked"] += 1
-                            continue
-                        ref = res.ref
-                    self.actions["buy_" + ledger.start_buy(db, o["id"], q_id, q, verdict, ref, now).lower()] += 1
-                else:
-                    o["filled_qty"] = ledger.filled_qty(db, o["id"])
-                    obs = ex.observe(o, q)
-                    if obs.state == "FILLED":
-                        ledger.record_buy_fill(db, o["id"], obs.qty, obs.price, q_id, now, basis=obs.basis)
-                        self.actions["buy_filled"] += 1
+                self._buy_step(db, o, q, q_id, now, clk, held)
+
+        # 매수 처리 뒤에 포지션을 다시 읽는다: 같은 tick 에 체결된 수량도 이 시세로 손절 판정한다.
+        positions = [dict(r) for r in db.execute(
+            "SELECT * FROM abu_positions WHERE ticker=? AND state IN ('OPEN','EXITING','NEEDS_REVIEW') ORDER BY id",
+            (ticker,))]
+        pos_by_id = {p["id"]: p for p in positions}
+        sell_open = {o["position_id"] for o in orders if o["side"] == "SELL"}
 
         for p in positions:
             with self._guard(db, "position", position_id=p["id"], ticker=ticker):
@@ -767,6 +770,184 @@ class Engine:
                     ledger.reprice_sell(db, o["id"], limit, q_id, q.as_of, now)
                     self.actions["sell_repriced"] += 1
         return confirms
+
+    # ── 매수 상태 머신 (단순화 설계 7장·8.1·8.2·8.3) ──────────────────
+    def _manage_end(self, session_day) -> float:
+        """그 세션의 매수 관리 창 끝 (개장 + buy_manage_min). 세션을 모르면 이미 끝난 것으로 본다 (재주문 없는 쪽)."""
+        sess = self._session(date.fromisoformat(session_day)) if session_day else None
+        if sess is None:
+            return float("-inf")
+        return sess.open_ts + self.settings.buy_manage_min * 60
+
+    def _buy_step(self, db, o, q, q_id, now, clk, held: bool) -> None:
+        """그날 열린 BUY 하나를 유효 시세 q 로 처리한다 (호출 측 SAVEPOINT 안). 판정 순서는 작업 7 판정표를 따른다."""
+        s, ex = self.settings, self.executor
+        if o["state"] in _UNSETTLED:
+            self._settle_cancel(db, o, q, q_id, now, clk, held)
+            return
+        S, K, P = Decimal(o["dec_price"]), Decimal(o["dec_stop"]), q.price
+        t_eff = max(self.clock(), q.received_at)        # C6: 쓰기 시각과 시세 수신 시각 중 늦은 쪽
+        if o["state"] == "PLANNED":
+            if t_eff >= clk.session.open_ts + s.open_check_wait_min * 60:
+                ledger.end_buy(db, o["id"], "NOT_STARTED", "NO_VALID_QUOTE_30M", now)
+                self.actions["not_started"] += 1
+                return
+            if held:                                    # 오류 보류 중 유효 시세: 시작하지 않고 BLOCKED
+                ledger.end_buy(db, o["id"], "BLOCKED", "ERROR_HOLD", now)
+                self.actions["blocked"] += 1
+                return
+            # 7% 는 시작 검사보다 먼저 본다: 도달하면 이 신호는 영구 종료 (사이클이 주문 행으로 닫힌다)
+            verdict = OpenVerdict(False, "CHASE_7PCT") if chase_hit(S, P) else open_check(K, P)
+            ref = ""
+            if verdict.ok and ledger.buy_cash_short(db, o["id"]):
+                ledger.end_buy(db, o["id"], "BLOCKED", "INSUFFICIENT_CASH", now)
+                self.actions["blocked"] += 1
+                return
+            if verdict.ok:
+                res = ex.submit(o)
+                if res.status != "ACCEPTED":
+                    ledger.end_buy(db, o["id"], "BLOCKED", f"SUBMIT_{res.status}", now)
+                    self.actions["blocked"] += 1
+                    return
+                ref = res.ref
+            self.actions["buy_" + ledger.start_buy(db, o["id"], q_id, q, verdict, ref, now).lower()] += 1
+            return
+        # WORKING: 체결 판정 → 종료 조건 → 10:30 → 재주문 요청 (7.2)
+        o["filled_qty"] = ledger.filled_qty(db, o["id"])
+        obs = ex.observe(o, q)
+        if self._apply_fill(db, o, obs.state == "FILLED", obs.qty, obs.price, q_id, now, obs.basis):
+            return
+        reason = end_condition(S, K, P)
+        if reason is None and t_eff >= self._manage_end(o["session_day"]):
+            reason = "WINDOW_END"
+        if (reason is None and not held and now - o["created_at"] >= s.replace_after_sec
+                and ledger.replace_count(db, o["decision_id"]) < s.max_replaces_per_session):
+            v = self._reprice(db, o, P)
+            reason = "REPRICE" if v.ok else v.reason
+        if reason is None:
+            return                                      # 유지 (재주문 3회 소진이면 10:30 까지)
+        ledger.request_cancel(db, o["id"], reason, now)
+        self.actions["buy_cancel_requested"] += 1
+        self._settle_cancel(db, o, q, q_id, now, clk, held)
+
+    def _apply_fill(self, db, o, filled: bool, reported_cum: int, price, q_id, now, basis: str) -> bool:
+        """executor 의 누적 체결 보고를 반영한다: 원장 누적보다 늘어난 만큼만 기록. 주문이 FILLED 가 되면 True.
+
+        filled=True(전량 체결 보고)면 누적을 주문 수량으로 본다. 보고가 주문 수량을 넘으면 원장이 StaleState 로 거부한다.
+        """
+        cum = max(int(reported_cum or 0), o["qty"] if filled else 0)
+        prev = ledger.filled_qty(db, o["id"])
+        inc = cum - prev
+        if inc <= 0:
+            return False                                # 이미 반영한 누적 보고 (중복 반영 금지)
+        if price is None:
+            raise ValueError(f"order {o['id']}: 체결 보고에 가격이 없습니다 (누적 {cum}).")
+        ledger.record_buy_fill(db, o["id"], inc, Decimal(str(price)), q_id, now, basis=basis)
+        done = prev + inc == o["qty"]
+        self.actions["buy_filled" if done else "buy_partial"] += 1
+        return done
+
+    def _reprice(self, db, o, P) -> Reprice:
+        """재주문 검사 (8.2, C11). 한도 여유는 지금 이 순간 원장 값(이 주문 예약 제외)이다."""
+        filled, risk = ledger.cycle_fills(db, o["decision_id"])
+        return reprice_check(S=Decimal(o["dec_price"]), K=Decimal(o["dec_stop"]), P=P, target_qty=o["dec_qty"],
+                             filled_qty=filled, filled_risk=risk, planned_risk=Decimal(str(o["dec_risk"])),
+                             room=ledger.reprice_room(db, o["id"]))
+
+    def _settle_cancel(self, db, o, q, q_id, now, clk, held: bool) -> None:
+        """CANCEL_REQUESTED/UNKNOWN 주문의 취소 결과를 확인한다 (호출 측 SAVEPOINT 안, C5).
+
+        체결 보고 반영 → PENDING 유지 / UNKNOWN 표시 / CANCELLED 면 확인(+ 조건이 맞으면 같은 SAVEPOINT 에서 REPLACE).
+        REPLACE 는 사유가 REPRICE 이고, 원래 상태가 CANCEL_REQUESTED 이고, 10:30 전이고, 같은 tick 의 유효 시세로
+        재주문 검사를 다시 통과할 때만 만든다. q 가 없거나 보류 중이면 상태를 유지하고 다음 시세를 기다린다.
+        """
+        s, ex = self.settings, self.executor
+        row = db.execute(_ORDER_SQL + "WHERE o.id=?", (o["id"],)).fetchone()
+        if row is None or row["side"] != "BUY" or row["state"] not in _UNSETTLED:
+            raise ledger.StaleState(f"order {o['id']}: 취소 확인 대상(CANCEL_REQUESTED/UNKNOWN)이 아닙니다.")
+        o = dict(row)
+        orig = o["state"]
+        o["filled_qty"] = ledger.filled_qty(db, o["id"])
+        r = ex.cancel(o)
+        if self._apply_fill(db, o, False, r.fill_qty, r.fill_price, q_id, now, f"CANCEL_REPORT:{r.status}"):
+            return                                      # 취소 전에 전량 체결됨
+        if r.status == "PENDING":
+            self.actions["buy_cancel_pending"] += 1
+            return
+        if r.status == "UNKNOWN":
+            if orig == "CANCEL_REQUESTED":
+                ledger.mark_unknown(db, o["id"], now, "executor 가 취소 결과를 확정할 수 없다고 답했습니다. 재주문 없이 예약을 유지합니다.")
+            self.actions["buy_unknown"] += 1
+            return
+        if r.status != "CANCELLED":
+            raise ValueError(f"order {o['id']}: 알 수 없는 취소 결과 {r.status!r}")
+        reason = o["end_reason"]
+        if orig == "UNKNOWN" or reason != "REPRICE":
+            self._confirm_cancel(db, o, now, reason)
+            return
+        t_eff = max(self.clock(), q.received_at) if q is not None else self.clock()
+        if t_eff >= self._manage_end(o["session_day"]):
+            self._confirm_cancel(db, o, now, "WINDOW_END")   # 10:30 이후에는 REPLACE 를 만들지 않는다 (늦은 응답 포함)
+            return
+        if q is None or held:
+            self.actions["buy_cancel_wait_quote"] += 1       # 같은 tick 유효 시세로 다시 검사해야 한다 (예약 유지)
+            return
+        if ledger.replace_count(db, o["decision_id"]) >= s.max_replaces_per_session:
+            self._confirm_cancel(db, o, now, "REPLACE_LIMIT")
+            return
+        v = self._reprice(db, o, q.price)
+        if not v.ok:
+            self._confirm_cancel(db, o, now, v.reason)
+            return
+        res = ex.submit({**o, "kind": "REPLACE", "qty": v.qty, "limit_price": str(v.limit)})
+        if res.status != "ACCEPTED":
+            self._confirm_cancel(db, o, now, f"SUBMIT_{res.status}")
+            return
+        ledger.confirm_cancel_and_replace(
+            db, o["id"], now, end_reason="REPRICE", max_replaces=s.max_replaces_per_session,
+            replacement=ledger.Replacement(v.qty, v.limit, q_id, q.as_of, res.ref))
+        self.actions["buy_cancelled"] += 1
+        self.actions["buy_replace"] += 1
+
+    def _confirm_cancel(self, db, o, now, reason) -> None:
+        ledger.confirm_cancel_and_replace(db, o["id"], now, end_reason=reason)
+        self.actions["buy_cancelled"] += 1
+
+    def _settle_without_quote(self, now, clk) -> None:
+        """매 tick `_expire_due` 직후 (HTTP 없음): 10:30 지난 그날 WORKING 은 WINDOW_END 취소, 남은 취소 대기는 다시 확인.
+
+        장 마감 뒤 WORKING 은 만료 처리 몫이다(이 함수는 건드리지 않는다). 관리 창이 끝났는데 아직 확정되지 않은
+        CANCEL_REQUESTED/UNKNOWN 은 URGENT ORDER_UNRESOLVED (1시간 중복 억제). 예약은 그대로 둔다.
+        """
+        with self.store.read() as db:
+            rows = [dict(r) for r in db.execute(
+                _ORDER_SQL + "WHERE o.side='BUY' AND o.state IN ('WORKING','CANCEL_REQUESTED','UNKNOWN') ORDER BY o.id")]
+        for o in rows:
+            if o["state"] == "WORKING":
+                expires = o["expires_at"] if o["expires_at"] is not None else float("inf")
+                if not self._manage_end(o["session_day"]) <= now < expires:
+                    continue
+            try:
+                with self.store.tx() as db:
+                    with self._guard(db, "buy_settle", order_id=o["id"], ticker=o["ticker"]):
+                        if o["state"] == "WORKING":
+                            ledger.request_cancel(db, o["id"], "WINDOW_END", now)
+                            self.actions["buy_cancel_requested"] += 1
+                        self._settle_cancel(db, o, None, None, now, clk, False)
+            except Exception as exc:
+                self._note_error("buy_settle_tx", {"order_id": o["id"]}, exc)
+        with self.store.read() as db:
+            left = [dict(r) for r in db.execute(
+                "SELECT id, strategy, ticker, state, session_day FROM abu_orders WHERE side='BUY' "
+                "AND state IN ('CANCEL_REQUESTED','UNKNOWN') ORDER BY id")]
+        for o in left:
+            if self._manage_end(o["session_day"]) <= now:
+                self._note_error(
+                    "order_unresolved", {"order_id": o["id"], "ticker": o["ticker"], "strategy": o["strategy"]},
+                    RuntimeError(f"매수 주문 {o['id']}({o['ticker']}, {o['strategy']})이 관리 창(개장 후 "
+                                 f"{self.settings.buy_manage_min}분)이 끝났는데도 {o['state']} 상태로 확정되지 않았습니다. "
+                                 "재주문 없이 현금·위험 예약을 유지하고 계속 확인합니다."),
+                    level="URGENT", kind="ORDER_UNRESOLVED", busy_as_warn=False)
 
     def _trigger(self, db, pos, q_id, q, kind, now, clk):
         try:

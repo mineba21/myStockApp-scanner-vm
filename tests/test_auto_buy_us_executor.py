@@ -94,7 +94,7 @@ def test_shadow_cancel_and_partial_qty():
     r = ex.cancel({"broker_ref": "Vabc123def456"})
     assert (r.status, r.fill_qty, r.fill_price) == ("CANCELLED", 0, None)
     o = dict(order(), qty=10, filled_qty=4)
-    assert ex.observe(o, q(T + 60, "9.90")).qty == 6
+    assert ex.observe(o, q(T + 60, "9.90")).qty == 10      # 누적 체결 수량 (엔진이 원장 누적 4 와의 차이만 반영)
     assert ex.observe(dict(order(), qty=10), q(T + 60, "9.90")).qty == 10
     assert ex.observe(dict(order("SELL", created_quote_as_of=T), qty=7), q(T + 60, "10.20")).qty == 7
     assert ex.observe(o, None).qty == 0
