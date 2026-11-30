@@ -478,3 +478,51 @@ def test_p1_engine_persists_cooldown_after_429(env):
     env.tick(at(TUE, 9, 31))
     with env.store.read() as db:
         assert (Store.get_runtime(db, "api_budget") or {}).get("cooldown_until", 0) > at(TUE, 9, 31)
+
+
+# ── P2-5: 급변 시세 재확인 실패 → NEEDS_REVIEW ───────────────────────
+
+from tests.test_auto_buy_us_engine import _open_position  # noqa: E402
+
+
+def _review_rows(env):
+    return env.q("SELECT state FROM abu_positions WHERE ticker='AAA' ORDER BY id")
+
+
+def test_p2_jump_reconfirm_invalid_goes_to_needs_review(env):
+    _open_position(env)
+    seq = iter([D(60), None])                     # 100 → 60 급변, 재조회는 무효 시세
+    env.market.set_price("AAA", lambda t: next(seq))
+    env.tick(at(TUE, 10, 0))
+    assert {r["state"] for r in _review_rows(env)} == {"NEEDS_REVIEW"}
+    assert env.orders(side="SELL") == [] and env.q("SELECT * FROM abu_fills WHERE order_id IN "
+                                                    "(SELECT id FROM abu_orders WHERE side='SELL')") == []
+    ev = env.events("POSITION_NEEDS_REVIEW")
+    assert ev and "JUMP_RECONFIRM_INVALID" in ev[0]["details_json"] and "first_price" in ev[0]["details_json"]
+
+
+def test_p2_jump_reconfirm_rate_limited_goes_to_needs_review(env):
+    _open_position(env)
+    env.market.set_price("AAA", 60)
+    calls = {"n": 0}
+
+    def hook(kind, ticker):
+        if kind == "quote":
+            calls["n"] += 1
+            if calls["n"] == 2:                      # 두 번째(재확인) 조회가 429
+                from trading.auto_buy_us.limiter import RateLimited
+                raise RateLimited("usa20101: HTTP 429")
+    env.market.hook = hook
+    env.tick(at(TUE, 10, 0))
+    assert {r["state"] for r in _review_rows(env)} == {"NEEDS_REVIEW"}
+    ev = env.events("POSITION_NEEDS_REVIEW")
+    assert ev and "JUMP_RECONFIRM_FAILED" in ev[0]["details_json"]
+
+
+def test_p2_jump_reconfirm_success_still_triggers_stop(env):
+    _open_position(env)
+    seq = iter([D(60), D(60)])
+    env.market.set_price("AAA", lambda t: next(seq))
+    env.tick(at(TUE, 10, 0))
+    assert {r["state"] for r in _review_rows(env)} == {"EXITING"}
+    assert env.events("POSITION_NEEDS_REVIEW") == []

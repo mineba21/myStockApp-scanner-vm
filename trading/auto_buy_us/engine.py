@@ -662,15 +662,21 @@ class Engine:
         """급변 시세 확인: 같은 tick 안에서 종목당 1회 재조회 (호출은 tx 밖, 두 번째 시세는 별도 tx 로 기록)."""
         s = self.settings
         self._renew()
-        q2 = close_guard(market.quote(ticker, ex), clk.session)
+        try:
+            q2 = close_guard(market.quote(ticker, ex), clk.session)
+        except (RateLimited, BudgetExhausted) as exc:
+            # 재확인 조회 실패: 급변을 확인할 수 없으므로 자동 판정을 멈추고 운영자 확인으로 넘긴다 (가상 체결 없음)
+            self._review_unconfirmed(ticker, items, "JUMP_RECONFIRM_FAILED", f"{type(exc).__name__}: {exc}", None)
+            raise
         self._renew()
         now = self.clock()
+        if not q2.valid:
+            self._review_unconfirmed(ticker, items, "JUMP_RECONFIRM_INVALID", q2.invalid_reason, q2)
+            return
         try:
             with self.store.tx() as db:
                 q2_id = ledger.record_quote(db, q2)
                 self.actions["quotes"] += 1
-                if not q2.valid:
-                    return
                 for pos_id, first in items:
                     with self._guard(db, "confirm", position_id=pos_id, ticker=ticker):
                         pos = db.execute("SELECT * FROM abu_positions WHERE id=?", (pos_id,)).fetchone()
@@ -692,6 +698,26 @@ class Engine:
             raise
         except Exception as exc:
             self._note_error("confirm_tx", {"ticker": ticker}, exc)
+
+    def _review_unconfirmed(self, ticker, items: list, code: str, detail, q2):
+        """급변 재확인이 무효·실패: OPEN 포지션을 NEEDS_REVIEW 로 (실패 근거 보존, 매도·체결 없음)."""
+        now = self.clock()
+        try:
+            with self.store.tx() as db:
+                q2_id = ledger.record_quote(db, q2) if q2 is not None else None
+                for pos_id, first in items:
+                    with self._guard(db, "confirm_review", position_id=pos_id, ticker=ticker):
+                        pos = db.execute("SELECT state FROM abu_positions WHERE id=?", (pos_id,)).fetchone()
+                        if pos is None or pos["state"] != "OPEN":
+                            continue
+                        reason = json.dumps({"code": code, "detail": str(detail)[:200], "first_price": str(first),
+                                             "reconfirm_quote_id": q2_id}, ensure_ascii=False)
+                        ledger.needs_review(db, pos_id, reason, now)
+                        self.actions["needs_review"] += 1
+        except LeaseLost:
+            raise
+        except Exception as exc:
+            self._note_error("confirm_review_tx", {"ticker": ticker}, exc)
 
     # ── tick 마무리 ──────────────────────────────────────────────
     def _finish(self):
