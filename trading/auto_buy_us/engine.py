@@ -36,6 +36,7 @@ NOTIFY_BATCH = 20
 RT_ERRORS, RT_CLOSED, RT_EXCHANGES = "consecutive_errors", "closed_day", "exchanges"
 RT_TOKEN, RT_HEARTBEAT, RT_PENDING_DAY = "token_invalid", "heartbeat", "sleeve_pending_day"
 RT_NOTIFY_INFLIGHT = "notify_inflight"
+RT_CLOSE_FAILED = "close_failed"
 RT_ERROR_DEDUPE = "error_dedupe"
 
 
@@ -128,8 +129,14 @@ class Engine:
         held = errors >= s.max_consecutive_errors
         last = self._last_closed_session(now)
         self._expire_due(now)
+        closed = True
         if last is not None:
-            self._close_session(last, now)
+            closed = self._close_session(last, now)
+        if clk.is_open and not closed:
+            # 직전 세션 마감(이월) 실패: 전날 매도 주문이 남아 있을 수 있으므로 이번 tick 은 시세 조회·체결을 하지 않는다
+            self.actions["close_hold"] += 1
+            self._save_token_flag()
+            return "CLOSE_HOLD"
         if clk.is_open:
             self._regular(now, clk, held)
         elif last is not None:
@@ -268,37 +275,41 @@ class Engine:
                 self._note_error("session_close_tx", {"order_id": o["id"]}, exc)
 
     # ── 세션 마감 처리 (DB 전용) ──────────────────────────────────
-    def _close_session(self, sess, now):
+    def _close_session(self, sess, now) -> bool:
+        """직전 세션 마감 처리. 이월(carry-over)과 마감 완료 기록을 한 트랜잭션으로 묶는다.
+
+        이월 중 하나라도 실패하면 전부 되돌리고 마감 완료일을 기록하지 않는다 (다음 tick 에 처음부터 재실행, 중복 없음).
+        반환: 마감 완료 여부. False 면 호출자는 신규 체결·성과 확정을 보류한다. 보고서 생성 실패는 마감을 막지 않는다.
+        """
         day = sess.day.isoformat()
         s = self.settings
         with self.store.read() as db:
             if Store.get_runtime(db, RT_CLOSED) == day:
-                return
-            sell_days = [r[0] for r in db.execute(
-                "SELECT DISTINCT session_day FROM abu_orders WHERE side='SELL' AND state='WORKING' "
-                "AND session_day<=? ORDER BY session_day", (day,))]
+                return True
             has_sleeves = db.execute("SELECT 1 FROM abu_sleeves LIMIT 1").fetchone() is not None
-        for d in sell_days:
-            try:
-                with self.store.tx() as db:
-                    with self._guard(db, "carry_over", session_day=d):
-                        ids = ledger.carry_over(db, d, now, max_carry_over=s.max_carry_over_sessions)
-                        self.actions["carry_over"] += len(ids)
-            except LeaseLost:
-                raise
-            except Exception as exc:
-                self._note_error("carry_over_tx", {"session_day": d}, exc)
-        if self.reporter is not None and has_sleeves:
-            try:
-                with self.store.tx() as db:
+        try:
+            with self.store.tx() as db:
+                sell_days = [r[0] for r in db.execute(
+                    "SELECT DISTINCT session_day FROM abu_orders WHERE side='SELL' AND state='WORKING' "
+                    "AND session_day<=? ORDER BY session_day", (day,))]
+                for d in sell_days:
+                    ids = ledger.carry_over(db, d, now, max_carry_over=s.max_carry_over_sessions)
+                    self.actions["carry_over"] += len(ids)
+                if self.reporter is not None and has_sleeves:
                     with self._guard(db, "reporter", session_day=day):
                         self.reporter(db, day, now)
-            except LeaseLost:
-                raise
-            except Exception as exc:
-                self._note_error("reporter_tx", {"session_day": day}, exc)
-        with self.store.tx() as db:
-            Store.set_runtime(db, RT_CLOSED, day)
+                Store.set_runtime(db, RT_CLOSED, day)
+                Store.set_runtime(db, RT_CLOSE_FAILED, None)
+        except LeaseLost:
+            raise
+        except Exception as exc:
+            self.actions["close_failed"] += 1
+            self._note_error("close_session", {"session_day": day}, exc, kind="CLOSE_FAILED")
+            with self.store.tx() as db:
+                Store.set_runtime(db, RT_CLOSE_FAILED, {"session_day": day, "at": now,
+                                                        "error": f"{type(exc).__name__}: {str(exc)[:200]}"})
+            return False
+        return True
 
     # ── 마감 후 / 휴장: 신호 수집·계획 ────────────────────────────
     def _after_close(self, now, last):
@@ -602,6 +613,13 @@ class Engine:
 
         for o in orders:
             if o["side"] != "SELL":
+                continue
+            if o["session_day"] != today:
+                # 이전 거래일 매도 주문은 마감 이월로만 정리한다. 현재 거래일 시세로 체결·재가격하지 않는다.
+                self.actions["stale_sell_skipped"] += 1
+                self._note_error("stale_sell", {"order_id": o["id"], "ticker": ticker, "session_day": o["session_day"]},
+                                 RuntimeError("이전 거래일 매도 주문이 WORKING 으로 남아 있습니다 (마감 이월 미완료)."),
+                                 kind="STALE_SELL_ORDER")
                 continue
             with self._guard(db, "sell", order_id=o["id"], ticker=ticker):
                 obs = ex.observe(o, q)

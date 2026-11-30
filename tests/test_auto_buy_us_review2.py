@@ -183,3 +183,120 @@ def test_p1_fencing_under_concurrent_workers(env):
         hist = Store.get_runtime(db, "fence_hist") or []
     assert len(hist) > 10
     assert hist == sorted(hist)
+
+
+# ── P1-2: 마감 이월 실패 후 전날 매도 체결 ────────────────────────────
+
+from decimal import Decimal as D  # noqa: E402
+
+from tests.test_auto_buy_us_engine import FRI, WED  # noqa: E402
+
+
+def _working_original_sell(env, day=TUE):
+    """day 15:50 에 손절 발동 → ORIGINAL 매도 WORKING (지정가 90.54), 마감까지 미체결."""
+    env.plan_monday(("AAA",))
+    prices = {"v": D(100)}
+    env.market.set_price("AAA", lambda t: prices["v"])
+    for m in (31, 34):
+        env.tick(at(day, 9, m))
+    prices["v"] = D(91)
+    env.tick(at(day, 15, 50))
+    prices["v"] = D(85)
+    sells = env.orders(side="SELL", strategy="B00")
+    assert [(s["kind"], s["state"], s["limit_price"]) for s in sells] == [("ORIGINAL", "WORKING", "90.54")]
+    return prices
+
+
+def test_p1_carry_over_failure_does_not_mark_closed_or_fill_prior_day_sell(env, monkeypatch):
+    from trading.auto_buy_us import ledger
+    prices = _working_original_sell(env)
+
+    def boom(*a, **k):
+        raise RuntimeError("carry-over 실패 주입")
+    monkeypatch.setattr(ledger, "carry_over", boom)
+    env.tick(at(TUE, 16, 1))
+    with env.store.read() as db:
+        assert Store.get_runtime(db, "closed_day") != "2026-11-24"     # 마감 완료로 기록하지 않는다
+    prices["v"] = D(95)                                                     # 전날 지정가 90.54 이상
+    env.tick(at(WED, 9, 31))
+    sells = env.orders(side="SELL", strategy="B00")
+    assert all(s["state"] != "FILLED" for s in sells)
+    assert env.q("SELECT * FROM abu_fills WHERE order_id IN (SELECT id FROM abu_orders WHERE side='SELL')") == []
+    assert env.q("SELECT state FROM abu_positions WHERE strategy='B00'")[0]["state"] == "EXITING"
+
+
+def test_p1_close_retry_recovers_without_duplicates(env, monkeypatch):
+    from trading.auto_buy_us import ledger
+    prices = _working_original_sell(env)
+    real = ledger.carry_over
+    monkeypatch.setattr(ledger, "carry_over", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("x")))
+    env.tick(at(TUE, 16, 1))
+    monkeypatch.setattr(ledger, "carry_over", real)                         # 원인 해소 후 재실행
+    prices["v"] = D(91)
+    env.tick(at(WED, 9, 31))
+    env.tick(at(WED, 9, 32))
+    sells = env.orders(side="SELL", strategy="B00")
+    assert [(s["kind"], s["state"]) for s in sells] == [("ORIGINAL", "CANCELLED"), ("CARRY_OVER", "WORKING")] \
+        or [(s["kind"], s["state"]) for s in sells] == [("ORIGINAL", "CANCELLED"), ("CARRY_OVER", "FILLED")]
+    pos = env.q("SELECT carry_over_count FROM abu_positions WHERE strategy='B00'")[0]
+    assert pos["carry_over_count"] == 1                                     # 이월은 한 번만
+    with env.store.read() as db:
+        assert Store.get_runtime(db, "closed_day") == "2026-11-24"
+
+
+def test_p1_prior_day_sell_never_fills_even_if_close_skipped(env, monkeypatch):
+    """마감 처리가 아예 돌지 않은 경우(방어선): 체결 직전 매도 주문의 거래일을 현재 거래일과 대조한다."""
+    from trading.auto_buy_us.engine import Engine
+    prices = _working_original_sell(env)
+    monkeypatch.setattr(Engine, "_close_session", lambda self, sess, now: True)
+    prices["v"] = D(95)
+    env.tick(at(WED, 9, 31))
+    assert all(s["state"] != "FILLED" for s in env.orders(side="SELL"))
+
+
+def test_p1_multi_day_downtime_over_holiday_carries_once_and_never_fills_original(env):
+    prices = _working_original_sell(env)          # TUE ORIGINAL WORKING, 엔진은 WED·THU(휴장) 동안 멈춤
+    prices["v"] = D(95)
+    env.tick(at(FRI, 9, 31))                      # FRI(조기폐장일) 첫 tick: 직전 마감 세션은 WED
+    sells = env.orders(side="SELL", strategy="B00")
+    assert sells[0]["kind"] == "ORIGINAL" and sells[0]["state"] == "CANCELLED"
+    assert all(not (s["kind"] == "ORIGINAL" and s["state"] == "FILLED") for s in sells)
+    assert env.q("SELECT carry_over_count FROM abu_positions WHERE strategy='B00'")[0]["carry_over_count"] == 1
+
+
+def test_p1_close_failure_holds_tick_and_records_urgent(env, monkeypatch):
+    from trading.auto_buy_us import ledger
+    _working_original_sell(env)
+    monkeypatch.setattr(ledger, "carry_over", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("x")))
+    env.tick(at(TUE, 16, 1))
+    n = len(env.market.calls)
+    out = env.tick(at(WED, 9, 31))
+    assert out["status"] == "CLOSE_HOLD"
+    assert len(env.market.calls) == n                         # 시세 조회 없음
+    ev = env.events("CLOSE_FAILED")
+    assert ev and ev[0]["level"] == "URGENT"
+    with env.store.read() as db:
+        assert Store.get_runtime(db, "close_failed")["session_day"] == "2026-11-24"
+
+
+def test_p1_early_close_friday_sell_carries_over_weekend(env):
+    from tests.test_auto_buy_us_engine import MON as _MON  # noqa: F401
+    from datetime import date
+    nxt_mon = date(2026, 11, 30)
+    env.scan(WED, ["AAA"])
+    env.market.exchanges["AAA"] = "NAS"
+    env.tick(at(WED, 17))                                    # WED 신호 → FRI(조기폐장 13:00) 계획
+    prices = {"v": D(100)}
+    env.market.set_price("AAA", lambda t: prices["v"])
+    for m in (31, 34):
+        env.tick(at(FRI, 9, m))
+    prices["v"] = D(91)
+    env.tick(at(FRI, 12, 40))
+    prices["v"] = D(85)
+    sells = env.orders(side="SELL", strategy="B00")
+    assert [(s["kind"], s["state"]) for s in sells] == [("ORIGINAL", "WORKING")]
+    prices["v"] = D(95)
+    env.tick(at(nxt_mon, 9, 31))                             # 주말 뒤 첫 tick: FRI 마감 이월 → 새 CARRY_OVER
+    sells = env.orders(side="SELL", strategy="B00")
+    assert sells[0]["state"] == "CANCELLED"
+    assert all(not (s["kind"] == "ORIGINAL" and s["state"] == "FILLED") for s in sells)
