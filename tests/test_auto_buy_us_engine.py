@@ -44,13 +44,21 @@ class Env:
         self.market = FakeMarket(self.clock, self.budget)
         self.notes: list = []
         self.reports: list = []
+        self.report_late: list = []
+        self.report_fail: set = set()           # 이 날짜의 보고는 실패한다 (보고 재시도 시험)
         self.engine = self.new_engine("A")
 
     def new_engine(self, label, settings=None, market=None, lock=None, executor=None):
         """label 은 표시용이다. lock 을 주지 않으면 Env 공용 잠금(같은 작업자)을 쓴다."""
         return make_engine(self.store, settings or self.settings, self.clock, market or self.market, self.budget,
                            self.factory, lock=lock or self.lock, notifier=lambda sev, text: self.notes.append((sev, text)) or True,
-                           reporter=lambda db, day, now: self.reports.append(day), executor=executor)
+                           reporter=self._reporter, executor=executor)
+
+    def _reporter(self, db, day, now, *, late=False):
+        if day in self.report_fail:
+            raise RuntimeError(f"보고 실패 주입 {day}")
+        self.reports.append(day)
+        self.report_late.append(late)
 
     def use(self, executor):
         """기본 엔진을 이 executor 로 바꾼다 (같은 잠금·같은 작업자)."""
@@ -207,7 +215,8 @@ def test_full_day_fill_and_stop(env):
 
     env.tick(at(TUE, 16, 1))
     env.tick(at(TUE, 16, 2))
-    assert env.reports == ["2026-11-24"]
+    # 월요일 보고(슬리브가 월 17:00 에 생겨 첫 tick 에서 지연 생성, 마감 트랜잭션 폐지) + 화요일 마감 보고
+    assert env.reports == ["2026-11-23", "2026-11-24"]
     assert {(o["kind"], o["state"]) for o in env.orders(ticker="BBB")} == {("ENTRY", "CANCELLED"), ("REPLACE", "FILLED")}
 
 
@@ -752,3 +761,173 @@ def test_unknown_orderable_cash_marks_live_block(env):
     blocks = {d["live_block_reason"] for d in env.q("SELECT live_block_reason FROM abu_decisions "
                                                      "WHERE verdict='PLANNED'")}
     assert blocks == {"LIVE_ORDERABLE_CASH_UNKNOWN"}
+
+
+# ── 마감 뒤 처리 (작업 10): 보고 재생성 · 계획 보류 · 알림 최소 한 번 ─────────────────────────────────
+def _runtime(env, key):
+    with env.store.read() as db:
+        return Store.get_runtime(db, key)
+
+
+def test_reports_regenerated_for_missed_days_without_duplicates(env):
+    """월 계획(슬리브 생성) → 화·수 다운 → 금 10:00 tick 에서 화·수 보고가 지연 생성으로 채워진다. 재실행해도 추가 0."""
+    env.plan_monday()
+    env.tick(at(MON, 17, 5))
+    assert env.reports == ["2026-11-23"] and env.report_late == [False]
+    env.tick(at(FRI, 10, 0))                                         # 화·수 tick 없음 (수요일 다음 개장 9:30 이후)
+    assert env.reports == ["2026-11-23", "2026-11-24", "2026-11-25"]
+    assert env.report_late == [False, True, True]                    # 다음 세션 개장 뒤에 만든 보고는 지연 표시
+    assert _runtime(env, "last_report_day") == "2026-11-25"
+    env.tick(at(FRI, 10, 3))
+    env.tick(at(FRI, 10, 6))
+    assert env.reports == ["2026-11-23", "2026-11-24", "2026-11-25"]
+    env.tick(at(FRI, 13, 1))                                         # 조기 마감 13:00 → 금 보고는 제때
+    assert env.reports[-1] == "2026-11-27" and env.report_late[-1] is False and len(env.reports) == 4
+
+
+def test_report_failure_does_not_block_and_retries(env):
+    env.plan_monday()
+    env.tick(at(MON, 17, 5))
+    env.report_fail = {"2026-11-24"}
+    env.tick(at(FRI, 10, 0))
+    # 화요일 실패 → 그 뒤 수요일도 다음 tick 으로 미룬다. 다른 처리(Tue PLANNED 만료)는 계속한다.
+    assert env.reports == ["2026-11-23"] and _runtime(env, "last_report_day") == "2026-11-23"
+    ev = env.events("REPORT_FAILED")
+    assert len(ev) == 1 and ev[0]["level"] == "URGENT"
+    assert {o["state"] for o in env.orders()} == {"NOT_STARTED"}
+    env.report_fail = set()
+    env.tick(at(FRI, 10, 3))
+    assert env.reports == ["2026-11-23", "2026-11-24", "2026-11-25"]
+    assert _runtime(env, "last_report_day") == "2026-11-25"
+
+
+def test_first_run_reports_only_last_session(env):
+    env.plan_monday()                                                # last_report_day 없음, 슬리브는 방금 생겼다
+    assert _runtime(env, "last_report_day") is None and env.reports == []
+    env.tick(at(FRI, 10, 0))
+    assert env.reports == ["2026-11-25"] and _runtime(env, "last_report_day") == "2026-11-25"
+
+
+def test_no_report_without_sleeves(env):
+    env.market.snapshot = AccountSnapshot(0.0, None, None, None, False, "x")
+    env.scan(MON, ["AAA"])
+    env.market.exchanges["AAA"] = "NAS"
+    env.tick(at(MON, 17))
+    env.tick(at(MON, 17, 5))
+    assert env.reports == [] and _runtime(env, "last_report_day") is None
+
+
+def _plan_tuesday_with_unknown(env, *, resolve=False):
+    from tests.auto_buy_us_fakes import ScriptedExecutor
+    from trading.auto_buy_us.executor import CancelResult
+    ex = env.use(ScriptedExecutor(never_fill=True))
+    env.plan_monday(("AAA",))
+    env.market.set_price("AAA", 103)
+    env.tick(at(TUE, 9, 31))
+    for o in env.orders(side="BUY"):
+        ex.cancel_script[o["id"]] = [CancelResult("UNKNOWN")]
+    env.tick(at(TUE, 9, 36))
+    assert {o["state"] for o in env.orders(side="BUY")} == {"UNKNOWN"}
+    env.scan(TUE, ["CCC"])
+    env.market.exchanges["CCC"] = "NAS"
+    return ex
+
+
+def test_plan_held_while_prior_buy_unresolved(env):
+    """화요일 UNKNOWN 이 남으면 화 마감 뒤 수요일 계획을 만들지 않고 PLAN_HELD(URGENT). 해소되면 계획한다."""
+    from trading.auto_buy_us.executor import CancelResult
+    ex = _plan_tuesday_with_unknown(env)
+    env.tick(at(TUE, 17))
+    env.tick(at(TUE, 17, 5))
+    assert env.q("SELECT * FROM abu_decisions WHERE session_day='2026-11-25'") == []
+    ev = env.events("PLAN_HELD")
+    assert len(ev) == 1 and ev[0]["level"] == "URGENT"
+    assert '"reason": "OPEN_PRIOR_BUY"' in ev[0]["details_json"] and "2026-11-25" in ev[0]["details_json"]
+    assert any(sev == "URGENT" and "PLAN_HELD" in text for sev, text in env.notes)
+    for o in env.orders(side="BUY"):
+        ex.cancel_script[o["id"]] = [CancelResult("CANCELLED")]
+    env.tick(at(TUE, 17, 10))                                        # 취소 확정(해소) → 같은 tick 은 아직 보류일 수 있다
+    env.tick(at(TUE, 17, 15))
+    assert {d["session_day"] for d in env.q("SELECT * FROM abu_decisions WHERE ticker='CCC'")} == {"2026-11-25"}
+    assert env.orders(ticker="CCC")
+
+
+def test_plan_held_on_recovery_hold_and_error_hold(env):
+    env.scan(MON, ["AAA"])
+    env.market.exchanges["AAA"] = "NAS"
+    env.tick(at(MON, 15))                                            # 잠금·복구 점검 통과 (이후 _recover 는 다시 안 돈다)
+    with env.store.tx() as db:
+        Store.set_runtime(db, "recovery_hold", {"reason": "사람 확인 필요", "at": 1.0, "pid": 1})
+    assert env.tick(at(MON, 17))["status"] == "OK"
+    assert env.q("SELECT * FROM abu_decisions") == []
+    ev = env.events("PLAN_HELD")
+    assert len(ev) == 1 and ev[0]["level"] == "URGENT" and '"reason": "RECOVERY_HOLD"' in ev[0]["details_json"]
+    with env.store.tx() as db:
+        db.execute("DELETE FROM abu_runtime WHERE key='recovery_hold'")
+        Store.set_runtime(db, "consecutive_errors", env.settings.max_consecutive_errors)
+    env.tick(at(MON, 17, 5))
+    assert env.q("SELECT * FROM abu_decisions") == []
+    ev = env.events("PLAN_HELD")
+    assert len(ev) == 2 and '"reason": "ERROR_HOLD"' in ev[1]["details_json"]
+    with env.store.tx() as db:
+        Store.set_runtime(db, "consecutive_errors", 0)
+    env.tick(at(MON, 17, 10))
+    assert env.q("SELECT * FROM abu_decisions WHERE session_day='2026-11-24'")
+    assert len(env.events("PLAN_HELD")) == 2
+
+
+def test_expire_failure_then_retry_plans_once(env, monkeypatch):
+    """review2 P1-2 '마감 실패 뒤 신규 계획 없음' 테스트의 대체 안전 시험.
+
+    만료 쓰기 실패 → 이전 세션 BUY(PLANNED)가 열린 채로 남아 다음 계획을 만들지 않는다 → 다음 tick 에 만료 성공 → 계획 정확히 1회.
+    """
+    from trading.auto_buy_us import engine as eng_mod
+    env.plan_monday(("AAA",))
+    assert {o["state"] for o in env.orders()} == {"PLANNED"}
+    env.scan(TUE, ["CCC"])
+    env.market.exchanges["CCC"] = "NAS"
+    real = eng_mod.ledger.end_buy
+    monkeypatch.setattr(eng_mod.ledger, "end_buy", lambda *a, **k: (_ for _ in ()).throw(OSError("disk I/O error")))
+    env.tick(at(TUE, 17))
+    assert {o["state"] for o in env.orders(ticker="AAA")} == {"PLANNED"}
+    assert env.q("SELECT * FROM abu_decisions WHERE ticker='CCC'") == []
+    assert len(env.events("PLAN_HELD")) == 1
+    monkeypatch.setattr(eng_mod.ledger, "end_buy", real)
+    env.tick(at(TUE, 17, 5))
+    assert {o["state"] for o in env.orders(ticker="AAA")} == {"NOT_STARTED"}
+    n = len(env.q("SELECT * FROM abu_decisions WHERE ticker='CCC'"))
+    assert n == 3 and len(env.orders(ticker="CCC")) == 3
+    env.tick(at(TUE, 17, 10))
+    assert len(env.q("SELECT * FROM abu_decisions WHERE ticker='CCC'")) == n       # 계획은 한 번만
+
+
+def test_notify_marks_after_send_and_retries_on_failure(env):
+    """review2 notify 시험(inflight 기반) 대체: 보낸 뒤에만 notified=1, 실패하면 다음 tick 에 다시 보낸다, inflight 상태 없음."""
+    with env.store.tx() as db:
+        Store.event(db, "WARN", "X_WARN", 1.0, a=1)
+        Store.event(db, "INFO", "DAILY_REPORT", 1.0, day="2026-11-23", text="보고 본문")
+        Store.event(db, "INFO", "OTHER_INFO", 1.0)
+    sent, fail = [], {"on": True}
+
+    def notifier(sev, text):
+        if fail["on"]:
+            raise RuntimeError("slack down")
+        sent.append((sev, text))
+        return True
+    eng = make_engine(env.store, env.settings, env.clock, env.market, env.budget, env.factory, lock=env.lock,
+                      notifier=notifier)
+    eng._notify()
+    assert sent == [] and [r["notified"] for r in env.q("SELECT notified FROM abu_system_events ORDER BY id")] == [0, 0, 0]
+    fail["on"] = False
+    eng._notify()
+    assert [t.split(" ")[0] for _, t in sent] == ["X_WARN", "보고"]
+    assert [r["notified"] for r in env.q("SELECT notified FROM abu_system_events ORDER BY id")] == [1, 1, 0]
+    eng._notify()
+    assert len(sent) == 2
+    assert env.q("SELECT * FROM abu_runtime WHERE key='notify_inflight'") == []
+    eng2 = make_engine(env.store, env.settings, env.clock, env.market, env.budget, env.factory, lock=env.lock,
+                       notifier=lambda sev, text: False)          # 전송 거부(False)도 표시하지 않는다
+    with env.store.tx() as db:
+        Store.event(db, "URGENT", "Y_URGENT", 2.0)
+    eng2._notify()
+    assert env.q("SELECT notified FROM abu_system_events WHERE kind='Y_URGENT'")[0]["notified"] == 0

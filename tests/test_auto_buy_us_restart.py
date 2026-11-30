@@ -61,7 +61,7 @@ def _new_process(env, settings=None):
     market.prices, market.exchanges = env.market.prices, env.market.exchanges
     eng = make_engine(env.store, settings, env.clock, market, budget, env.factory, lock=lock,
                       notifier=lambda sev, text: env.notes.append((sev, text)) or True,
-                      reporter=lambda db, day, now: env.reports.append(day))
+                      reporter=env._reporter)
     return eng, market, lock
 
 

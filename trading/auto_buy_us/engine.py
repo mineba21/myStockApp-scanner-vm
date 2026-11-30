@@ -53,10 +53,9 @@ SNAPSHOT_RETRY_SEC = 300      # 불완전한 계좌 스냅샷 재시도 간격
 ERROR_DEDUPE_SEC = 3600       # 같은 (step, 오류) 알림 반복 억제
 ERROR_KEY_CHARS = 200
 NOTIFY_BATCH = 20
-RT_ERRORS, RT_CLOSED, RT_EXCHANGES = "consecutive_errors", "closed_day", "exchanges"
+RT_ERRORS, RT_EXCHANGES = "consecutive_errors", "exchanges"
 RT_TOKEN, RT_HEARTBEAT, RT_PENDING_DAY = "token_invalid", "heartbeat", "sleeve_pending_day"
-RT_NOTIFY_INFLIGHT = "notify_inflight"
-RT_CLOSE_FAILED = "close_failed"
+RT_LAST_REPORT = "last_report_day"   # 마지막으로 일일 보고를 만든 세션일 (마감 트랜잭션 대신 매 tick 누락분을 채운다)
 RT_AUTH = "auth_state"
 AUTH_RETRY_SEC = 60        # 인증 실패 뒤 시장 어댑터(토큰 발급) 재시도 간격. 키움 공식 제한이 아니라 반복 발급 방지용 내부 정책
 RT_ERROR_DEDUPE = "error_dedupe"
@@ -234,14 +233,7 @@ class Engine:
         last = self._last_closed_session(now)
         self._expire_due(now)
         self._settle_without_quote(now, clk)           # 재시작 직후에도 남은 CANCEL_REQUESTED/UNKNOWN 확인부터 (HTTP 없음)
-        closed = True
-        if last is not None:
-            closed = self._close_session(last, now)
-        if clk.is_open and not closed:
-            # 직전 세션 마감 기록 실패: 이번 tick 은 시세 조회·체결을 하지 않는다 (마감 처리 자체는 작업 10 에서 정리)
-            self.actions["close_hold"] += 1
-            self._save_token_flag()
-            return "CLOSE_HOLD"
+        self._catch_up_reports(now)
         if clk.is_open:
             self._regular(now, clk, held)
         elif last is not None:
@@ -397,7 +389,7 @@ class Engine:
             self._expire_not_started(now, clk.session.day.isoformat(), killed=True)
 
     def _expire_due(self, now, killed: bool = False):
-        """expires_at 이 지난 BUY 를 종료한다. closed_day 와 무관하게 매 tick 실행하며 실패한 쓰기는 같은 tick 에 재시도하지 않는다."""
+        """expires_at 이 지난 BUY 를 종료한다. 매 tick 실행하며 실패한 쓰기는 같은 tick 에 재시도하지 않는다."""
         s = self.settings
         with self.store.read() as db:
             due = [dict(r) for r in db.execute(
@@ -425,32 +417,43 @@ class Engine:
             except Exception as exc:
                 self._note_error("session_close_tx", {"order_id": o["id"]}, exc)
 
-    # ── 세션 마감 처리 (DB 전용) ──────────────────────────────────
-    def _close_session(self, sess, now) -> bool:
-        """직전 세션 마감 처리: 일일 보고와 마감 완료 기록을 한 트랜잭션으로 묶는다 (가상 매도 이월은 없다).
+    # ── 일일 보고 (DB 전용) ───────────────────────────────────────
+    def _catch_up_reports(self, now) -> None:
+        """마지막 마감 세션까지 보고가 빠진 날을 날짜 순서대로 채운다 (하루당 tx 하나, 슬리브가 있을 때만).
 
-        반환: 마감 완료 여부. False 면 호출자는 이번 tick 의 시세 조회를 보류한다. 보고서 생성 실패는 마감을 막지 않는다.
+        첫 실행(last_report_day 없음)은 마지막 마감 세션 하나만 만든다. 다음 세션 개장 뒤에 만든 보고는 late 로 표시한다.
+        실패하면 오류를 남기고 그 뒤 날짜는 다음 tick 으로 미루되 다른 처리는 막지 않는다.
         """
-        day = sess.day.isoformat()
+        last = self._last_closed_session(now)
+        if self.reporter is None or last is None:
+            return
         with self.store.read() as db:
-            if Store.get_runtime(db, RT_CLOSED) == day:
-                return True
+            last_day = Store.get_runtime(db, RT_LAST_REPORT)
             has_sleeves = db.execute("SELECT 1 FROM abu_sleeves LIMIT 1").fetchone() is not None
-        try:
-            with self.store.tx() as db:
-                if self.reporter is not None and has_sleeves:
-                    with self._guard(db, "reporter", session_day=day):
-                        self.reporter(db, day, now)
-                Store.set_runtime(db, RT_CLOSED, day)
-                Store.set_runtime(db, RT_CLOSE_FAILED, None)
-        except Exception as exc:
-            self.actions["close_failed"] += 1
-            self._note_error("close_session", {"session_day": day}, exc, kind="CLOSE_FAILED")
-            with self.store.tx() as db:
-                Store.set_runtime(db, RT_CLOSE_FAILED, {"session_day": day, "at": now,
-                                                        "error": f"{type(exc).__name__}: {str(exc)[:200]}"})
-            return False
-        return True
+        if not has_sleeves:
+            return
+        if last_day is None:
+            days = [last.day]
+        else:
+            days, d = [], date.fromisoformat(last_day)
+            while True:
+                d = d + timedelta(days=1)
+                if d > last.day:
+                    break
+                if self._session(d) is not None:
+                    days.append(d)
+        for d in days:
+            day = d.isoformat()
+            nxt = self._next_session(d)
+            late = nxt is not None and now >= nxt.open_ts
+            try:
+                with self.store.tx() as db:
+                    self.reporter(db, day, now, late=late)
+                    Store.set_runtime(db, RT_LAST_REPORT, day)
+            except Exception as exc:
+                self._note_error("report", {"session_day": day}, exc, kind="REPORT_FAILED")
+                return
+            self.actions["reports"] += 1
 
     # ── 마감 후 / 휴장: 신호 수집·계획 ────────────────────────────
     def _after_close(self, now, last):
@@ -473,10 +476,39 @@ class Engine:
                 self.actions["captured"] += 1
         if status != "CAPTURED" or planned:
             return
+        reason = self._plan_hold_reason(nxt.day.isoformat())
+        if reason is not None:
+            return
         try:
             self._plan(now, last, nxt)
         except (BudgetExhausted, RateLimited):
             self.actions["plan_deferred"] += 1
+
+    def _plan_hold_reason(self, pday: str) -> str | None:
+        """계획을 만들면 안 되는 사유 코드 (모든 전략을 함께 보류한다). 걸리면 URGENT PLAN_HELD 를 남긴다.
+
+        - OPEN_PRIOR_BUY: pday 보다 이전 세션의 BUY 가 아직 열려 있다 (만료·취소 확정 실패 등)
+        - RECOVERY_HOLD: 복구 점검 보류 키가 남아 있다
+        - ERROR_HOLD: 연속 오류가 한도에 이르렀다
+        """
+        with self.store.read() as db:
+            prior = db.execute(f"SELECT 1 FROM abu_orders WHERE side='BUY' AND state IN ({_OPEN_MARKS}) "
+                               "AND session_day<? LIMIT 1", (*OPEN_STATES, pday)).fetchone() is not None
+            hold = Store.get_runtime(db, RT_HOLD) is not None
+            errors = Store.get_runtime(db, RT_ERRORS) or 0
+        if prior:
+            code = "OPEN_PRIOR_BUY"
+        elif hold:
+            code = "RECOVERY_HOLD"
+        elif errors >= self.settings.max_consecutive_errors:
+            code = "ERROR_HOLD"
+        else:
+            return None
+        self.actions["plan_held"] += 1
+        self._note_error("plan_hold", {"session_day": pday, "reason": code},
+                         RuntimeError(f"다음 세션({pday}) 매수 계획을 보류합니다: {code}"),
+                         level="URGENT", kind="PLAN_HELD", busy_as_warn=False)
+        return code
 
     def _snapshot_row(self, last):
         with self.store.read() as db:
@@ -1026,10 +1058,9 @@ class Engine:
             log.error("[자동매수 SHADOW] 알림 처리 실패", exc_info=True)
 
     def _notify(self):
-        """알림은 쓰기 트랜잭션 밖에서 보낸다. 외부 알림은 정확히 한 번을 보장할 수 없다 (최소 한 번, 중복 가능 표시).
+        """알림은 쓰기 트랜잭션 밖에서 보내고, 보낸 뒤에만 짧은 tx 로 notified=1 을 기록한다 (최소 한 번 전송).
 
-        - 보내기 전에 `notify_inflight[event_id]` 를 기록하고, 보낸 뒤 같은 tx 에서 notified=1·inflight 제거.
-        - 이전 작업자가 inflight 로 남긴 이벤트는 보냈는지 알 수 없으므로 '#id 중복 가능' 을 붙여 다시 보낸다.
+        전송 실패는 다음 tick 에 다시 보낸다. 보낸 직후 크래시하면 같은 이벤트가 중복될 수 있다.
         """
         if self.notifier is None:
             return
@@ -1038,28 +1069,19 @@ class Engine:
                 "SELECT id, level, kind, details_json FROM abu_system_events "
                 "WHERE notified=0 AND (level IN ('WARN','URGENT') OR kind='DAILY_REPORT') ORDER BY id LIMIT ?",
                 (NOTIFY_BATCH,))]
-            inflight = dict(Store.get_runtime(db, RT_NOTIFY_INFLIGHT) or {})
         for r in rows:
-            key = str(r["id"])
             text = f"{r['kind']} {r['details_json'] or ''}".strip()
             if r["kind"] == "DAILY_REPORT":
                 text = json.loads(r["details_json"] or "{}").get("text") or text
-            if key in inflight:
-                text = f"[#{key} 중복 가능: 이전 전송 결과 미확인] {text}"
-            with self.store.tx() as db:
-                cur = dict(Store.get_runtime(db, RT_NOTIFY_INFLIGHT) or {})
-                cur[key] = self.clock()
-                Store.set_runtime(db, RT_NOTIFY_INFLIGHT, cur)
             try:
                 sent = self.notifier(r["level"], text)
             except Exception:
                 log.warning("[자동매수 SHADOW] 알림 전송 실패", exc_info=True)
-                sent = False
-            with self.store.tx() as db:
-                cur = dict(Store.get_runtime(db, RT_NOTIFY_INFLIGHT) or {})
-                if sent:
+                continue
+            if not sent:
+                continue
+            try:
+                with self.store.tx() as db:
                     db.execute("UPDATE abu_system_events SET notified=1 WHERE id=? AND notified=0", (r["id"],))
-                    cur.pop(key, None)
-                elif key not in inflight:
-                    cur.pop(key, None)                          # 확실한 실패: 다음 tick 에 그냥 다시 보낸다
-                Store.set_runtime(db, RT_NOTIFY_INFLIGHT, cur)
+            except Exception:
+                log.warning("[자동매수 SHADOW] 알림 발송 표시 실패 (다음 tick 에 다시 보낼 수 있음)", exc_info=True)

@@ -171,15 +171,21 @@ def test_session_reporter_writes_rows_and_one_event(store):
 
 
 def test_engine_notify_sends_daily_report_once(tmp_path):
-    from tests.test_auto_buy_us_engine import Env
+    """마감 트랜잭션 대신 `_catch_up_reports` 가 만든 DAILY_REPORT 를 엔진이 한 번만 보낸다 (INFO 일반 이벤트는 보내지 않는다)."""
+    from tests.test_auto_buy_us_engine import MON, Env, at
     env = Env(tmp_path)
+    env.engine.reporter = report.session_reporter
+    env.plan_monday()
+    env.tick(at(MON, 17, 5))
+    env.tick(at(MON, 17, 10))
     with env.store.tx() as db:
-        Store.event(db, "INFO", "DAILY_REPORT", 1.0, day=DAY, text="보고 본문")
         Store.event(db, "INFO", "OTHER_INFO", 1.0)
     env.engine._notify()
-    env.engine._notify()
-    assert env.notes == [("INFO", "보고 본문")]
+    daily = [t for _, t in env.notes if "일일" in t or "B00" in t]
+    assert len(daily) == 1 and "B00" in daily[0]
     with env.store.read() as db:
+        assert db.execute("SELECT COUNT(*) FROM abu_system_events WHERE kind='DAILY_REPORT'").fetchone()[0] == 1
+        assert db.execute("SELECT notified FROM abu_system_events WHERE kind='DAILY_REPORT'").fetchone()[0] == 1
         assert db.execute("SELECT notified FROM abu_system_events WHERE kind='OTHER_INFO'").fetchone()[0] == 0
 
 
