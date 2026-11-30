@@ -137,8 +137,8 @@ def test_lease_lost_stops_writes(env):
     env.market.set_price("AAA", 100)
     env.market.set_price("BBB", 100)
     def steal(kind, ticker):
-        with env.store.tx() as db:
-            Store.set_runtime(db, "lease", {"owner": "X", "until": env.clock() + 1000})
+        with Store(env.path).tx() as db:              # 다른 작업자 (fence 없는 별도 연결)
+            Store.set_runtime(db, "lease", {"owner": "X", "until": env.clock() + 1000, "token": 999})
     env.market.hook = steal
     n_events = len(env.q("SELECT * FROM abu_system_events"))
     out = env.tick(at(TUE, 9, 31))
@@ -739,8 +739,8 @@ def test_read_access_block_is_warn_and_deduped(env, monkeypatch):
 
 def test_lease_lost_before_finish_skips_finish_writes(env):
     def work(now, clk):
-        with env.store.tx() as db:                  # tick 도중 lease 를 다른 작업자가 가져갔다
-            Store.set_runtime(db, "lease", {"owner": "X", "until": env.clock() + 1000})
+        with Store(env.path).tx() as db:            # tick 도중 lease 를 다른 작업자가 가져갔다 (별도 연결)
+            Store.set_runtime(db, "lease", {"owner": "X", "until": env.clock() + 1000, "token": 999})
         return "OK"
     env.engine._work = work
     out = env.tick(at(MON, 17))

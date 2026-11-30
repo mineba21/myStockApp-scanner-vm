@@ -35,6 +35,7 @@ ERROR_KEY_CHARS = 200
 NOTIFY_BATCH = 20
 RT_ERRORS, RT_CLOSED, RT_EXCHANGES = "consecutive_errors", "closed_day", "exchanges"
 RT_TOKEN, RT_HEARTBEAT, RT_PENDING_DAY = "token_invalid", "heartbeat", "sleeve_pending_day"
+RT_NOTIFY_INFLIGHT = "notify_inflight"
 RT_ERROR_DEDUPE = "error_dedupe"
 
 
@@ -53,6 +54,7 @@ class Engine:
         self._reset()
 
     def _reset(self):
+        self._token = None
         self._market = None
         self._market_failed = False
         self._forced = False
@@ -69,9 +71,19 @@ class Engine:
         clk = market_clock(now, s)
         phase = "REGULAR" if clk.is_open else ("AFTER_CLOSE" if clk.after_close else "CLOSED")
         out = {"status": "OK", "phase": phase, "calls": 0, "actions": {}}
-        if not self.store.acquire_lease(self.owner, now, s.lease_sec):
+        token = self.store.acquire_lease(self.owner, now, s.lease_sec)
+        if not token:
             out["status"] = "LEASE_BUSY"
             return out
+        self._token = token
+        self.store.set_fence(self.owner, token, self.clock)    # 이후 모든 쓰기 tx 가 lease·token 을 확인한다
+        try:
+            return self._tick_owned(now, clk, out)
+        finally:
+            self.store.clear_fence()
+
+    def _tick_owned(self, now, clk, out) -> dict:
+        s = self.settings
         lost = False
         try:
             if s.kill:
@@ -97,12 +109,17 @@ class Engine:
         if not lost:
             try:
                 self._finish()
-            finally:
-                self.store.release_lease(self.owner)
+            except LeaseLost:
+                out["status"] = "LEASE_LOST"          # 마무리 쓰기 도중 lease 상실: 해제도 하지 않는다
+                return out
+            except BaseException:
+                self.store.release_lease(self.owner, token=self._token)
+                raise
+            self.store.release_lease(self.owner, token=self._token)
         return out
 
     def _renew(self):
-        self.store.renew_lease(self.owner, self.clock(), self.settings.lease_sec)
+        self.store.renew_lease(self.owner, self.clock(), self.settings.lease_sec, token=self._token)
 
     def _work(self, now, clk) -> str:
         s = self.settings
@@ -267,6 +284,8 @@ class Engine:
                     with self._guard(db, "carry_over", session_day=d):
                         ids = ledger.carry_over(db, d, now, max_carry_over=s.max_carry_over_sessions)
                         self.actions["carry_over"] += len(ids)
+            except LeaseLost:
+                raise
             except Exception as exc:
                 self._note_error("carry_over_tx", {"session_day": d}, exc)
         if self.reporter is not None and has_sleeves:
@@ -274,6 +293,8 @@ class Engine:
                 with self.store.tx() as db:
                     with self._guard(db, "reporter", session_day=day):
                         self.reporter(db, day, now)
+            except LeaseLost:
+                raise
             except Exception as exc:
                 self._note_error("reporter_tx", {"session_day": day}, exc)
         with self.store.tx() as db:
@@ -293,6 +314,8 @@ class Engine:
         if status is None:
             try:
                 status = capture_day(self.store, self.session_factory, last.day, now, self.settings)
+            except LeaseLost:
+                raise
             except Exception as exc:
                 self._note_error("capture", {"session_day": day}, exc)
                 return
@@ -330,6 +353,8 @@ class Engine:
             try:
                 with self.store.tx() as db:
                     ledger.record_account_snapshot(db, fresh)
+            except LeaseLost:
+                raise
             except Exception as exc:
                 self._note_error("record_account_snapshot", {}, exc)
                 return
@@ -343,6 +368,8 @@ class Engine:
                     ok = True
                 except ValueError:
                     ok = False
+                except LeaseLost:
+                    raise
                 except Exception as exc:
                     self._note_error("init_sleeves", {}, exc)
                     return
@@ -382,6 +409,8 @@ class Engine:
             with self.store.tx() as db:
                 ledger.save_plans(db, all_plans, now, live_block, expires_at=nxt.close_ts)
                 Store.set_runtime(db, RT_EXCHANGES, {t: e for t, e in exchanges.items() if e is not None})
+        except LeaseLost:
+            raise
         except Exception as exc:
             self._note_error("save_plans", {"session_day": pday}, exc)
             return
@@ -651,6 +680,12 @@ class Engine:
         self._notify()
 
     def _notify(self):
+        """알림은 쓰기 트랜잭션 밖에서 보낸다. 외부 알림은 정확히 한 번을 보장할 수 없다 (최소 한 번, 중복 가능 표시).
+
+        - 보내기 전에 fenced tx 로 `notify_inflight[event_id]` 를 기록하고, 보낸 뒤 같은 tx 에서 notified=1·inflight 제거.
+        - lease 를 잃으면(갱신 실패·fenced tx 거부) 즉시 멈춘다. 남은 이벤트는 다음 작업자가 보낸다.
+        - 이전 작업자가 inflight 로 남긴 이벤트는 보냈는지 알 수 없으므로 '#id 중복 가능' 을 붙여 다시 보낸다.
+        """
         if self.notifier is None:
             return
         with self.store.read() as db:
@@ -658,15 +693,29 @@ class Engine:
                 "SELECT id, level, kind, details_json FROM abu_system_events "
                 "WHERE notified=0 AND (level IN ('WARN','URGENT') OR kind='DAILY_REPORT') ORDER BY id LIMIT ?",
                 (NOTIFY_BATCH,))]
+            inflight = dict(Store.get_runtime(db, RT_NOTIFY_INFLIGHT) or {})
         for r in rows:
+            key = str(r["id"])
+            text = f"{r['kind']} {r['details_json'] or ''}".strip()
+            if r["kind"] == "DAILY_REPORT":
+                text = json.loads(r["details_json"] or "{}").get("text") or text
+            if key in inflight:
+                text = f"[#{key} 중복 가능: 이전 전송 결과 미확인] {text}"
+            self._renew()                                       # LeaseLost 면 여기서 멈춘다
+            with self.store.tx() as db:
+                cur = dict(Store.get_runtime(db, RT_NOTIFY_INFLIGHT) or {})
+                cur[key] = self.clock()
+                Store.set_runtime(db, RT_NOTIFY_INFLIGHT, cur)
             try:
-                text = f"{r['kind']} {r['details_json'] or ''}".strip()
-                if r["kind"] == "DAILY_REPORT":
-                    text = json.loads(r["details_json"] or "{}").get("text") or text
                 sent = self.notifier(r["level"], text)
             except Exception:
                 log.warning("[자동매수 SHADOW] 알림 전송 실패", exc_info=True)
-                continue
-            if sent:
-                with self.store.tx() as db:
+                sent = False
+            with self.store.tx() as db:                         # lease 를 잃었으면 LeaseLost (inflight 유지)
+                cur = dict(Store.get_runtime(db, RT_NOTIFY_INFLIGHT) or {})
+                if sent:
                     db.execute("UPDATE abu_system_events SET notified=1 WHERE id=? AND notified=0", (r["id"],))
+                    cur.pop(key, None)
+                elif key not in inflight:
+                    cur.pop(key, None)                          # 확실한 실패: 다음 tick 에 그냥 다시 보낸다
+                Store.set_runtime(db, RT_NOTIFY_INFLIGHT, cur)

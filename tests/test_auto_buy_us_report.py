@@ -176,6 +176,7 @@ def test_engine_notify_sends_daily_report_once(tmp_path):
     with env.store.tx() as db:
         Store.event(db, "INFO", "DAILY_REPORT", 1.0, day=DAY, text="보고 본문")
         Store.event(db, "INFO", "OTHER_INFO", 1.0)
+    env.engine._token = env.store.acquire_lease("A", env.clock(), 90)   # 알림 표시는 lease 소유자만 쓴다
     env.engine._notify()
     env.engine._notify()
     assert env.notes == [("INFO", "보고 본문")]
