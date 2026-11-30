@@ -1,4 +1,4 @@
-"""auto_buy_us 저널 스키마 abu0001 과 전용 Migration. 네트워크·운영 DB 없음."""
+"""auto_buy_us 저널 스키마(현재 abu0002)와 전용 Migration. 네트워크·운영 DB 없음."""
 import glob
 import os
 import sqlite3
@@ -28,7 +28,7 @@ def conn(p):
 
 
 def test_constants():
-    assert (EXPECTED_SCHEMA_VERSION, VERSION_TABLE, OWNED_PREFIX) == ("abu0001", "abu_alembic_version", "abu_")
+    assert (EXPECTED_SCHEMA_VERSION, VERSION_TABLE, OWNED_PREFIX) == ("abu0002", "abu_alembic_version", "abu_")
 
 
 def test_status_missing_file_does_not_create(tmp_path):
@@ -40,13 +40,13 @@ def test_status_missing_file_does_not_create(tmp_path):
 
 def test_upgrade_creates_expected_tables(tmp_path):
     p = str(tmp_path / "j.sqlite")
-    assert upgrade_journal(p, allow_create=True) == "abu0001"
+    assert upgrade_journal(p, allow_create=True) == "abu0002"
     st = schema_status(p)
-    assert st["schema_ready"] and st["schema_version"] == "abu0001" and st["schema_error"] is None
+    assert st["schema_ready"] and st["schema_version"] == "abu0002" and st["schema_error"] is None
     db = sqlite3.connect(p)
     names = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     assert TABLES <= names and VERSION_TABLE in names
-    assert structure_diff(db) == []
+    assert structure_diff(db, version=EXPECTED_SCHEMA_VERSION) == []
     db.close()
 
 
@@ -56,7 +56,7 @@ def test_upgrade_requires_allow_create(tmp_path):
 
 
 def test_upgrade_rerun_idempotent(jp):
-    assert upgrade_journal(jp) == "abu0001"
+    assert upgrade_journal(jp) == "abu0002"
 
 
 def test_status_detects_tampered_structure(jp):
@@ -90,7 +90,8 @@ def test_immutable_tables_reject_update_delete(jp, table):
                " strategy_version, created_at) VALUES('B00','2026-11-30',1,'AAPL','NA','PLANNED','[]','RT1',1.0)")
     oid = order(db, "PLANNED")
     db.execute("INSERT INTO abu_order_events VALUES(?,1,NULL,'PLANNED',1.0,'{}')", (oid,))
-    db.execute("INSERT INTO abu_fills VALUES(?,1,1,'10',1.0,NULL,'CUR_V1','x')", (oid,))
+    db.execute("INSERT INTO abu_fills(order_id, cum_qty, qty, price, at, quote_id, model, basis) "
+               "VALUES(?,1,1,'10',1.0,NULL,'CUR_V1','x')", (oid,))
     db.execute("INSERT INTO abu_quotes(ticker, exchange, requested_at, received_at, valid) VALUES('AAPL','NA',1,1,1)")
     db.execute("INSERT INTO abu_daily_perf VALUES('B00','2026-11-27','1','1','0',0,0,0,'COMPLETE',1.0)")
     db.execute("INSERT INTO abu_system_events(at, level, kind) VALUES(1.0,'INFO','k')")
@@ -167,7 +168,8 @@ def test_one_live_position_per_strategy_ticker(jp):
 def test_foreign_keys(jp):
     db = conn(jp)
     with pytest.raises(sqlite3.IntegrityError):
-        db.execute("INSERT INTO abu_fills VALUES(99,1,1,'10',1.0,NULL,'m','b')")
+        db.execute("INSERT INTO abu_fills(order_id, cum_qty, qty, price, at, quote_id, model, basis) "
+                   "VALUES(99,1,1,'10',1.0,NULL,'m','b')")
 
 
 def test_runtime_store_never_runs_ddl():
@@ -254,7 +256,7 @@ def test_migrate_script_create_then_backup_on_rerun(tmp_path):
 def test_migrate_script_verify_failure_exit4(tmp_path, monkeypatch):
     import scripts.auto_buy_us_journal_migrate as m
     real = m.expected_objects
-    monkeypatch.setattr(m, "expected_objects", lambda: {**real(), "abu_ghost": ("table", "x")})
+    monkeypatch.setattr(m, "expected_objects", lambda version="abu0001": {**real(version), "abu_ghost": ("table", "x")})
     p = str(tmp_path / "n.sqlite")
     assert run_script("--journal", p, "--backup-dir", str(tmp_path / "bk"), "--allow-create") == 4
 

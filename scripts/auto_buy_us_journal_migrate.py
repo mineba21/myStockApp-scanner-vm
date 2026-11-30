@@ -8,7 +8,7 @@
 기존 데이터 보존·신규 객체 확인. 앱을 멈춘 상태에서 실행한다. 실패해도 백업으로 자동 복원하지 않는다.
 보고서에는 테이블 이름·건수·해시·스키마만 남기고 행 내용은 남기지 않는다.
 
-종료 코드: 0 성공 · 2 사전 점검 실패(대상 거부·백업 실패 포함) · 3 Migration 실패(롤백) · 4 사후 검증 실패
+종료 코드: 0 성공 · 2 사전 점검 실패(대상 거부·abu0002 비호환 상태·백업 실패 포함) · 3 Migration 실패(롤백) · 4 사후 검증 실패
 """
 from __future__ import annotations
 
@@ -22,8 +22,10 @@ import time
 from pathlib import Path
 
 from scripts.auto_stop_journal_backup import backup
-from trading.auto_buy_us.schema import (EXPECTED_SCHEMA_VERSION, VERSION_TABLE, expected_objects, schema_status,
-                                        structure_diff, target_problem, upgrade_journal)
+from trading.auto_buy_us.journal_migrations.ddl_v2 import REBUILT
+from trading.auto_buy_us.schema import (EXPECTED_SCHEMA_VERSION, VERSION_TABLE, expected_objects,
+                                        preservation_digest, schema_status, structure_diff, target_problem,
+                                        upgrade_journal, v2_incompatibilities)
 
 
 class Abort(Exception):
@@ -84,6 +86,23 @@ def run(journal, backup_dir, *, allow_create=False, check=False, report_dir=None
             # 기존 불일치는 자동 수정하지 않는다 (원본 그대로 두고 중단). 표본은 (테이블, rowid, 부모, fk 번호)만.
             raise Abort(2, f"기존 저널 외래키 위반 {pre['foreign_key_violations']}건 "
                            f"(예: {pre['foreign_key_sample'][:5]}). 수동 조사 전 Migration 하지 않습니다.")
+        if pre["version"] != [EXPECTED_SCHEMA_VERSION]:
+            db = _ro(journal)
+            try:
+                reasons = v2_incompatibilities(db)
+                pre["digest"] = preservation_digest(db)
+            finally:
+                db.close()
+            if reasons:
+                rep["v2_incompatibilities"] = reasons
+                raise Abort(2, f"[{','.join(reasons)}] abu0002 와 호환되지 않는 미종료 상태가 있습니다. 원인을 해소한 뒤 "
+                               "다시 실행하세요 (모드 OFF, 장 마감 처리 완료 후).")
+        else:
+            db = _ro(journal)
+            try:
+                pre["digest"] = preservation_digest(db)
+            finally:
+                db.close()
     if check:
         rep["result"] = "CHECK_ONLY"
         return rep
@@ -127,22 +146,30 @@ def _verify(journal, pre, rep) -> list:
         problems.append(f"무결성 {post['integrity']}")
     after_sql = {o["name"]: o["sql"] for o in post["objects"]}
     if pre:
+        db = _ro(journal)
+        try:
+            if preservation_digest(db) != pre["digest"]:
+                problems.append("원장 보존 해시(abu_orders·abu_fills·abu_positions·abu_sleeves·abu_daily_perf·"
+                                "abu_order_events)가 이관 전후 다릅니다")
+        finally:
+            db.close()
+        skip = {"abu_orders", "abu_fills", "abu_runtime", VERSION_TABLE}   # 재작성·열 추가·키 정리·버전 갱신
         for t, v in pre["tables"].items():
-            if post["tables"].get(t) != v:
+            if t not in skip and post["tables"].get(t) != v:
                 problems.append(f"기존 테이블 {t} 데이터 변경 {v} → {post['tables'].get(t)}")
         before_sql = {o["name"]: o["sql"] for o in pre["objects"]}
         for name, sql in before_sql.items():
-            if after_sql.get(name) != sql:
+            if name not in REBUILT and after_sql.get(name) != sql:
                 problems.append(f"기존 객체 정의 변경: {name}")
         rep["added_objects"] = sorted(set(after_sql) - set(before_sql))
     else:
         rep["added_objects"] = sorted(after_sql)
-    missing = sorted(set(expected_objects()) - set(after_sql))
+    missing = sorted(set(expected_objects(EXPECTED_SCHEMA_VERSION)) - set(after_sql))
     if missing:
         problems.append(f"신규 객체 없음: {missing}")
     db = _ro(journal)
     try:
-        diff = structure_diff(db)
+        diff = structure_diff(db, version=EXPECTED_SCHEMA_VERSION)
         if diff:
             problems.append(f"구조 차이: {diff}")
     finally:

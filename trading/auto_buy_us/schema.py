@@ -8,12 +8,14 @@
 from __future__ import annotations
 
 import os
+import hashlib
+import json
 import re
 import sqlite3
 from functools import lru_cache
 from pathlib import Path
 
-EXPECTED_SCHEMA_VERSION = "abu0001"
+EXPECTED_SCHEMA_VERSION = "abu0002"
 VERSION_TABLE = "abu_alembic_version"
 MIGRATIONS_DIR = Path(__file__).with_name("journal_migrations")
 OWNED_PREFIX = "abu_"
@@ -26,13 +28,23 @@ def _norm(sql: str) -> str:
     return re.sub(r"\s+", " ", sql or "").strip()
 
 
-@lru_cache(maxsize=1)
-def expected_objects() -> dict:
-    """v1 DDL 을 메모리 DB 에 적용해 얻은 {이름: (종류, 정규화 SQL)}. 저널 파일에는 아무것도 쓰지 않는다."""
+PRESERVED_TABLES = ("abu_orders", "abu_fills", "abu_positions", "abu_sleeves", "abu_daily_perf", "abu_order_events")
+
+
+@lru_cache(maxsize=None)
+def expected_objects(version: str = "abu0001") -> dict:
+    """버전별 기대 구조 {이름: (종류, 정규화 SQL)}. 메모리 DB 에 DDL_V1, ``abu0002`` 면 DDL_V2 까지 차례로 적용해 얻는다.
+
+    ``ALTER TABLE … RENAME`` 뒤 SQLite 가 표 이름을 따옴표로 감싸 저장하므로 손으로 쓴 SQL 과 비교하지 않는다.
+    기본값은 v1 이다 (abu0001 리비전 호환). 저널 파일에는 아무것도 쓰지 않는다.
+    """
     from trading.auto_buy_us.journal_migrations.ddl_v1 import DDL_V1
+    from trading.auto_buy_us.journal_migrations.ddl_v2 import DDL_V2
+    if version not in ("abu0001", "abu0002"):
+        raise ValueError(f"알 수 없는 스키마 버전: {version}")
     db = sqlite3.connect(":memory:")
     try:
-        for stmt in DDL_V1:
+        for stmt in DDL_V1 + (DDL_V2 if version == "abu0002" else ()):
             db.execute(stmt)
         return {name: (kind, _norm(sql)) for kind, name, sql in db.execute(_OWNED_SQL)}
     finally:
@@ -44,13 +56,54 @@ def owned_objects(db) -> dict:
     return {name: (kind, _norm(sql)) for kind, name, sql in db.execute(_OWNED_SQL) if name != VERSION_TABLE}
 
 
-def structure_diff(db) -> list[str]:
-    """기대 v1 구조와의 차이 (빈 목록 = 정확히 일치)."""
-    have, want = owned_objects(db), expected_objects()
+def structure_diff(db, version: str = "abu0001") -> list[str]:
+    """기대 구조와의 차이 (빈 목록 = 정확히 일치). 기본값은 v1 (abu0001 리비전 호환)."""
+    have, want = owned_objects(db), expected_objects(version)
     diff = [f"없음: {n}" for n in sorted(set(want) - set(have))]
     diff += [f"예상 밖 객체: {n}" for n in sorted(set(have) - set(want))]
     diff += [f"정의 다름: {n}" for n in sorted(set(want) & set(have)) if have[n] != want[n]]
     return diff
+
+
+@lru_cache(maxsize=1)
+def _v1_columns() -> dict:
+    """보존 대상 표의 v1 열 목록 (메모리 v1 DB 의 PRAGMA table_info 순서)."""
+    from trading.auto_buy_us.journal_migrations.ddl_v1 import DDL_V1
+    db = sqlite3.connect(":memory:")
+    try:
+        for stmt in DDL_V1:
+            db.execute(stmt)
+        return {t: tuple(r[1] for r in db.execute(f"PRAGMA table_info({t})")) for t in PRESERVED_TABLES}
+    finally:
+        db.close()
+
+
+def preservation_digest(db) -> dict:
+    """보존 대상 표별 (행 수, SHA-256). v1 열만, rowid 순. 표가 없으면 빼고 돌려준다."""
+    have = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    out = {}
+    for table, cols in _v1_columns().items():
+        if table not in have:
+            continue
+        h, n = hashlib.sha256(), 0
+        for row in db.execute(f'SELECT {", ".join(cols)} FROM {table} ORDER BY rowid'):
+            h.update(json.dumps(row, default=str).encode())
+            n += 1
+        out[table] = (n, h.hexdigest())
+    return out
+
+
+def abu_foreign_key_violations(db) -> list:
+    return [tuple(r) for r in db.execute("PRAGMA foreign_key_check") if str(r[0]).startswith("abu_")]
+
+
+def v2_incompatibilities(db) -> list[str]:
+    """abu0002 로 올릴 수 없게 만드는 사유 코드 목록. abu_ 표가 없으면 빈 목록."""
+    from trading.auto_buy_us.journal_migrations.ddl_v2 import GUARDS
+    have = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    if not {"abu_orders", "abu_positions", "abu_runtime"} <= have:
+        return []
+    return [code for code, sql in GUARDS if db.execute(sql).fetchone()[0] > 0]
 
 
 def _ro_connect(path: str):
@@ -79,16 +132,16 @@ def schema_status(path: str | None) -> dict:
         if VERSION_TABLE in names:
             rows = [r[0] for r in db.execute(f"SELECT version_num FROM {VERSION_TABLE}")]
             st["schema_version"] = rows[0] if len(rows) == 1 else (",".join(rows) or None)
-        diff = structure_diff(db)
+        diff = structure_diff(db, version=EXPECTED_SCHEMA_VERSION)
         if st["schema_version"] == EXPECTED_SCHEMA_VERSION and not diff:
             st["schema_ready"], st["migration_required"] = True, False
-        elif st["schema_version"] is None and len(diff) == len(expected_objects()):
+        elif st["schema_version"] is None and len(diff) == len(expected_objects(EXPECTED_SCHEMA_VERSION)):
             st["schema_error"] = "자동매수 스키마가 없습니다 (Migration 필요)."
         elif st["schema_version"] != EXPECTED_SCHEMA_VERSION:
             st["schema_error"] = (f"스키마 버전 {st['schema_version']} ≠ 기대 {EXPECTED_SCHEMA_VERSION} "
                                   "(Migration 필요).")
         else:
-            st["schema_error"] = "스키마 구조가 v1 과 다릅니다: " + "; ".join(diff)
+            st["schema_error"] = "스키마 구조가 기대(v2)와 다릅니다: " + "; ".join(diff)
     except sqlite3.Error as exc:
         st["schema_error"] = f"스키마를 확인하지 못했습니다: {exc}"
         st["schema_ready"], st["migration_required"] = False, True
@@ -147,8 +200,36 @@ def secure_files(path: str) -> None:
             os.chmod(p, FILE_MODE)
 
 
-def upgrade_journal(path: str, *, allow_create: bool = False) -> str:
-    """저널 전용 Alembic upgrade head. 배포 스크립트·테스트에서만 부른다 (런타임 자동 실행 금지)."""
+def _preflight_existing(path: str) -> None:
+    """이미 있는 저널을 Alembic 전에 검사한다 (직접 호출해도 배포 스크립트와 같은 검사). 실패하면 ValueError."""
+    db = _ro_connect(path)
+    try:
+        integrity = db.execute("PRAGMA integrity_check").fetchone()[0]
+        if integrity != "ok":
+            raise ValueError(f"저널 무결성 검사 실패: {integrity}")
+        fk = abu_foreign_key_violations(db)
+        if fk:
+            raise ValueError(f"abu_ 테이블 외래키 위반 {len(fk)}건 (예: {fk[:3]}). 수동 조사 전 Migration 하지 않습니다.")
+        names = {r[0] for r in db.execute("SELECT name FROM sqlite_master")}
+        version = None
+        if VERSION_TABLE in names:
+            version = [r[0] for r in db.execute(f"SELECT version_num FROM {VERSION_TABLE}")]
+        if version != ["abu0002"]:
+            reasons = v2_incompatibilities(db)
+            if reasons:
+                raise ValueError(f"[{','.join(reasons)}] abu0002 와 호환되지 않는 미종료 상태가 있어 Migration 을 거부합니다 "
+                                 "(원인을 해소한 뒤 다시 실행).")
+    except sqlite3.Error as exc:
+        raise ValueError(f"저널을 검사하지 못했습니다: {exc}") from exc
+    finally:
+        db.close()
+
+
+def upgrade_journal(path: str, *, allow_create: bool = False, revision: str = "head") -> str:
+    """저널 전용 Alembic upgrade. 배포 스크립트·테스트에서만 부른다 (런타임 자동 실행 금지).
+
+    ``revision`` 은 테스트에서 abu0001 저널을 만들 때만 쓴다 (기본 head).
+    """
     from alembic import command
     from alembic.config import Config
 
@@ -158,6 +239,8 @@ def upgrade_journal(path: str, *, allow_create: bool = False) -> str:
         raise ValueError(problem)
     if not os.path.isfile(path) and not allow_create:
         raise FileNotFoundError(f"자동매수 저널이 없습니다: {path} (새로 만들려면 --allow-create)")
+    if os.path.isfile(path):
+        _preflight_existing(path)
     cfg = Config()
     cfg.set_main_option("script_location", str(MIGRATIONS_DIR))
     cfg.attributes["journal_path"] = path
@@ -169,7 +252,7 @@ def upgrade_journal(path: str, *, allow_create: bool = False) -> str:
         created = True
     old_umask = os.umask(0o077)            # SQLite 보조 파일(-journal/-wal/-shm)도 소유자 전용
     try:
-        command.upgrade(cfg, "head")
+        command.upgrade(cfg, revision)
     except BaseException:
         if created and os.path.getsize(path) == 0:
             os.unlink(path)                # 이번에 만든 빈 파일은 남기지 않는다
@@ -177,6 +260,12 @@ def upgrade_journal(path: str, *, allow_create: bool = False) -> str:
     finally:
         os.umask(old_umask)
     secure_files(path)
+    if revision != "head":
+        db = _ro_connect(path)
+        try:
+            return db.execute(f"SELECT version_num FROM {VERSION_TABLE}").fetchone()[0]
+        finally:
+            db.close()
     st = schema_status(path)
     if not st["schema_ready"]:
         raise RuntimeError(f"Migration 후 스키마 검증 실패: {st['schema_error']}")

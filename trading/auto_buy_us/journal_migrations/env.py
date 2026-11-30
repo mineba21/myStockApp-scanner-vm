@@ -26,7 +26,9 @@ def _begin(conn):
 
 
 with engine.connect() as connection:
-    connection.exec_driver_sql("PRAGMA foreign_keys=ON")
+    # abu_orders 재작성(abu0002)은 foreign_keys=OFF 연결에서만 커밋된다. 이 연결에서만 끄고, 각 리비전이 커밋 전에
+    # foreign_key_check·integrity_check 를 직접 수행한다. 런타임(Store.connect)은 늘 ON 이다.
+    connection.exec_driver_sql("PRAGMA foreign_keys=OFF")
     context.configure(connection=connection, target_metadata=None, version_table=VERSION_TABLE,
                       transactional_ddl=True, transaction_per_migration=False)
     with context.begin_transaction():
