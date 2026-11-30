@@ -15,6 +15,7 @@ import requests
 
 from trading.auto_buy_us.limiter import BudgetExhausted, CallBudget, RateLimited, ThrottledSession
 from trading.auto_buy_us.settings import ACCOUNT_PROFILE
+from trading.auto_buy_us.store import LeaseLost
 from trading.auto_stop.brokers import BalanceUnavailable, LiveStopSellBroker
 from trading.auto_stop.quotes import QuoteUnavailable, validate
 from trading.auto_stop.us_calendar import market_clock
@@ -72,7 +73,7 @@ def _budget_cause(exc: BaseException) -> BaseException | None:
     seen = set()
     while exc is not None and id(exc) not in seen:
         seen.add(id(exc))
-        if isinstance(exc, (RateLimited, BudgetExhausted)):
+        if isinstance(exc, (RateLimited, BudgetExhausted, LeaseLost)):
             return exc
         exc = exc.__cause__ or exc.__context__
     return None

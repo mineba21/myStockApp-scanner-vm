@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any
 
 LEVELS = ("INFO", "WARN", "URGENT")
-API_OUTCOMES = ("ok", "err", "http_429", "timeout", "budget_skip")
+API_OUTCOMES = ("sent", "ok", "err", "http_429", "timeout", "budget_skip")   # sent=실제 전송, budget_skip=미전송
 _LEASE_KEY = "lease"
 _LEASE_SEQ_KEY = "lease_seq"
 

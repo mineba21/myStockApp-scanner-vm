@@ -125,7 +125,7 @@ def test_429_stops_and_cools_down(fake):
                                     (200, orderbook("AAPL", "ND", "100", MON_1002))]})
     with pytest.raises(RateLimited):
         rig.session.post("https://api.kiwoom.com/x", headers={"api-id": "usa20101"}, json={})
-    assert rig.budget.drain_stats() == {("usa20101", "http_429"): 1}
+    assert rig.budget.drain_stats() == {("usa20101", "sent"): 1, ("usa20101", "http_429"): 1}
     hit = rig.clock()
     rig.clock.set(hit + 59)
     with pytest.raises(BudgetExhausted):
@@ -152,7 +152,7 @@ def test_timeout_counted_and_quote_invalid(fake):
     rig = fake(script={"usa20101": "TIMEOUT"})
     ev = rig.market.quote("AAPL", "ND")
     assert ev.valid is False and ev.price is None and ev.invalid_reason
-    assert rig.budget.drain_stats() == {("usa20101", "timeout"): 1}
+    assert rig.budget.drain_stats() == {("usa20101", "sent"): 1, ("usa20101", "timeout"): 1}
 
 
 def test_ok_and_err_outcomes(fake):
@@ -160,7 +160,7 @@ def test_ok_and_err_outcomes(fake):
                                     (500, {"return_code": -1})]})
     rig.market.quote("AAPL", "ND")
     rig.market.quote("AAPL", "ND")
-    assert rig.budget.drain_stats() == {("usa20101", "ok"): 1, ("usa20101", "err"): 1}
+    assert rig.budget.drain_stats() == {("usa20101", "sent"): 2, ("usa20101", "ok"): 1, ("usa20101", "err"): 1}
 
 
 def test_oauth_call_is_budgeted(fake):

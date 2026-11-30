@@ -27,7 +27,7 @@ _SCHEMA_NOTICES: dict = {}
 def _budget(settings) -> CallBudget:
     global _BUDGET
     if _BUDGET is None:
-        _BUDGET = CallBudget(settings)
+        _BUDGET = CallBudget(settings, require_state=True)   # 저널 영속 상태 없이는 보내지 않는다
     return _BUDGET
 
 

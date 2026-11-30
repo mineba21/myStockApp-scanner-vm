@@ -349,3 +349,132 @@ def test_p1_open_deadline_on_early_close_and_dst_days(env, signal_day, trade_day
     env.tick(at(td, 9, 59, 59))
     buys = env.orders(side="BUY", ticker="AAA")
     assert buys and {o["state"] for o in buys} == {"NOT_STARTED"}
+
+
+# ── P1-4: SHADOW 자체 호출 제한을 실제 전송 단위로 ─────────────────────
+
+from tests.auto_buy_us_fakes import FakeClock, FakeKiwoomAdapter, kst_ts, orderbook  # noqa: E402
+
+
+def _settings():
+    from trading.auto_buy_us.settings import Settings
+    return Settings(mode="SHADOW", mode_block=None, journal_path="", kill=False)
+
+
+def _journal_budget(env, clock, owner="A"):
+    """저널 영속 상태를 붙인 CallBudget (엔진 tick 과 같은 방식: lease 를 쥔 Store)."""
+    from trading.auto_buy_us.limiter import CallBudget, JournalBudgetState
+    store = Store(env.path, clock=clock)
+    tok = store.acquire_lease(owner, clock(), 3600)
+    store.set_fence(owner, tok, clock)
+    budget = CallBudget(_settings(), clock=clock, sleep=clock.sleep, require_state=True)
+    budget.attach_state(JournalBudgetState(store, clock))
+    budget.start_tick()
+    return budget, store
+
+
+def test_p1_peak_boundary_rechecked_after_spacing_wait():
+    """08:59:59 호출 뒤 간격 대기(1초)를 마치면 09:00:00 이다 → 보내지 않는다."""
+    from trading.auto_buy_us.limiter import BudgetExhausted, CallBudget
+    clock = FakeClock(kst_ts(2026, 11, 24, 8, 59, 59))
+    budget = CallBudget(_settings(), clock=clock, sleep=clock.sleep)
+    budget.start_tick()
+    budget.acquire("usa20101")
+    clock.advance(0.5)                                  # 08:59:59.5 → 0.5초 대기 후 09:00:00.0
+    with pytest.raises(BudgetExhausted):
+        budget.acquire("usa20101")
+    assert budget.calls_this_tick == 1
+
+
+def test_p1_429_cooldown_survives_new_budget_and_process(env):
+    from trading.auto_buy_us.limiter import BudgetExhausted, RateLimited
+    clock = FakeClock(at(TUE, 10, 2))
+    b1, s1 = _journal_budget(env, clock, "A")
+    b1.acquire("usa20101")
+    with pytest.raises(RateLimited):
+        b1.on_response("usa20101", 429)
+    s1.release_lease("A")
+    clock.advance(5)
+    b2, _ = _journal_budget(env, clock, "B")            # 새 프로세스: 새 CallBudget·새 lease
+    with pytest.raises(BudgetExhausted):
+        b2.acquire("ust21110")
+    clock.advance(60)
+    b2.acquire("ust21110")                              # 쿨다운 뒤 허용
+
+
+def test_p1_spacing_holds_across_workers(env):
+    clock = FakeClock(at(TUE, 10, 2))
+    b1, s1 = _journal_budget(env, clock, "A")
+    b1.acquire("usa20101")
+    s1.release_lease("A")
+    clock.advance(0.2)
+    b2, _ = _journal_budget(env, clock, "B")
+    b2.acquire("usa20101")
+    assert clock.slept and abs(sum(clock.slept) - 0.8) < 1e-6   # 다른 작업자의 직전 전송 기준 1초 간격
+
+
+def test_p1_unreadable_persistent_state_holds_sending(env):
+    from trading.auto_buy_us.limiter import BudgetExhausted, CallBudget, JournalBudgetState
+    clock = FakeClock(at(TUE, 10, 2))
+    budget = CallBudget(_settings(), clock=clock, sleep=clock.sleep, require_state=True)
+    budget.start_tick()
+    with pytest.raises(BudgetExhausted):                # 상태가 붙지 않았다
+        budget.acquire("usa20101")
+    budget.attach_state(JournalBudgetState(Store(env.path + ".missing", clock=clock), clock))
+    with pytest.raises(BudgetExhausted):                # 저널을 읽을 수 없다
+        budget.acquire("usa20101")
+    assert ("usa20101", "sent") not in budget.drain_stats()
+
+
+class _RedirectAdapter(FakeKiwoomAdapter):
+    """첫 응답이 302 (Location: 같은 호스트)."""
+
+    def send(self, request, **kwargs):
+        resp = super().send(request, **kwargs)
+        if len(self.calls) == 1:
+            resp.status_code = 302
+            resp.headers["Location"] = "https://api.kiwoom.com/api/dostk/elsewhere"
+        return resp
+
+
+def test_p1_redirect_is_not_followed_and_counted_once():
+    from trading.auto_buy_us.limiter import CallBudget, ThrottledSession
+    clock = FakeClock(kst_ts(2026, 11, 24, 11, 0))
+    budget = CallBudget(_settings(), clock=clock, sleep=clock.sleep)
+    budget.start_tick()
+    session = ThrottledSession(budget)
+    fake = _RedirectAdapter(clock, {"usa20101": (200, orderbook("AAPL", "ND", "1", clock()))}).mount(session)
+    import requests
+    with pytest.raises(requests.HTTPError):             # 리다이렉트 응답은 따라가지도, 정상 데이터로 쓰지도 않는다
+        session.post("https://api.kiwoom.com/api/dostk/x", headers={"api-id": "usa20101"}, json={})
+    assert fake.count() == 1                            # 리다이렉트 후속 전송 없음
+    stats = budget.drain_stats()
+    assert stats[("usa20101", "sent")] == 1 and stats[("usa20101", "err")] == 1 and budget.calls_this_tick == 1
+
+
+def test_p1_skipped_call_is_not_recorded_as_sent():
+    from trading.auto_buy_us.limiter import BudgetExhausted, CallBudget, ThrottledSession
+    clock = FakeClock(kst_ts(2026, 11, 24, 9, 30))
+    budget = CallBudget(_settings(), clock=clock, sleep=clock.sleep)
+    session = ThrottledSession(budget)
+    FakeKiwoomAdapter(clock, {}).mount(session)
+    with pytest.raises(BudgetExhausted):
+        session.post("https://api.kiwoom.com/x", headers={"api-id": "usa20101"}, json={})
+    assert budget.drain_stats() == {("usa20101", "budget_skip"): 1}
+
+
+def test_p1_session_has_no_hidden_retries():
+    from trading.auto_buy_us.limiter import CallBudget, ThrottledSession
+    session = ThrottledSession(CallBudget(_settings()))
+    for prefix in ("https://", "http://"):
+        retries = session.get_adapter(prefix + "api.kiwoom.com").max_retries
+        assert retries.total == 0 and not retries.redirect
+
+
+def test_p1_engine_persists_cooldown_after_429(env):
+    env.plan_monday(("AAA",))
+    env.market.set_price("AAA", 100)
+    env.market.rate_limited.add("AAA")
+    env.tick(at(TUE, 9, 31))
+    with env.store.read() as db:
+        assert (Store.get_runtime(db, "api_budget") or {}).get("cooldown_until", 0) > at(TUE, 9, 31)

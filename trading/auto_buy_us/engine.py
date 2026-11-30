@@ -19,7 +19,7 @@ from trading.auto_buy_us import ledger, strategy
 from trading.auto_buy_us.decision import confirm_stop, exit_limit, open_check, plan_entries, stop_check
 from trading.auto_buy_us.executor import ShadowExecutor
 from trading.auto_buy_us.fill_model import has_gap
-from trading.auto_buy_us.limiter import BudgetExhausted, CallBudget, RateLimited
+from trading.auto_buy_us.limiter import BudgetExhausted, CallBudget, JournalBudgetState, RateLimited
 from trading.auto_buy_us.market import AFTER_CLOSE, AccountSnapshot, ReadBlocked, close_guard
 from trading.auto_buy_us.settings import STRATEGIES
 from trading.auto_buy_us.signals import capture_day
@@ -78,9 +78,11 @@ class Engine:
             return out
         self._token = token
         self.store.set_fence(self.owner, token, self.clock)    # 이후 모든 쓰기 tx 가 lease·token 을 확인한다
+        self.budget.attach_state(JournalBudgetState(self.store, self.clock))   # 호출 제한 영속 상태 (lease 안에서만)
         try:
             return self._tick_owned(now, clk, out)
         finally:
+            self.budget.attach_state(None)
             self.store.clear_fence()
 
     def _tick_owned(self, now, clk, out) -> dict:
