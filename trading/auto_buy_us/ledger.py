@@ -1,4 +1,4 @@
-"""자동매수 SHADOW 원장: 주문·체결·포지션·슬리브·가상 손절의 원자적 도메인 트랜잭션.
+"""자동매수 SHADOW 원장: 주문·체결·포지션·슬리브·가상 손절(즉시 STOP_EXIT)의 원자적 도메인 트랜잭션.
 
 모든 함수는 호출 측이 연 Store.tx() 연결(db)을 받고 스스로 커밋하지 않는다.
 상태 전이는 UPDATE … WHERE id=? AND state=? 이며 0행이면 StaleState (호출 측 tx 전체 롤백).
@@ -433,59 +433,12 @@ def confirm_cancel_and_replace(db, order_id: int, now: float, *, replacement: Re
         session_day=o["session_day"], expires_at=o["expires_at"], broker_ref=replacement.broker_ref)
 
 
-# ── 가상 손절 매도 ───────────────────────────────────────────
-def _new_sell(db, pos, kind: str, q_id, limit: Decimal, quote_as_of: float, session_day, now: float) -> int:
-    return _insert_order(
-        db, now, strategy=pos["strategy"], side="SELL", kind=kind, position_id=pos["id"], ticker=pos["ticker"],
-        exchange=pos["exchange"], qty=pos["qty"], limit_price=str(limit), state="WORKING", executor="SHADOW",
-        fill_model=FILL_MODEL, created_quote_id=q_id, created_quote_as_of=quote_as_of, session_day=session_day)
-
-
+# ── 가상 손절 (즉시 STOP_EXIT) ────────────────────────────────
 def _position(db, position_id: int):
     pos = db.execute("SELECT * FROM abu_positions WHERE id=?", (position_id,)).fetchone()
     if pos is None:
         raise StaleState(f"position {position_id} 가 없습니다.")
     return pos
-
-
-def trigger_stop(db, position_id: int, q_id: int, limit: Decimal, quote_as_of: float, kind: str, now: float,
-                 *, session_day: str) -> int:
-    if kind not in ("ORIGINAL", "CARRY_OVER"):
-        raise ValueError(f"kind 는 ORIGINAL/CARRY_OVER 여야 합니다: {kind!r}")
-    pos = _position(db, position_id)
-    if kind == "ORIGINAL":
-        _position_move(db, position_id, ("OPEN",), "EXITING")
-    else:
-        if pos["state"] != "EXITING":
-            raise StaleState(f"position {position_id}: EXITING 이 아닙니다.")
-        if db.execute("SELECT 1 FROM abu_orders WHERE position_id=? AND side='SELL' AND state IN ('PLANNED','WORKING')",
-                      (position_id,)).fetchone():
-            raise StaleState(f"position {position_id}: 진행 중인 매도 주문이 있습니다.")
-    return _new_sell(db, pos, kind, q_id, limit, quote_as_of, session_day, now)
-
-
-def defer_stop(db, position_id: int, now: float) -> None:
-    """마감 컷오프 뒤 손절 조건: 가상 매도 없이 EXITING 으로 두고 다음 세션 첫 시세에서 CARRY_OVER 매도를 낸다."""
-    pos = _position(db, position_id)
-    _position_move(db, position_id, ("OPEN",), "EXITING")
-    Store.event(db, "INFO", "STOP_AFTER_CUTOFF", now, position_id=position_id, ticker=pos["ticker"],
-                strategy=pos["strategy"])
-
-
-def record_sell_fill(db, order_id: int, price: Decimal, q_id: int, now: float) -> None:
-    o = _order(db, order_id, "SELL", "WORKING")
-    pos = _position(db, o["position_id"])
-    qty = o["qty"]
-    sl = _sleeve_cash(db, o["strategy"])
-    proceeds = _cents(qty * _per_unit(unit_proceeds, price))
-    cost = _cents(qty * _per_unit(unit_cost, Decimal(pos["entry_price"])))
-    _move(db, order_id, "WORKING", "FILLED", now, None, {"price": str(price), "quote_id": q_id})
-    db.execute("INSERT INTO abu_fills(order_id,cum_qty,qty,price,at,quote_id,model,basis) VALUES(?,?,?,?,?,?,?,?)",
-               (order_id, qty, qty, str(price), now, q_id, FILL_MODEL, "CUR_V1:price>=limit"))
-    _position_move(db, o["position_id"], ("EXITING",), "CLOSED",
-                   {"exit_reason": "STOP", "exit_price": str(price), "closed_at": now})
-    _sleeve_set(db, o["strategy"], Decimal(sl["cash"]) + proceeds,
-                Decimal(sl["realized_pnl"]) + proceeds - cost, sl)
 
 
 def lot_cost(db, position) -> Decimal:
@@ -536,38 +489,9 @@ def stop_exit(db, position_id: int, ref_price: Decimal, q_id: int | None, now: f
     return sid
 
 
-def reprice_sell(db, order_id: int, limit: Decimal, q_id: int, quote_as_of: float, now: float) -> int:
-    o = _order(db, order_id, "SELL", "WORKING")
-    pos = _position(db, o["position_id"])
-    _position_move(db, o["position_id"], ("EXITING",), "EXITING",
-                   {"session_replace_count": pos["session_replace_count"] + 1})
-    _move(db, order_id, "WORKING", "CANCELLED", now, {"end_reason": "REPRICE"}, {"reason": "REPRICE"})
-    return _new_sell(db, pos, "REPLACE", q_id, limit, quote_as_of, o["session_day"], now)
-
-
-def carry_over(db, session_day: str, now: float, *, max_carry_over: int) -> list[int]:
-    rows = db.execute("SELECT id, position_id FROM abu_orders WHERE side='SELL' AND state='WORKING' "
-                      "AND session_day=? ORDER BY id", (session_day,)).fetchall()
-    out: list[int] = []
-    for r in rows:
-        _move(db, r["id"], "WORKING", "CANCELLED", now, {"end_reason": "CARRY_OVER"}, {"reason": "CARRY_OVER"})
-        pos = _position(db, r["position_id"])
-        count = pos["carry_over_count"] + 1
-        _position_move(db, pos["id"], ("EXITING",), "EXITING",
-                       {"carry_over_count": count, "session_replace_count": 0})
-        if count > max_carry_over:
-            _position_move(db, pos["id"], ("EXITING",), "NEEDS_REVIEW")
-            Store.event(db, "WARN", "POSITION_NEEDS_REVIEW", now, position_id=pos["id"], ticker=pos["ticker"],
-                        reason="CARRY_OVER_LIMIT", carry_over_count=count)
-        out.append(pos["id"])
-    return out
-
-
 def needs_review(db, position_id: int, reason: str, now: float) -> None:
+    """OPEN 로트 → NEEDS_REVIEW (가격만 감시, 자동 해소 없음). 열린 SELL 이 없으므로 취소할 주문도 없다."""
     pos = _position(db, position_id)
-    _position_move(db, position_id, ("OPEN", "EXITING"), "NEEDS_REVIEW")
-    for r in db.execute("SELECT id FROM abu_orders WHERE position_id=? AND side='SELL' AND state='WORKING'",
-                        (position_id,)).fetchall():
-        _move(db, r["id"], "WORKING", "CANCELLED", now, {"end_reason": "NEEDS_REVIEW"}, {"reason": reason})
+    _position_move(db, position_id, ("OPEN",), "NEEDS_REVIEW")
     Store.event(db, "WARN", "POSITION_NEEDS_REVIEW", now, position_id=position_id, ticker=pos["ticker"],
                 strategy=pos["strategy"], reason=reason)

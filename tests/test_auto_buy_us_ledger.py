@@ -116,42 +116,6 @@ def _open_position(store):
         return ledger.record_buy_fill(db, oid, 10, D("50"), 1, 4.0, basis=BASIS)
 
 
-def test_sell_fill_closes_and_realizes(store):
-    pid = _open_position(store)
-    with store.tx() as db:
-        q = ledger.record_quote(db, quote("44"))
-        sid = ledger.trigger_stop(db, pid, q, D("43.56"), 200.0, "ORIGINAL", 201.0, session_day=DAY)
-        ledger.record_sell_fill(db, sid, D("44"), q, 202.0)
-    pos = one(store, "SELECT * FROM abu_positions WHERE id=?", pid)
-    assert (pos["state"], pos["exit_reason"], pos["exit_price"]) == ("CLOSED", "STOP", "44")
-    proceeds = (D(repr(ledger.unit_proceeds(D("44")))) * 10).quantize(D("0.01"), "ROUND_HALF_UP")
-    cost = (D(repr(ledger.unit_cost(D("50")))) * 10).quantize(D("0.01"), "ROUND_HALF_UP")
-    sl = one(store, "SELECT cash, realized_pnl FROM abu_sleeves WHERE strategy='B00'")
-    assert D(sl["cash"]) == D("14498.25") + proceeds
-    assert D(sl["realized_pnl"]) == proceeds - cost
-    assert sl["realized_pnl"].count(".") == 1 and len(sl["realized_pnl"].split(".")[1]) == 2
-    fill = one(store, "SELECT basis FROM abu_fills WHERE order_id=?", sid)
-    assert fill["basis"] == "CUR_V1:price>=limit"            # 매도는 지정가 이상
-
-
-def test_stop_trigger_and_fill_events_sequence(store):
-    pid = _open_position(store)
-    with store.tx() as db:
-        q = ledger.record_quote(db, quote("44"))
-        sid = ledger.trigger_stop(db, pid, q, D("43.56"), 200.0, "ORIGINAL", 201.0, session_day=DAY)
-        sid2 = ledger.reprice_sell(db, sid, D("43.0"), q, 210.0, 211.0)
-        ledger.record_sell_fill(db, sid2, D("43"), q, 212.0)
-    with store.read() as db:
-        ev = db.execute("SELECT * FROM abu_order_events WHERE order_id=? ORDER BY seq", (sid,)).fetchall()
-        ev2 = db.execute("SELECT * FROM abu_order_events WHERE order_id=? ORDER BY seq", (sid2,)).fetchall()
-        o2 = db.execute("SELECT kind,state FROM abu_orders WHERE id=?", (sid2,)).fetchone()
-        pos = db.execute("SELECT session_replace_count FROM abu_positions WHERE id=?", (pid,)).fetchone()
-    assert [(e["seq"], e["from_state"], e["to_state"]) for e in ev] == [(1, None, "WORKING"), (2, "WORKING", "CANCELLED")]
-    assert [(e["seq"], e["from_state"], e["to_state"]) for e in ev2] == [(1, None, "WORKING"), (2, "WORKING", "FILLED")]
-    assert (o2["kind"], o2["state"]) == ("REPLACE", "FILLED")
-    assert pos["session_replace_count"] == 1
-
-
 def test_buy_order_events_sequence(store):
     oid = working_buy(store)
     with store.tx() as db:
@@ -219,52 +183,6 @@ def test_init_sleeves_incomplete_raises(store):
         with store.tx() as db:
             ledger.init_sleeves(db, snap(None, complete=False), 1.0)
     assert one(store, "SELECT COUNT(*) c FROM abu_sleeves")["c"] == 0
-
-
-def test_carry_over_limit_review(store):
-    pid = _open_position(store)
-    with store.tx() as db:
-        q = ledger.record_quote(db, quote("44"))
-        ledger.trigger_stop(db, pid, q, D("43.56"), 200.0, "ORIGINAL", 201.0, session_day=DAY)
-        assert ledger.carry_over(db, DAY, 300.0, max_carry_over=1) == [pid]
-    p = one(store, "SELECT state,carry_over_count,session_replace_count FROM abu_positions WHERE id=?", pid)
-    assert (p["state"], p["carry_over_count"]) == ("EXITING", 1)
-    with store.tx() as db:
-        q = ledger.record_quote(db, quote("44"))
-        ledger.trigger_stop(db, pid, q, D("43.56"), 400.0, "CARRY_OVER", 401.0, session_day="2026-12-01")
-        ledger.carry_over(db, "2026-12-01", 500.0, max_carry_over=1)
-    p = one(store, "SELECT state,carry_over_count FROM abu_positions WHERE id=?", pid)
-    assert (p["state"], p["carry_over_count"]) == ("NEEDS_REVIEW", 2)
-    ev = one(store, "SELECT level,kind,details_json FROM abu_system_events WHERE kind='POSITION_NEEDS_REVIEW'")
-    assert ev["level"] == "WARN" and "CARRY_OVER_LIMIT" in ev["details_json"]
-
-
-def test_trigger_stop_kind_rules(store):
-    pid = _open_position(store)
-    with pytest.raises(StaleState):  # CARRY_OVER 는 EXITING 이 필요
-        with store.tx() as db:
-            ledger.trigger_stop(db, pid, 1, D("43"), 1.0, "CARRY_OVER", 2.0, session_day=DAY)
-    with store.tx() as db:
-        ledger.trigger_stop(db, pid, 1, D("43"), 1.0, "ORIGINAL", 2.0, session_day=DAY)
-    with pytest.raises(StaleState):  # 두 번째 ORIGINAL 은 OPEN 이 아님
-        with store.tx() as db:
-            ledger.trigger_stop(db, pid, 1, D("43"), 1.0, "ORIGINAL", 3.0, session_day=DAY)
-    with pytest.raises(StaleState):  # 이미 WORKING SELL 이 있음
-        with store.tx() as db:
-            ledger.trigger_stop(db, pid, 1, D("43"), 1.0, "CARRY_OVER", 3.0, session_day=DAY)
-
-
-def test_needs_review_cancels_working_sell(store):
-    pid = _open_position(store)
-    with store.tx() as db:
-        sid = ledger.trigger_stop(db, pid, 1, D("43"), 1.0, "ORIGINAL", 2.0, session_day=DAY)
-        ledger.needs_review(db, pid, "QUOTE_JUMP_UNCONFIRMED", 3.0)
-    assert one(store, "SELECT state FROM abu_positions WHERE id=?", pid)["state"] == "NEEDS_REVIEW"
-    o = one(store, "SELECT state,end_reason FROM abu_orders WHERE id=?", sid)
-    assert (o["state"], o["end_reason"]) == ("CANCELLED", "NEEDS_REVIEW")
-    with pytest.raises(StaleState):
-        with store.tx() as db:
-            ledger.needs_review(db, pid, "AGAIN", 4.0)
 
 
 def test_save_plans_writes_all_verdicts(store):

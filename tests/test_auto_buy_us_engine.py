@@ -166,7 +166,7 @@ def test_full_day_fill_and_stop(env):
     out = env.plan_monday()
     assert out["status"] == "OK" and out["phase"] == "AFTER_CLOSE"
     assert [len(env.orders(strategy=s)) for s in ("B00", "B00N", "B01")] == [2, 2, 2]
-    env.market.set_price("AAA", lambda t: D(91) if t >= at(TUE, 11) else D(100))
+    env.market.set_price("AAA", lambda t: D("91.00") if t >= at(TUE, 11) else D(100))
     env.market.set_price("BBB", 105)
 
     assert env.tick(at(TUE, 9, 31))["phase"] == "REGULAR"
@@ -186,19 +186,17 @@ def test_full_day_fill_and_stop(env):
     assert [o["state"] for o in bbb] == ["CANCELLED", "FILLED"]
     bbb_pos = env.q("SELECT * FROM abu_positions WHERE ticker='BBB' AND strategy='B00'")[0]
     assert bbb_pos["entry_price"] == "106.05" and bbb_pos["qty"] == bbb[1]["qty"]
-    env.tick(at(TUE, 11))
+    env.tick(at(TUE, 11))                                  # 손절가 이하 첫 유효 시세: 그 시세로 즉시 STOP_EXIT
     pos = env.q("SELECT * FROM abu_positions WHERE id=?", pos["id"])[0]
-    assert pos["state"] == "EXITING"
+    assert (pos["state"], pos["exit_price"], pos["exit_reason"]) == ("CLOSED", "91.00", "STOP")
     sell = env.orders(side="SELL", strategy="B00")[0]
-    assert sell["state"] == "WORKING" and sell["kind"] == "ORIGINAL" and sell["limit_price"] == "90.54"
+    assert (sell["kind"], sell["state"], sell["limit_price"]) == ("STOP_EXIT", "FILLED", "91.00")
     env.tick(at(TUE, 11, 1))
-    pos = env.q("SELECT * FROM abu_positions WHERE id=?", pos["id"])[0]
-    assert pos["state"] == "CLOSED" and pos["exit_price"] == "90.54"
     assert len(env.orders(side="SELL", strategy="B00")) == 1
 
     qty = env.orders(side="BUY", ticker="AAA", strategy="B00")[0]["qty"]
     cost = ledger._cents(qty * ledger._per_unit(unit_cost, D("101.00")))
-    proceeds = ledger._cents(qty * ledger._per_unit(unit_proceeds, D("90.54")))
+    proceeds = ledger._cents(qty * ledger._per_unit(unit_proceeds, D("91.00")))   # 10bp 는 여기서 한 번만
     bbb_cost = ledger._cents(bbb[1]["qty"] * ledger._per_unit(unit_cost, D("106.05")))
     cash = env.q("SELECT cash FROM abu_sleeves WHERE strategy='B00'")[0]["cash"]
     assert D(cash) == D("30000.00") - cost + proceeds - bbb_cost
@@ -311,9 +309,12 @@ def test_early_close_day_expires_at_1300(env):
         assert [o["kind"] for o in aaa] == ["ENTRY", "REPLACE", "REPLACE", "REPLACE"]
         assert (aaa[-1]["state"], aaa[-1]["end_reason"], aaa[-1]["ended_at"]) == (
             "CANCELLED", "WINDOW_END", at(FRI, 10, 31))             # 10:30 뒤 첫 tick
+    # 마감 컷오프(12:55) 이후여도 손절가 이하 첫 유효 시세에서 즉시 STOP_EXIT (컷오프 이월 없음)
     pos = env.q("SELECT * FROM abu_positions WHERE ticker='BBB'")
-    assert pos and env.orders(side="SELL") == []
-    assert env.events("STOP_AFTER_CUTOFF")
+    assert len(pos) == 3 and {(p["state"], p["exit_reason"], p["closed_at"]) for p in pos} == {
+        ("CLOSED", "STOP", at(FRI, 12, 55))}
+    assert {(o["ticker"], o["kind"], o["state"]) for o in env.orders(side="SELL")} == {("BBB", "STOP_EXIT", "FILLED")}
+    assert env.events("STOP_AFTER_CUTOFF") == []
     env.tick(at(FRI, 13, 0, 30))
     assert {o["state"] for o in env.orders(ticker="AAA")} == {"CANCELLED"}   # 13:00 만료까지 남지 않는다
     assert env.reports[-1] == "2026-11-27"
@@ -373,46 +374,15 @@ def test_429_skips_rest_of_tick(env):
 
 def test_gap_down_does_not_assume_stop_price(env):
     env.plan_monday(("AAA",))
-    env.market.set_price("AAA", lambda t: D(80) if t >= at(TUE, 9, 35) else D(100))
+    env.market.set_price("AAA", lambda t: D("80.00") if t >= at(TUE, 9, 35) else D(100))
     for m in (31, 33, 35):
         env.tick(at(TUE, 9, m))
     sell = env.orders(side="SELL", strategy="B00")[0]
-    assert sell["limit_price"] == "79.60"
-    env.tick(at(TUE, 9, 37))
+    assert (sell["kind"], sell["state"], sell["limit_price"]) == ("STOP_EXIT", "FILLED", "80.00")
     fills = env.q("SELECT f.price FROM abu_fills f JOIN abu_orders o ON o.id=f.order_id "
                   "WHERE o.side='SELL' AND o.strategy='B00'")
-    assert [f["price"] for f in fills] == ["79.60"]
-    assert env.q("SELECT exit_price FROM abu_positions WHERE strategy='B00'")[0]["exit_price"] == "79.60"
-
-
-def test_cutoff_trigger_carries_to_next_session(env):
-    env.plan_monday(("AAA",))
-    env.market.set_price("AAA", lambda t: D(91) if t >= at(TUE, 15, 57) else D(100))
-    for m in (31, 34):
-        env.tick(at(TUE, 9, m))
-    env.tick(at(TUE, 15, 57))
-    assert env.orders(side="SELL") == []
-    env.tick(at(TUE, 16, 1))
-    assert env.q("SELECT state FROM abu_positions WHERE strategy='B00'")[0]["state"] == "EXITING"
-    env.market.set_price("AAA", 91)
-    env.tick(at(WED, 9, 31))
-    sells = env.orders(side="SELL", strategy="B00")
-    assert [(s["kind"], s["state"]) for s in sells] == [("CARRY_OVER", "WORKING")]
-
-
-def test_sell_reprice_after_replace_interval(env):
-    env.plan_monday(("AAA",))
-    prices = {"v": D(100)}
-    env.market.set_price("AAA", lambda t: prices["v"])
-    for m in (31, 34):
-        env.tick(at(TUE, 9, m))
-    prices["v"] = D(91)
-    env.tick(at(TUE, 10, 0))
-    prices["v"] = D(85)                       # 매도 지정가 90.54 에 못 미침 → 재가격
-    env.tick(at(TUE, 10, 6))
-    sells = env.orders(side="SELL", strategy="B00")
-    assert [(s["kind"], s["state"]) for s in sells] == [("ORIGINAL", "CANCELLED"), ("REPLACE", "WORKING")]
-    assert sells[1]["limit_price"] == "84.57"
+    assert [f["price"] for f in fills] == ["80.00"]                 # 손절가 92 가 아니라 갭다운 시세
+    assert env.q("SELECT exit_price FROM abu_positions WHERE strategy='B00'")[0]["exit_price"] == "80.00"
 
 
 def _open_position(env):
@@ -429,7 +399,9 @@ def test_quote_jump_is_confirmed_in_same_tick(env):
     n = len([c for c in env.market.calls if c[1] == "quote"])
     env.tick(at(TUE, 10, 0))
     assert len([c for c in env.market.calls if c[1] == "quote"]) == n + 2
-    assert [(s["kind"], s["state"]) for s in env.orders(side="SELL", strategy="B00")] == [("ORIGINAL", "WORKING")]
+    assert [(s["kind"], s["state"]) for s in env.orders(side="SELL", strategy="B00")] == [("STOP_EXIT", "FILLED")]
+    pos = env.q("SELECT state, exit_price FROM abu_positions WHERE strategy='B00'")[0]
+    assert (pos["state"], pos["exit_price"]) == ("CLOSED", "60")      # 두 번째 유효 시세
 
 
 def test_quote_jump_unconfirmed_needs_review(env):
@@ -624,20 +596,22 @@ def test_runner_busy_and_error(tmp_path, monkeypatch):
 
 # ── 최종 리뷰 수정 (I1·I2): 마감 이후 시세, 개장 30분 뒤 재시작 ─────────
 def test_quote_received_after_close_is_invalid_and_not_used(env):
+    # 마감 뒤에 받은 시세(89, 손절가 92 아래)를 썼다면 즉시 STOP_EXIT 가 생겼을 것이다
     env.plan_monday(("AAA",))
-    env.market.set_price("AAA", lambda t: D(100) if t < at(TUE, 15, 50) else (D(89) if t < at(TUE, 16) else D(95)))
+    env.market.set_price("AAA", lambda t: D(100) if t < at(TUE, 15, 50) else (D(95) if t < at(TUE, 16) else D(89)))
     env.tick(at(TUE, 9, 31))
     env.tick(at(TUE, 9, 33))
     assert {o["state"] for o in env.orders(side="BUY")} == {"FILLED"}
     env.tick(at(TUE, 15, 52))
-    assert {s["state"] for s in env.orders(side="SELL")} == {"WORKING"}
+    assert env.orders(side="SELL") == []
     before = env.q("SELECT id, last_valid_price, last_valid_at FROM abu_positions ORDER BY id")
 
     def late(kind, ticker):             # tick 은 마감 전에 시작했지만 응답은 16:00 이후에 받는다
         env.clock.set(at(TUE, 16, 0, 5))
     env.market.hook = late
     env.tick(at(TUE, 15, 59, 50))
-    assert {s["state"] for s in env.orders(side="SELL")} == {"WORKING"}
+    assert env.orders(side="SELL") == []
+    assert {p["state"] for p in env.q("SELECT state FROM abu_positions")} == {"OPEN"}
     assert env.q("SELECT id, last_valid_price, last_valid_at FROM abu_positions ORDER BY id") == before
     last = env.q("SELECT valid, invalid_reason FROM abu_quotes ORDER BY id DESC LIMIT 1")[0]
     assert last == {"valid": 0, "invalid_reason": "AFTER_CLOSE"}

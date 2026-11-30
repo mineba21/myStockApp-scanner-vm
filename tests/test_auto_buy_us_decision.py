@@ -3,8 +3,7 @@ from decimal import Decimal as D
 import pytest
 
 from trading.auto_buy_us.decision import (Reprice, RepriceRoom, chase_cap, chase_hit, confirm_stop, end_condition,
-                                          exit_limit, open_check, plan_entries, reprice_check, reprice_limit,
-                                          stop_check)
+                                          open_check, plan_entries, reprice_check, reprice_limit, stop_check)
 from trading.auto_buy_us.settings import Settings
 from trading.auto_buy_us.sizing import SleeveState, unit_cost
 
@@ -101,14 +100,6 @@ def test_stop_check_and_confirm():
     assert confirm_stop(D("30"), D("45"), D("50"), S).reason == "QUOTE_JUMP_UNCONFIRMED"
     assert confirm_stop(D("30"), D("30.1"), D("50"), S).action == "TRIGGER"
     assert confirm_stop(D("49"), D("49.5"), D("48"), S).action == "NONE"
-
-
-def test_exit_limit():
-    assert exit_limit(D("100.00"), S) == D("99.50")
-    with pytest.raises(ValueError):
-        exit_limit(D("0.99"), S)
-    with pytest.raises(ValueError):
-        exit_limit(D("1.00"), S)  # 0.99 로 내려감
 
 
 D = D

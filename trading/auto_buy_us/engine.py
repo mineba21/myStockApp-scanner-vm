@@ -14,6 +14,11 @@
   7%·손절가·위험 조건이면 잔량 취소, 취소 확인 전에는 새 주문 없음. 취소 확인과 REPLACE 는 한 SAVEPOINT 에서 처리한다(C5).
   시각 판정은 max(쓰기 시각, 시세 수신 시각)으로 한다(C6). executor 체결 보고는 주문 누적 수량이며 원장 누적과의
   차이만 반영한다(늦은 부분체결 중복 방지).
+- 가상 손절(단순화 설계 9장): OPEN 로트는 손절가 이하 첫 유효 시세(급변이면 같은 tick 재확인 시세)로 즉시 STOP_EXIT
+  청산한다. 가상 매도 주문의 지정가·재가격·이월·마감 컷오프는 없다. NEEDS_REVIEW 로트는 가격만 감시한다.
+  매수 처리 뒤 포지션을 다시 읽으므로 같은 tick 에 체결된 수량도 같은 시세로 판정한다(부분체결 중 손절, D11).
+  늦게 확인된 체결로 생긴 로트(같은 사이클의 다른 로트가 이미 CLOSED)는 체결 반영 뒤 받은 첫 유효 시세에서 가격과
+  관계없이 STOP_LATE_FILL 로 청산한다(설계자 결정 4).
 """
 from __future__ import annotations
 
@@ -29,8 +34,8 @@ from decimal import Decimal
 from typing import Callable
 
 from trading.auto_buy_us import ledger, strategy
-from trading.auto_buy_us.decision import (OpenVerdict, Reprice, chase_hit, confirm_stop, end_condition, exit_limit,
-                                          open_check, plan_entries, reprice_check, stop_check)
+from trading.auto_buy_us.decision import (OpenVerdict, Reprice, chase_hit, confirm_stop, end_condition, open_check,
+                                          plan_entries, reprice_check, stop_check)
 from trading.auto_buy_us.executor import ShadowExecutor
 from trading.auto_buy_us.fill_model import has_gap
 from trading.auto_buy_us.limiter import BudgetExhausted, CallBudget, RateLimited
@@ -59,10 +64,11 @@ RT_COOLDOWN = "api_cooldown_until"   # 429 쿨다운 종료 시각 (늘리기만
 RT_PHASE = "api_phase"               # 미확정 전송 표지 {pid, lock_acquired_at, started_at}
 RT_WORKER = "worker"                 # 잠금 보유자 {pid, lock_acquired_at, at}
 RT_HOLD = "recovery_hold"            # 복구 점검 실패 영속 보류 {reason, at, pid}. 사람만 지운다
-OPEN_STATES = ledger.OPEN_BUY_STATES          # 열린 주문 상태 (BUY 4개, SELL 은 WORKING 만 쓴다)
+OPEN_STATES = ledger.OPEN_BUY_STATES          # 열린 BUY 주문 상태 4개 (SELL 은 생성과 동시에 FILLED 인 STOP_EXIT 뿐)
 _OPEN_MARKS = ",".join("?" * len(OPEN_STATES))
 _UNSETTLED = ("CANCEL_REQUESTED", "UNKNOWN")   # 취소 결과를 기다리는 BUY (예약 유지, 만료하지 않음)
-# 주문 + 사이클 결정 값 (S=decision_price, K=stop_price, 계획 위험, 목표 수량). SELL 은 결정이 없어 NULL 이다.
+_LATE_STOP = Decimal("Infinity")               # 늦은 체결 로트의 손절 기준: 어떤 유효 시세든 청산 (급변이면 재확인)
+# 주문 + 사이클 결정 값 (S=decision_price, K=stop_price, 계획 위험, 목표 수량).
 _ORDER_SQL = ("SELECT o.*, d.decision_price AS dec_price, d.stop_price AS dec_stop, d.planned_risk AS dec_risk, "
               "d.qty AS dec_qty FROM abu_orders o LEFT JOIN abu_decisions d ON d.id=o.decision_id ")
 # 저널 기록 실패 시 직접 알림의 중복 억제 (프로세스 메모리만, 저널 상태 없음): (저널 경로, 오류 키) → 마지막 전송 시각
@@ -232,7 +238,7 @@ class Engine:
         if last is not None:
             closed = self._close_session(last, now)
         if clk.is_open and not closed:
-            # 직전 세션 마감(이월) 실패: 전날 매도 주문이 남아 있을 수 있으므로 이번 tick 은 시세 조회·체결을 하지 않는다
+            # 직전 세션 마감 기록 실패: 이번 tick 은 시세 조회·체결을 하지 않는다 (마감 처리 자체는 작업 10 에서 정리)
             self.actions["close_hold"] += 1
             self._save_token_flag()
             return "CLOSE_HOLD"
@@ -421,25 +427,17 @@ class Engine:
 
     # ── 세션 마감 처리 (DB 전용) ──────────────────────────────────
     def _close_session(self, sess, now) -> bool:
-        """직전 세션 마감 처리. 이월(carry-over)과 마감 완료 기록을 한 트랜잭션으로 묶는다.
+        """직전 세션 마감 처리: 일일 보고와 마감 완료 기록을 한 트랜잭션으로 묶는다 (가상 매도 이월은 없다).
 
-        이월 중 하나라도 실패하면 전부 되돌리고 마감 완료일을 기록하지 않는다 (다음 tick 에 처음부터 재실행, 중복 없음).
-        반환: 마감 완료 여부. False 면 호출자는 신규 체결·성과 확정을 보류한다. 보고서 생성 실패는 마감을 막지 않는다.
+        반환: 마감 완료 여부. False 면 호출자는 이번 tick 의 시세 조회를 보류한다. 보고서 생성 실패는 마감을 막지 않는다.
         """
         day = sess.day.isoformat()
-        s = self.settings
         with self.store.read() as db:
             if Store.get_runtime(db, RT_CLOSED) == day:
                 return True
             has_sleeves = db.execute("SELECT 1 FROM abu_sleeves LIMIT 1").fetchone() is not None
         try:
             with self.store.tx() as db:
-                sell_days = [r[0] for r in db.execute(
-                    "SELECT DISTINCT session_day FROM abu_orders WHERE side='SELL' AND state='WORKING' "
-                    "AND session_day<=? ORDER BY session_day", (day,))]
-                for d in sell_days:
-                    ids = ledger.carry_over(db, d, now, max_carry_over=s.max_carry_over_sessions)
-                    self.actions["carry_over"] += len(ids)
                 if self.reporter is not None and has_sleeves:
                     with self._guard(db, "reporter", session_day=day):
                         self.reporter(db, day, now)
@@ -588,7 +586,7 @@ class Engine:
 
     # ── 정규장 ───────────────────────────────────────────────────
     def _watch(self, now, clk, held: bool) -> list:
-        """조회 대상. 매수 중인 종목은 매 tick, 포지션(·매도)만 있는 종목은 quote_interval_sec 간격.
+        """조회 대상. 매수 중인 종목은 매 tick, 포지션만 있는 종목은 quote_interval_sec 간격.
 
         매수 중 = 그날 PLANNED(시작 기한 전), 그날 WORKING/CANCEL_REQUESTED/UNKNOWN(관리 창 10:30 전).
         """
@@ -606,11 +604,8 @@ class Engine:
                             "AND session_day=? AND expires_at>? ORDER BY id", (today, now)))
         with self.store.read() as db:
             rows, buying = [], set()
-            for sql, args in (
-                ("SELECT ticker, exchange FROM abu_orders WHERE side='SELL' AND state='WORKING' ORDER BY id", ()),
-                ("SELECT ticker, exchange FROM abu_positions WHERE state IN ('OPEN','EXITING','NEEDS_REVIEW') "
-                 "ORDER BY id", ())):                    # ② 보유 (NEEDS_REVIEW 는 가격만 감시)
-                rows.extend((r["ticker"], r["exchange"]) for r in db.execute(sql, args))
+            rows.extend((r["ticker"], r["exchange"]) for r in db.execute(   # 보유 (NEEDS_REVIEW 는 가격만 감시)
+                "SELECT ticker, exchange FROM abu_positions WHERE state IN ('OPEN','NEEDS_REVIEW') ORDER BY id"))
             for sql, args in buy_sql:
                 for r in db.execute(sql, args):
                     rows.append((r["ticker"], r["exchange"]))
@@ -699,77 +694,48 @@ class Engine:
             self._confirm(market, ticker, ex, confirms, clk)
 
     def _apply_quote(self, db, ticker, q, q_id, now, clk, held: bool) -> list:
-        s, ex = self.settings, self.executor
-        orders = [dict(r) for r in db.execute(
-            _ORDER_SQL + f"WHERE o.ticker=? AND o.state IN ({_OPEN_MARKS}) ORDER BY o.id", (ticker, *OPEN_STATES))]
-        confirms: list = []
-
+        """그 종목의 열린 BUY → 포지션 순서로 유효 시세 q 를 적용한다. 급변 재확인이 필요한 (로트 id, 첫 시세) 목록을 돌려준다."""
+        s = self.settings
         today = clk.session.day.isoformat()
+        orders = [dict(r) for r in db.execute(
+            _ORDER_SQL + f"WHERE o.ticker=? AND o.side='BUY' AND o.state IN ({_OPEN_MARKS}) ORDER BY o.id",
+            (ticker, *OPEN_STATES))]
         for o in orders:
-            if o["side"] != "BUY" or o["session_day"] != today or not (o["expires_at"] or 0) > now:
+            if o["session_day"] != today or not (o["expires_at"] or 0) > now:
                 continue            # 이전 세션 BUY 는 만료·시세 없는 확인 몫이다 (다음 세션 시세로 시작·체결·재주문 금지)
             with self._guard(db, "buy", order_id=o["id"], ticker=ticker):
                 self._buy_step(db, o, q, q_id, now, clk, held)
 
-        # 매수 처리 뒤에 포지션을 다시 읽는다: 같은 tick 에 체결된 수량도 이 시세로 손절 판정한다.
+        # 매수 처리 뒤에 포지션을 다시 읽는다: 같은 tick 에 체결된 수량도 이 시세로 손절 판정한다 (D11).
         positions = [dict(r) for r in db.execute(
-            "SELECT * FROM abu_positions WHERE ticker=? AND state IN ('OPEN','EXITING','NEEDS_REVIEW') ORDER BY id",
-            (ticker,))]
-        pos_by_id = {p["id"]: p for p in positions}
-        sell_open = {o["position_id"] for o in orders if o["side"] == "SELL"}
-
+            "SELECT * FROM abu_positions WHERE ticker=? AND state IN ('OPEN','NEEDS_REVIEW') ORDER BY id", (ticker,))]
+        confirms: list = []
         for p in positions:
             with self._guard(db, "position", position_id=p["id"], ticker=ticker):
-                prev = _dec(p["last_valid_price"])
                 if p["state"] == "NEEDS_REVIEW":
-                    ledger.set_last_price(db, p["id"], q.price, now)    # 가격만: 손절·주문 없음 (자동 해소 없음)
-                elif p["state"] == "OPEN":
-                    v = stop_check(Decimal(p["initial_stop"]), q.price, prev, s)
-                    if v.action == "CONFIRM":
-                        if not held:
-                            confirms.append((p["id"], q.price))
-                        continue
-                    ledger.set_last_price(db, p["id"], q.price, now)
-                    if v.action == "TRIGGER" and not held:
-                        if clk.before_cutoff:
-                            self._trigger(db, p, q_id, q, "ORIGINAL", now, clk)
-                        else:
-                            ledger.defer_stop(db, p["id"], now)
-                            self.actions["stop_deferred"] += 1
-                else:
-                    ledger.set_last_price(db, p["id"], q.price, now)
-                    if p["id"] not in sell_open and clk.before_cutoff and not held:
-                        self._trigger(db, p, q_id, q, "CARRY_OVER", now, clk)
-
-        for o in orders:
-            if o["side"] != "SELL":
-                continue
-            if o["session_day"] != today:
-                # 이전 거래일 매도 주문은 마감 이월로만 정리한다. 현재 거래일 시세로 체결·재가격하지 않는다.
-                self.actions["stale_sell_skipped"] += 1
-                self._note_error("stale_sell", {"order_id": o["id"], "ticker": ticker, "session_day": o["session_day"]},
-                                 RuntimeError("이전 거래일 매도 주문이 WORKING 으로 남아 있습니다 (마감 이월 미완료)."),
-                                 kind="STALE_SELL_ORDER")
-                continue
-            with self._guard(db, "sell", order_id=o["id"], ticker=ticker):
-                obs = ex.observe(o, q)
-                if obs.state == "FILLED":
-                    ledger.record_sell_fill(db, o["id"], obs.price, q_id, now)
-                    self.actions["sell_filled"] += 1
+                    ledger.set_last_price(db, p["id"], q.price, now)    # 가격만: 청산 없음 (자동 해소 없음)
                     continue
-                pos = pos_by_id.get(o["position_id"])
-                if (pos is not None and not held and clk.before_cutoff
-                        and now - o["created_at"] >= s.replace_after_sec
-                        and pos["session_replace_count"] < s.max_replaces_per_session):
-                    try:
-                        limit = exit_limit(q.price, s)
-                    except ValueError as exc:
-                        ledger.needs_review(db, pos["id"], str(exc), now)
-                        self.actions["needs_review"] += 1
-                        continue
-                    ledger.reprice_sell(db, o["id"], limit, q_id, q.as_of, now)
-                    self.actions["sell_repriced"] += 1
+                late = ledger.is_late_lot(db, p["id"])
+                if late and p["opened_at"] == now:
+                    # 이번 tick 에 늦은 체결로 열린 로트: 체결 반영 뒤 받은 다음 유효 시세에서 청산한다
+                    self.actions["late_lot_wait"] += 1
+                    continue
+                v = stop_check(_LATE_STOP if late else Decimal(p["initial_stop"]), q.price,
+                               _dec(p["last_valid_price"]), s)
+                if v.action == "CONFIRM":
+                    if not held:
+                        confirms.append((p["id"], q.price))
+                    continue
+                ledger.set_last_price(db, p["id"], q.price, now)
+                if v.action == "TRIGGER" and not held:
+                    self._stop_exit(db, p["id"], v.ref, q_id, now, late)
         return confirms
+
+    def _stop_exit(self, db, position_id, ref, q_id, now, late: bool) -> None:
+        """즉시 가상 청산 (호출 측 SAVEPOINT 안). OPEN 이 아니면 원장이 StaleState 로 거부한다 (중복 청산 없음)."""
+        reason = "STOP_LATE_FILL" if late else "STOP"
+        ledger.stop_exit(db, position_id, ref, q_id, now, reason=reason)
+        self.actions["stop_" + reason.lower()] += 1
 
     # ── 매수 상태 머신 (단순화 설계 7장·8.1·8.2·8.3) ──────────────────
     def _manage_end(self, session_day) -> float:
@@ -949,18 +915,11 @@ class Engine:
                                  "재주문 없이 현금·위험 예약을 유지하고 계속 확인합니다."),
                     level="URGENT", kind="ORDER_UNRESOLVED", busy_as_warn=False)
 
-    def _trigger(self, db, pos, q_id, q, kind, now, clk):
-        try:
-            limit = exit_limit(q.price, self.settings)
-        except ValueError as exc:
-            ledger.needs_review(db, pos["id"], str(exc), now)
-            self.actions["needs_review"] += 1
-            return
-        ledger.trigger_stop(db, pos["id"], q_id, limit, q.as_of, kind, now, session_day=clk.session.day.isoformat())
-        self.actions["stop_" + kind.lower()] += 1
-
     def _confirm(self, market, ticker, ex, items: list, clk):
-        """급변 시세 확인: 같은 tick 안에서 종목당 1회 재조회 (호출은 tx 밖, 두 번째 시세는 별도 tx 로 기록)."""
+        """급변 시세 확인: 같은 tick 안에서 종목당 1회 재조회 (호출은 tx 밖, 두 번째 시세는 별도 tx 로 기록).
+
+        일치하고 손절 기준 이하면 두 번째 시세로 STOP_EXIT, 불일치면 NEEDS_REVIEW. 이미 OPEN 이 아닌 로트는 건너뛴다.
+        """
         s = self.settings
         try:
             q2 = close_guard(market.quote(ticker, ex), clk.session)
@@ -981,23 +940,20 @@ class Engine:
                         pos = db.execute("SELECT * FROM abu_positions WHERE id=?", (pos_id,)).fetchone()
                         if pos is None or pos["state"] != "OPEN":
                             continue
-                        v = confirm_stop(first, q2.price, Decimal(pos["initial_stop"]), s)
+                        late = ledger.is_late_lot(db, pos_id)
+                        v = confirm_stop(first, q2.price, _LATE_STOP if late else Decimal(pos["initial_stop"]), s)
                         if v.action == "REVIEW":
                             ledger.needs_review(db, pos_id, v.reason, now)
                             self.actions["needs_review"] += 1
                             continue
                         ledger.set_last_price(db, pos_id, q2.price, now)
                         if v.action == "TRIGGER":
-                            if clk.before_cutoff:
-                                self._trigger(db, pos, q2_id, q2, "ORIGINAL", now, clk)
-                            else:
-                                ledger.defer_stop(db, pos_id, now)
-                                self.actions["stop_deferred"] += 1
+                            self._stop_exit(db, pos_id, v.ref, q2_id, now, late)   # 기준 시세 = 두 번째 유효 시세
         except Exception as exc:
             self._note_error("confirm_tx", {"ticker": ticker}, exc)
 
     def _review_unconfirmed(self, ticker, items: list, code: str, detail, q2):
-        """급변 재확인이 무효·실패: OPEN 포지션을 NEEDS_REVIEW 로 (실패 근거 보존, 매도·체결 없음)."""
+        """급변 재확인이 무효·실패: OPEN 포지션을 NEEDS_REVIEW 로 (실패 근거 보존, 청산·체결 없음)."""
         now = self.clock()
         try:
             with self.store.tx() as db:

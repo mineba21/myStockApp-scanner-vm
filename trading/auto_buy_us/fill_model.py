@@ -1,4 +1,7 @@
-"""CUR_V1 가상 체결 모델 (SHADOW). 현재가(cur_prc)만 사용하며 체결가 = 지정가."""
+"""CUR_V1 가상 매수 체결 모델 (SHADOW). 현재가(cur_prc)만 사용하며 체결가 = 지정가.
+
+가상 손절은 체결 모델을 거치지 않고 원장 `stop_exit` 가 기준 시세로 즉시 청산한다.
+"""
 from __future__ import annotations
 
 from decimal import Decimal
@@ -22,16 +25,6 @@ def buy_fill(order: dict, q: QuoteEvidence) -> Decimal | None:
             and q.as_of >= _floor_minute(created) + 60
             and q.received_at > created
             and q.price <= limit):
-        return limit
-    return None
-
-
-def sell_fill(order: dict, q: QuoteEvidence) -> Decimal | None:
-    """생성 근거 시세보다 새 as_of 의 유효 시세가 지정가 이상이면 지정가로 체결."""
-    base = order.get("created_quote_as_of")
-    limit = _limit(order)
-    if (q.valid and base is not None and q.as_of is not None and q.price is not None
-            and q.as_of > base and q.price >= limit):
         return limit
     return None
 

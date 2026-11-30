@@ -1,4 +1,4 @@
-"""SHADOW/LIVE 공통 판단 (순수 함수): 진입 계획, 개장 확인, 손절 판정, 청산 지정가."""
+"""SHADOW/LIVE 공통 판단 (순수 함수): 진입 계획, 개장 확인, 손절 판정, 7% 추격 상한·재주문 검사."""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -11,7 +11,6 @@ from trading.auto_buy_us.sizing import SleeveState, sector_of, size_order, unit_
 from trading.auto_stop import quotes
 
 ZERO = Decimal("0")
-MIN_EXIT_PRICE = Decimal("1.00")
 
 
 @dataclass(frozen=True)
@@ -125,16 +124,6 @@ def confirm_stop(first: Decimal, second: Decimal, stop: Decimal, settings) -> St
     if not quotes.consistent(first, second, settings):
         return StopVerdict("REVIEW", "QUOTE_JUMP_UNCONFIRMED")
     return StopVerdict("TRIGGER", ref=second) if second <= stop else StopVerdict("NONE")
-
-
-def exit_limit(price: Decimal, settings) -> Decimal:
-    """매도 지정가. 기준가 또는 결과가 $1 미만이면 ValueError (호출 측이 PRICE_BELOW_1 로 검토 처리)."""
-    if price < MIN_EXIT_PRICE:
-        raise ValueError("PRICE_BELOW_1")
-    lim = quotes.limit_price(price, settings.slip_bps)
-    if lim < MIN_EXIT_PRICE:
-        raise ValueError("PRICE_BELOW_1")
-    return lim
 
 
 # ── 7% 추격 상한과 재주문 검사 (설계 8.2) ────────────────────────────────────

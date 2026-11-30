@@ -3,7 +3,7 @@ from decimal import Decimal as D
 import pytest
 
 from trading.auto_buy_us.executor import CancelResult, LiveExecutor, Observation, ShadowExecutor
-from trading.auto_buy_us.fill_model import buy_fill, has_gap, sell_fill
+from trading.auto_buy_us.fill_model import buy_fill, has_gap
 from trading.auto_buy_us.market import QuoteEvidence
 
 T = 1_700_000_000.0 - (1_700_000_000.0 % 60)  # 분 경계
@@ -43,14 +43,15 @@ def test_price_above_limit_no_fill():
 
 def test_invalid_quote_never_fills():
     assert buy_fill(order(), q(T + 60, "9.90", valid=False)) is None
-    assert sell_fill(order("SELL", created_quote_as_of=T), q(T + 60, "11", valid=False)) is None
 
 
-def test_sell_needs_newer_as_of():
-    o = order("SELL", created_quote_as_of=T + 60)
-    assert sell_fill(o, q(T + 60, "11")) is None
-    assert sell_fill(o, q(T + 120, "10.09")) is None
-    assert sell_fill(o, q(T + 120, "10.10")) == D("10.10")
+def test_shadow_executor_never_observes_sell_orders():
+    """가상 매도 주문은 없다: 손절은 원장 stop_exit 가 즉시 청산한다. SELL 관찰은 오류로 거부한다."""
+    ex = ShadowExecutor()
+    with pytest.raises(ValueError):
+        ex.observe(order("SELL", created_quote_as_of=T), q(T + 60, "10.20"))
+    with pytest.raises(ValueError):
+        ex.observe(dict(order("SELL", created_quote_as_of=T), qty=7), None)
 
 
 def test_has_gap_start_edge():
@@ -84,8 +85,6 @@ def test_shadow_observe():
     assert (ob.state, ob.price, ob.basis) == ("FILLED", D("10.10"), "CUR_V1:price<=limit")
     ob = ex.observe(order(), q(T, "9.90", received_at=T + 30))
     assert (ob.state, ob.price, ob.basis) == ("WORKING", None, "CUR_V1:no_fill")
-    ob = ex.observe(order("SELL", created_quote_as_of=T), q(T + 60, "10.20"))
-    assert (ob.state, ob.basis) == ("FILLED", "CUR_V1:price>=limit")
     assert ex.observe(order(), None).state == "WORKING"
 
 
@@ -96,7 +95,6 @@ def test_shadow_cancel_and_partial_qty():
     o = dict(order(), qty=10, filled_qty=4)
     assert ex.observe(o, q(T + 60, "9.90")).qty == 10      # 누적 체결 수량 (엔진이 원장 누적 4 와의 차이만 반영)
     assert ex.observe(dict(order(), qty=10), q(T + 60, "9.90")).qty == 10
-    assert ex.observe(dict(order("SELL", created_quote_as_of=T), qty=7), q(T + 60, "10.20")).qty == 7
     assert ex.observe(o, None).qty == 0
 
 
