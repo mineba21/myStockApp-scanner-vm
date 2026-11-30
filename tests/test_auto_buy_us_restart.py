@@ -293,6 +293,28 @@ def test_urgent_reaches_notifier_when_journal_unwritable(env, monkeypatch):
                for sev, text in env.notes)
 
 
+def test_direct_urgent_is_deduped_in_memory_for_an_hour(env, monkeypatch):
+    real = Store.set_runtime
+
+    def fake(db, k, value):
+        if k == "error_dedupe":                                   # 오류 이벤트 기록이 계속 실패한다
+            raise sqlite3.OperationalError("disk I/O error")
+        return real(db, k, value)
+    monkeypatch.setattr(Store, "set_runtime", staticmethod(fake))
+    env.engine._after_close = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("bug"))
+
+    def direct():
+        return [t for sev, t in env.notes if sev == "URGENT" and "TICK_ERROR" in t and "직접 전송" in t]
+    assert env.tick(at(MON, 17))["status"] == "ERROR"
+    assert env.tick(at(MON, 17, 0, 30))["status"] == "ERROR"
+    assert len(direct()) == 1                                     # 30초 뒤 같은 오류: 다시 보내지 않는다
+    env.tick(at(MON, 17, 59, 59))
+    assert len(direct()) == 1
+    env.tick(at(MON, 18, 0, 1))                                   # 3600초가 지나면 한 번 더
+    assert len(direct()) == 2
+    assert env.events("TICK_ERROR") == []
+
+
 def test_recovery_failed_reaches_notifier_when_hold_unwritable(env, monkeypatch):
     _put_bad_position(env)
     real = Store.set_runtime

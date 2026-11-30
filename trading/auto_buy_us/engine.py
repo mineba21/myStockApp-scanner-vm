@@ -54,6 +54,8 @@ RT_COOLDOWN = "api_cooldown_until"   # 429 쿨다운 종료 시각 (늘리기만
 RT_PHASE = "api_phase"               # 미확정 전송 표지 {pid, lock_acquired_at, started_at}
 RT_WORKER = "worker"                 # 잠금 보유자 {pid, lock_acquired_at, at}
 RT_HOLD = "recovery_hold"            # 복구 점검 실패 영속 보류 {reason, at, pid}. 사람만 지운다
+# 저널 기록 실패 시 직접 알림의 중복 억제 (프로세스 메모리만, 저널 상태 없음): (저널 경로, 오류 키) → 마지막 전송 시각
+_DIRECT_SENT: dict[tuple[str, str], float] = {}
 
 
 def _dec(v) -> Decimal | None:
@@ -146,7 +148,8 @@ class Engine:
                         Store.event(db, "URGENT", "RECOVERY_FAILED", now, reason=reason, problems=problems[:20])
                 except Exception:                      # 잠금 대기 초과 포함: 이번 tick 은 보류, 다음 tick 에 다시 점검
                     log.error("[자동매수 SHADOW] recovery_hold 기록 실패 (다음 tick 에 다시 점검)", exc_info=True)
-                    self._notify_direct("URGENT", "RECOVERY_FAILED", reason=reason,
+                    self._notify_direct("URGENT", "RECOVERY_FAILED", f"recovery|RECOVERY_FAILED: {reason[:ERROR_KEY_CHARS]}",
+                                        reason=reason,
                                         note="저널에 recovery_hold 를 기록하지 못했습니다. 다음 tick 에 다시 점검합니다.")
                 return "ERROR_HOLD"
             if phase is not None:
@@ -272,9 +275,9 @@ class Engine:
         except Exception:
             # 저널에 쓸 수 없으면 URGENT 만 직접 보낸다 (중복 억제 상태 없음: 실패가 이어지면 tick 마다 다시 보낸다).
             log.error("[자동매수 SHADOW] 오류 이벤트 기록 실패, URGENT 는 직접 알립니다", exc_info=True)
-            for level, kind, step, ctx, text, _key in errors:
+            for level, kind, step, ctx, text, key in errors:
                 if level == "URGENT":
-                    self._notify_direct(level, kind, step=step, error=text, **ctx)
+                    self._notify_direct(level, kind, key, step=step, error=text, **ctx)
 
     # ── 시장 어댑터 (tick 당 지연 생성) ───────────────────────────
     def _mkt(self):
@@ -858,10 +861,20 @@ class Engine:
         with self.store.tx() as db:
             db.execute("DELETE FROM abu_runtime WHERE key=?", (RT_PHASE,))
 
-    def _notify_direct(self, level: str, kind: str, **details):
-        """저널을 거치지 않고 바로 보낸다 (저널 기록 실패 시 URGENT 용, 최선 노력). 예외는 로그만 남긴다."""
+    def _notify_direct(self, level: str, kind: str, key: str, **details):
+        """저널을 거치지 않고 바로 보낸다 (저널 기록 실패 시 URGENT 용, 최선 노력). 예외는 로그만 남긴다.
+
+        같은 (저널, 오류 키)는 ERROR_DEDUPE_SEC 동안 한 번만 보낸다 (프로세스 메모리, 재시작하면 다시 보낸다).
+        """
         if self.notifier is None:
             return
+        now = self.clock()
+        for k in [k for k, t in _DIRECT_SENT.items() if now - t >= ERROR_DEDUPE_SEC]:
+            del _DIRECT_SENT[k]                         # 창 밖 항목 정리
+        dk = (self.store.path, key)
+        if dk in _DIRECT_SENT:
+            return
+        _DIRECT_SENT[dk] = now
         text = f"{kind} [저널 기록 실패, 직접 전송] {json.dumps(details, ensure_ascii=False, sort_keys=True, default=str)}"
         try:
             self.notifier(level, text)
