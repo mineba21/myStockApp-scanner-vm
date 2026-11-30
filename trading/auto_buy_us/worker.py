@@ -1,6 +1,7 @@
 """단일 작업자 잠금(flock)과 복구 정합성 점검. 저널 외의 자원(config·DB 모델)은 import 하지 않는다."""
 from __future__ import annotations
 
+import errno
 import fcntl
 import os
 import stat
@@ -43,9 +44,18 @@ class WorkerLock:
                 os.fchmod(fd, 0o600)
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except OSError:
-                os.close(fd)
-                return False
+            except OSError as e:
+                if e.errno in (errno.EWOULDBLOCK, errno.EAGAIN, errno.EACCES):
+                    os.close(fd)
+                    return False
+                raise LockFileRefused(f"잠금(flock)을 거는 중 예상하지 못한 오류가 났습니다: {self.path} ({e})") from e
+            # 열기와 잠금 사이에 파일이 바뀌었는지(삭제·교체) 확인한다.
+            try:
+                cur = os.stat(self.path, follow_symlinks=False)
+            except OSError as e:
+                raise LockFileRefused(f"잠금 파일이 사라졌거나 확인할 수 없습니다: {self.path} ({e})") from e
+            if (cur.st_ino, cur.st_dev) != (st.st_ino, st.st_dev):
+                raise LockFileRefused(f"잠금을 거는 사이 잠금 파일이 교체되었습니다: {self.path}")
         except BaseException:
             try:
                 os.close(fd)
@@ -54,9 +64,22 @@ class WorkerLock:
             raise
         self._fd = fd
         self.acquired_at = self._clock()
-        os.ftruncate(fd, 0)
-        os.pwrite(fd, f"{os.getpid()} {self.acquired_at}\n".encode(), 0)
+        try:  # 내용은 참고용이다. 실패해도 잠금은 유효하다.
+            os.ftruncate(fd, 0)
+            os.pwrite(fd, f"{os.getpid()} {self.acquired_at}\n".encode(), 0)
+        except OSError:
+            pass
         return True
+
+    def intact(self) -> bool:
+        """쥐고 있는 fd 가 지금 경로의 잠금 파일과 같은 파일인지(삭제·교체되지 않았는지) 확인한다."""
+        if self._fd is None:
+            return False
+        try:
+            a, b = os.fstat(self._fd), os.stat(self.path, follow_symlinks=False)
+        except OSError:
+            return False
+        return (a.st_ino, a.st_dev) == (b.st_ino, b.st_dev)
 
     def close(self) -> None:
         """테스트 전용: 프로세스 종료를 흉내 낸다."""

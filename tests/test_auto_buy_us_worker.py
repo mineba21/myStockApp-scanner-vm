@@ -57,7 +57,7 @@ def test_lock_busy_across_processes_and_released_on_death(tmp_path):
     jp = str(tmp_path / "j.sqlite")
     child = _spawn(HOLD_SCRIPT, jp)
     try:
-        assert child.stdout.readline().strip() == b"ok"
+        assert _read_line_timeout(child) == b"ok"
         lock = WorkerLock(jp)
         assert lock.try_acquire() is False
         child.kill()  # SIGKILL
@@ -72,7 +72,7 @@ def test_lock_released_when_holder_sigkilled_by_pid_and_fresh_process_acquires(t
     jp = str(tmp_path / "j.sqlite")
     child = _spawn(HOLD_SCRIPT, jp)
     try:
-        assert child.stdout.readline().strip() == b"ok"
+        assert _read_line_timeout(child) == b"ok"
         assert _try_in_subprocess(jp) == b"busy"
         os.kill(child.pid, signal.SIGKILL)
         child.wait(timeout=30)
@@ -82,16 +82,63 @@ def test_lock_released_when_holder_sigkilled_by_pid_and_fresh_process_acquires(t
         child.wait(timeout=30)
 
 
+def _read_line_timeout(proc, timeout=30):
+    import select
+    r, _, _ = select.select([proc.stdout], [], [], timeout)
+    assert r, "자식 프로세스 응답 시간 초과"
+    return proc.stdout.readline().strip()
+
+
 def test_lock_multi_process_contention_single_winner(tmp_path):
     jp = str(tmp_path / "j.sqlite")
     kids = [_spawn(HOLD_SCRIPT, jp) for _ in range(4)]
     try:
-        outs = sorted(k.stdout.readline().strip() for k in kids)
+        outs = sorted(_read_line_timeout(k) for k in kids)
         assert outs == [b"busy", b"busy", b"busy", b"ok"]
     finally:
         for k in kids:
             k.kill()
             k.wait(timeout=30)
+            k.stdout.close()
+
+
+def test_lock_replaced_between_open_and_flock_refused(tmp_path, monkeypatch):
+    import fcntl as _fcntl
+    jp = str(tmp_path / "j.sqlite")
+    real = _fcntl.flock
+
+    def racing_flock(fd, op):
+        real(fd, op)
+        os.unlink(jp + ".lock")
+        Path(jp + ".lock").write_text("")
+    monkeypatch.setattr("trading.auto_buy_us.worker.fcntl.flock", racing_flock)
+    lock = WorkerLock(jp)
+    with pytest.raises(LockFileRefused):
+        lock.try_acquire()
+    assert not lock.held()
+
+
+def test_intact_detects_replaced_lock_file(tmp_path):
+    jp = str(tmp_path / "j.sqlite")
+    a = WorkerLock(jp)
+    assert a.try_acquire() and a.intact()
+    os.unlink(a.path)
+    Path(a.path).write_text("")
+    assert not a.intact()
+    a.close()
+
+
+def test_flock_unexpected_errno_refused(tmp_path, monkeypatch):
+    import errno
+    jp = str(tmp_path / "j.sqlite")
+
+    def bad(fd, op):
+        raise OSError(errno.EBADF, "bad")
+    monkeypatch.setattr("trading.auto_buy_us.worker.fcntl.flock", bad)
+    lock = WorkerLock(jp)
+    with pytest.raises(LockFileRefused):
+        lock.try_acquire()
+    assert not lock.held()
 
 
 def test_lock_held_across_calls_and_second_instance_busy(tmp_path):
@@ -186,6 +233,11 @@ def test_consistency_ok_for_fresh_and_legacy_lot(store):
     db = store.connect()
     db.execute("BEGIN")
     _put_position(db, 10, fills=(4, 6))
+    db.execute("COMMIT")
+    assert consistency_problems(db) == []
+    # CLOSED 포지션은 체결 합이 달라도 무시한다.
+    db.execute("BEGIN")
+    pid = _put_position(db, 99, state="CLOSED", opened_at=20.0, fills=(1,))
     db.execute("COMMIT")
     assert consistency_problems(db) == []
     db.close()
