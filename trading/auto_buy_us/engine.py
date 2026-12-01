@@ -4,7 +4,8 @@
   잡지 못하면 BUSY, 잠금 파일이 안전하지 않거나 교체되었으면 LOCK_REFUSED (HTTP·저널 쓰기 없음).
 - 잠금 획득 직후 복구 점검(HTTP 없음)을 통과해야 정상 tick 이 시작된다. `recovery_hold` 가 있거나 정합성이 깨졌으면
   ERROR_HOLD (영속 `recovery_hold` 키를 사람이 지울 때까지, 자동 해소 없음), DB 잠금 대기 초과면 RECOVERY_RETRY.
-  (연속 오류 5회 보류 `consecutive_errors` 는 별개의 일시 보류다: 주문 시작·재주문만 막고 다음 유효 시세에서 풀린다.)
+  (연속 오류 5회 보류 `consecutive_errors` 는 별개의 일시 보류다: 주문 시작·재주문·가상 손절 실행·급변 재확인을 멈추고
+  다음 유효 시세에서 풀린다. 계획은 막지 않는다.)
 - HTTP 는 잠금 획득 + `startup_cooldown_sec`(60초)과 저널 `api_cooldown_until` 중 늦은 시각 이후에만 보낸다.
 - tick 의 첫 HTTP 전에 `api_phase` 를 기록하고 tick 이 끝나면 지운다. 남아 있으면 직전 작업자가 응답을 다 받지 못했다.
 - 모든 키움 호출은 DB 트랜잭션 밖에서 한다. 종목당 시세는 tick 안에서 한 번만 조회하고, 그 종목의 모든 주문·포지션을
@@ -495,7 +496,7 @@ class Engine:
         - OPEN_PRIOR_BUY: pday 보다 이전 세션의 BUY 가 아직 열려 있다 (만료·취소 확정 실패 등)
         - RECOVERY_HOLD: 복구 점검 보류 키(사람만 지운다)가 남아 있다
         연속 오류 보류는 계획 보류 사유가 아니다: 시세 조회가 있어야 오류가 풀리므로 계획까지 막으면 교착된다. 그 보류는 다음
-        세션의 주문 시작(BLOCKED ERROR_HOLD, 8.1-6)만 막고 첫 유효 시세에서 풀린다.
+        세션의 주문 시작(BLOCKED ERROR_HOLD, 8.1-6)·재주문·가상 손절 실행·급변 재확인을 멈추며 첫 유효 시세에서 풀린다.
         """
         with self.store.read() as db:
             prior = db.execute(f"SELECT 1 FROM abu_orders WHERE side='BUY' AND state IN ({_OPEN_MARKS}) "
@@ -761,8 +762,10 @@ class Engine:
                     if not held:
                         confirms.append((p["id"], q.price))
                     continue
+                if v.action == "TRIGGER" and held:
+                    continue        # 보류 중 청산 유보: 기준 시세(손절가 이하 첫 유효 시세)를 갱신하지 않는다 (D2)
                 ledger.set_last_price(db, p["id"], q.price, now)
-                if v.action == "TRIGGER" and not held:
+                if v.action == "TRIGGER":
                     self._stop_exit(db, p["id"], v.ref, q_id, now, late)
         return confirms
 
@@ -1047,10 +1050,10 @@ class Engine:
         dk = (self.store.path, key)
         if dk in _DIRECT_SENT:
             return
-        _DIRECT_SENT[dk] = now
         text = f"{kind} [저널 기록 실패, 직접 전송] {json.dumps(details, ensure_ascii=False, sort_keys=True, default=str)}"
         try:
-            self.notifier(level, text)
+            if self.notifier(level, text):
+                _DIRECT_SENT[dk] = now              # 전송 성공(truthy)일 때만 중복 억제 시작 (실패하면 다음 tick 에 다시 보낸다)
         except Exception:
             log.warning("[자동매수 SHADOW] 직접 알림 전송 실패", exc_info=True)
 

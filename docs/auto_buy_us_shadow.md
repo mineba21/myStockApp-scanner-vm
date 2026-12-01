@@ -77,12 +77,13 @@ VM 배포, 저널 Migration 실행, SHADOW 활성화는 **하지 않았고** 각
 - `LOCK_REFUSED`: 잠금 파일이 심볼릭 링크, 일반 파일 아님, 하드 링크 2개 이상, 다른 사용자 소유, 열기·잠금 사이 inode 불일치, 예상 밖 flock 오류이거나, 잡은 뒤 파일이 삭제·교체되었을 때(`intact()`). 이 경우 HTTP 0, 저널 쓰기 0, runner가 `URGENT`(하루 한 번)를 보낸다. 사람이 확인하고 프로세스를 다시 시작한다.
 - 한계: `intact()`는 **tick 시작 시에만** 확인한다. tick 도중 잠금 파일이 교체되면 새 작업자가 그 tick의 남은 부분과 겹칠 수 있다. 새 작업자의 HTTP는 시작 60초 쿨다운이 막는다.
 - 멈춘(hang) 프로세스는 잠금을 계속 쥐어 자동매수가 멈춘다. 불확실하면 보류한다는 원칙에 맞으므로 받아들이며, heartbeat의 PID·시각을 외부에서 점검한다.
+- heartbeat·worker 키는 tick이 끝(`_finish`)에서 갱신한다. 따라서 `ERROR_HOLD`(복구 보류), `RECOVERY_RETRY`, `LOCK_REFUSED`, `BUSY`로 끝난 tick은 갱신하지 않는다. 외부 heartbeat 점검은 오래된 heartbeat를 "보류 또는 멈춤"으로 읽고, `URGENT` 알림과 `recovery_hold` 키를 함께 확인한다.
 - **운영 항목:** SHADOW 활성화 전에 실제 VM의 **로컬 디스크**에서 flock이 동작하는지 확인한다(NFS 금지). 앱 systemd 유닛과 uvicorn worker 수도 확인한다(worker가 여러 개여도 하나만 작업자가 된다).
 
 ### 재시작 복구 (잠금 획득 직후, HTTP 없음)
 
 1. runtime `recovery_hold`가 있으면 곧바로 `ERROR_HOLD`.
-2. `PRAGMA quick_check`가 `ok`이고 `OPEN` 포지션 수량이 연결된 BUY 체결 합과 같은지(abu0001 시절 로트는 진입 주문 체결과 비교) 점검한다. 저널을 읽지 못해도 보류한다.
+2. `PRAGMA quick_check`가 `ok`이고 `OPEN` 포지션 수량이 연결된 BUY 체결 합과 같은지(abu0001 시절 로트는 진입 주문 체결과 비교) 점검한다. 저널을 읽지 못해도 보류한다. 이 점검(`consistency_problems`)은 `OPEN` 로트만 본다(`NEEDS_REVIEW` 로트는 제외). "(전략, 종목)마다 열린 BUY는 하나"는 복구 점검이 아니라 고유 인덱스(`abu_order_open`)가 강제하며 `schema_status`가 그 인덱스 존재를 검증한다.
 3. 실패하면 `recovery_hold`를 영속 기록하고 `URGENT RECOVERY_FAILED`를 보낸다. 기록 실패(DB 잠금)면 이번 tick만 보류하고 다음 tick에 다시 점검하며 URGENT를 직접 보낸다. DB 잠금 대기 초과로 읽지 못하면 영속 보류하지 않고 `RECOVERY_RETRY`다.
 4. 직전 작업자의 `api_phase`가 남아 있으면 `WARN API_PHASE_UNCLOSED`를 남긴다(응답을 다 받지 못하고 끝났다는 뜻, 감사용).
 5. **쿨다운:** `max(잠금 획득 시각 + 60초, api_cooldown_until)`까지 HTTP를 보내지 않는다(`startup_cooldown_sec=60`, 테스트에서만 바꿀 수 있고 환경변수는 없다). 기준이 프로세스 시작이 아니라 잠금 획득 시각이라, 이전 작업자가 429를 기록하기 전에 죽어도 60초가 지켜진다. 쿨다운 중에도 `CANCEL_REQUESTED` 확인 등 로컬 처리는 한다.
@@ -183,7 +184,7 @@ WORKING ──(마감 도래, 10:30 처리를 못 한 경우, 관측 공백 없�
 - **매수 사이클 = 계획 1건**(`decision_id`). ENTRY 1건 + REPLACE 최대 3건. 사이클 상태는 주문 행에서 계산한다(열린 주문 있음 = 진행, 주문이 있고 열린 주문이 없음 = 영구 종료). 그래서 종료된 사이클은 다시 열리지 않는다(7%에 닿은 뒤 가격이 내려와도).
 - 같은 tick 처리 순서: 체결 판정 → 종료 조건 → 재주문 요청.
 - 시각 판정(시작 30분, 10:30)은 `max(쓰기 시각, 시세 수신 시각)`으로 한다. 10:29:59에 보낸 조회가 10:30:01에 돌아오면 REPLACE를 만들지 않고 `WINDOW_END`로 끝낸다.
-- 관측 공백: WORKING 동안 그 종목의 유효 시세 간격이 5분(`gap_max_sec=300`)을 넘은 구간이 하나라도 있으면. 그 구간의 지정가 이하 거래를 알 수 없으므로 정상 미체결로 세지 않는다.
+- 관측 공백: WORKING 동안 그 종목의 유효 시세 간격이 5분(`gap_max_sec=300`)을 넘은 구간이 하나라도 있으면. 그 구간의 지정가 이하 거래를 알 수 없으므로 정상 미체결로 세지 않는다. 장 마감 만료는 엔진이 `EXPIRED_UNOBSERVED`로 기록하고, 10:30 `WINDOW_END`·재주문 취소로 끝난 미체결은 상태가 `CANCELLED`로 남으므로 **보고가** 주문별 WORKING 구간(생성~min(종료, 10:30))의 `abu_quotes`로 같은 공백 판정을 해 미관측으로 센다(체결률 분모 제외, 일일 보고의 미관측 건수에 포함).
 - 종료 상태는 바뀌지 않는다 (트리거로 UPDATE/DELETE 거부). 정정은 새 `abu_system_events` 기록으로만 한다.
 - 진입 판단(`abu_decisions.verdict`)은 `PLANNED`, `INELIGIBLE`, `HELD`, `RANK_CUT`, `SIZE_ZERO`, `EXCHANGE_UNRESOLVED` 등으로 남는다.
 
@@ -387,7 +388,7 @@ python -m scripts.auto_buy_us_journal_migrate --journal "$AUTO_BUY_US_RT_JOURNAL
 |---|---|---|
 | `AUTO_BUY_US_RT_MODE` | `OFF` | `OFF` 또는 `SHADOW`. 그 밖의 값(`LIVE` 포함)은 OFF 처리 + 경고 |
 | `AUTO_BUY_US_RT_JOURNAL_PATH` | 없음 | 전용 저널 SQLite 경로. S01 저널과 같으면 OFF |
-| `AUTO_BUY_US_RT_KILL` | `false` | `1/true/yes/on`이면 tick은 heartbeat만 남기고 판단·조회를 하지 않는다 (`KILLED`) |
+| `AUTO_BUY_US_RT_KILL` | `false` | `1/true/yes/on`이면 키움 조회·판단을 하지 않고 DB 정리만 한다: 기한이 지난 PLANNED → `BLOCKED(KILLED)`, 10:30 지난 WORKING 취소 확정 (`KILLED`). 위 "tick" 4번과 같다 |
 | `AUTO_BUY_US_RT_EXTRA_CLOSED_DATES` | 없음 | 쉼표 구분 `YYYY-MM-DD`. 임시 휴장일. 형식 오류면 OFF 처리 |
 | `AUTO_BUY_US_RT_EXTRA_EARLY_CLOSE_DATES` | 없음 | 쉼표 구분 `YYYY-MM-DD`. 임시 조기폐장일. 형식 오류면 OFF 처리 |
 
@@ -438,7 +439,7 @@ python -m scripts.auto_buy_us_journal_migrate --journal "$AUTO_BUY_US_RT_JOURNAL
 
 마감 후 `DAILY_REPORT` 이벤트가 Slack/Telegram으로 전송되고 저널에도 남는다.
 
-- 첫 줄이 `⚠ 미완료 데이터 포함`이면 `INCOMPLETE`인 날, 시세 없는 포지션(`UNPRICED`), 미관측 매수(`EXPIRED_UNOBSERVED`, `NOT_STARTED`), 또는 그 뉴욕 날짜의 `URGENT` 이벤트가 있다는 뜻이다. 해당 지표는 '불명 포함' 범위로 읽는다.
+- 첫 줄이 `⚠ 미완료 데이터 포함`이면 `INCOMPLETE`인 날, 시세 없는 포지션(`UNPRICED`), 미관측 매수(`EXPIRED_UNOBSERVED`, `NOT_STARTED`, 관측 공백이 있는 `WINDOW_END` 취소), 또는 그 뉴욕 날짜의 `URGENT` 이벤트가 있다는 뜻이다. 해당 지표는 '불명 포함' 범위로 읽는다.
 - 직전 보고일과 이 날 사이에 일 성과가 없는 세션일이 있으면 `보고 누락: …`으로 나열한다 (기본 거래 달력 기준이라 `AUTO_BUY_US_RT_EXTRA_CLOSED_DATES` 임시 휴장일도 누락으로 보일 수 있다).
 - 섹션: 계획 근거(신호일 수집 상태 `CAPTURED`/`MISSED`/`NO_SIGNAL_SCAN`/`기록 없음`, 전략별 판단 verdict 건수), 감시(종목·정상/무효 시세·최대 지연), 주문(방향·상태별 건수), 포지션·손절, API(TR·결과별 호출, 429), 오류·이벤트(레벨·종류별), 전략별 지표.
 - "평가됨"의 정의는 하나다: 포지션은 보고일(뉴욕 날짜)에 유효 시세(`last_valid_at`)가 있을 때만 그날 평가된 것이다. 일 평가, 평균 R(미청산 포함), Current Heat가 모두 이 정의를 쓴다. 전일 가격이나 체결가는 평가로 치지 않는다.
@@ -463,7 +464,7 @@ python -m scripts.auto_buy_us_journal_migrate --journal "$AUTO_BUY_US_RT_JOURNAL
 | URGENT | `AUTH_FAILED` | 인증 실패 (아래 S01 호환 절) |
 | WARN | `API_PHASE_UNCLOSED` | 직전 작업자가 tick 응답을 다 받기 전에 끝남. 쿨다운 적용 |
 | WARN | `LEDGER_BUSY` | SQLite 잠금 대기(2초) 초과. 다음 tick에 재처리 |
-| WARN | `API_PHASE_WRITE_FAILED` | `api_phase` 기록 실패로 그 tick은 HTTP 없음 |
+| URGENT | `API_PHASE_WRITE_FAILED` | `api_phase` 기록 실패로 그 tick은 HTTP 없음 (DB가 잠겨 있을 때만 `LEDGER_BUSY` WARN으로 낮춘다) |
 | WARN | `POSITION_NEEDS_REVIEW` | 포지션 검토 필요(급변 재확인 불일치) |
 | WARN | `SLEEVE_INIT_PENDING` | 가상 자금 초기화 대기(계좌 스냅샷 불완전). 재시도 중 |
 | WARN | `DUPLICATE_TICKER_ROWS` | 한 스캔의 중복 티커 행. Strict 통과 행을 사용 |

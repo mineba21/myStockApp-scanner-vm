@@ -8,8 +8,9 @@ import json
 from datetime import date, datetime, time as dtime, timedelta, timezone
 from decimal import ROUND_HALF_EVEN, ROUND_HALF_UP, Decimal
 
+from trading.auto_buy_us.fill_model import has_gap
 from trading.auto_buy_us.ledger import lot_cost, sleeve_inputs
-from trading.auto_buy_us.settings import STRATEGIES
+from trading.auto_buy_us.settings import STRATEGIES, Settings
 from trading.auto_buy_us.sizing import unit_cost, unit_proceeds
 from trading.auto_buy_us.store import Store
 from trading.auto_stop.us_calendar import NEW_YORK, ny_date, session_for
@@ -23,6 +24,9 @@ STOP_ASSUMPTION = ("가상 손절은 손절가 이하 첫 유효 시세(급변 �
 LATE_MARK = "지연 생성: 현금·평가는 생성 시점 원장 기준"
 OPEN_ORDER_STATES = ("PLANNED", "WORKING", "CANCEL_REQUESTED", "UNKNOWN")
 UNSTARTED_ENTRY_STATES = ("PLANNED", "NOT_STARTED", "SKIPPED_OPEN", "BLOCKED")
+# 보고는 엔진 설정을 받지 않으므로 관측 공백 판정은 설정 기본값(공백 300초, 관리 창 개장+60분)을 쓴다 (둘 다 env 로 바꾸지 않는다)
+GAP_MAX_SEC = Settings.__dataclass_fields__["gap_max_sec"].default
+BUY_MANAGE_MIN = Settings.__dataclass_fields__["buy_manage_min"].default
 
 
 def _m(x) -> str:
@@ -90,6 +94,31 @@ def trades(db, strategy: str) -> list[dict]:
     return out
 
 
+def _window_gap(db, session_day: str | None, orders: list) -> bool:
+    """WORKING 이었던 구간(주문 생성~min(종료, 관리 창 끝))에 유효 시세 공백이 하나라도 있으면 True.
+
+    10:30 WINDOW_END·재주문 취소로 끝난 미체결은 만료 경로(_expire_due)를 거치지 않으므로 보고 쪽에서 같은 기준으로 판정한다.
+    구간을 알 수 없는 주문(종료 시각·세션 없음)은 판정하지 않는다.
+    """
+    try:
+        sess = session_for(date.fromisoformat(session_day)) if session_day else None
+    except ValueError:
+        sess = None
+    if sess is None:
+        return False
+    manage_end = sess.open_ts + BUY_MANAGE_MIN * 60
+    for o in orders:
+        if o["state"] != "CANCELLED" or o["ended_at"] is None:
+            continue
+        start, end = o["created_at"], min(o["ended_at"], manage_end)
+        valid = [r[0] for r in db.execute(
+            "SELECT received_at FROM abu_quotes WHERE ticker=? AND valid=1 AND received_at BETWEEN ? AND ?",
+            (o["ticker"], start, end))]
+        if has_gap(valid, start, end, GAP_MAX_SEC):
+            return True
+    return False
+
+
 def _cycles(db, strategy: str | None = None) -> list[dict]:
     """BUY 주문을 사이클(decision_id)로 묶고 시작·종료·체결 여부를 분류한다."""
     sql = "SELECT * FROM abu_orders WHERE side='BUY'" + (" AND strategy=?" if strategy else "") + " ORDER BY id"
@@ -106,12 +135,16 @@ def _cycles(db, strategy: str | None = None) -> list[dict]:
         reason = None
         if ended:
             reason = "FILLED" if last["state"] == "FILLED" else (last["end_reason"] or last["state"])
+        filled = any(o["state"] == "FILLED" or o["id"] in filled_orders for o in orders)
+        gap = ended and not filled and last["state"] != "EXPIRED_UNOBSERVED" and _window_gap(
+            db, orders[0]["session_day"], orders)
         out.append({
             "key": key, "orders": orders, "day": orders[0]["session_day"],
             "started": entry["state"] not in UNSTARTED_ENTRY_STATES,
-            "unobserved": last["state"] == "EXPIRED_UNOBSERVED",
-            "unobserved_any": last["state"] in UNOBSERVED_STATES,
-            "filled": any(o["state"] == "FILLED" or o["id"] in filled_orders for o in orders),
+            "unobserved": last["state"] == "EXPIRED_UNOBSERVED" or gap,
+            "unobserved_any": last["state"] in UNOBSERVED_STATES or gap,
+            "gap_unobserved": gap,
+            "filled": filled,
             "ended": ended, "end_reason": reason,
             "replaces": sum(1 for o in orders if o["kind"] == "REPLACE"),
             "unresolved": sum(1 for o in orders if o["state"] in ("CANCEL_REQUESTED", "UNKNOWN")),
@@ -323,6 +356,7 @@ def daily_report(db, session_day: str, *, late: bool = False) -> str:
     unobserved = db.execute(
         "SELECT COUNT(*) FROM abu_orders WHERE side='BUY' AND session_day=? AND state IN (?,?)",
         (session_day, *UNOBSERVED_STATES)).fetchone()[0]
+    unobserved += sum(1 for c in _cycles(db) if c["day"] == session_day and c["gap_unobserved"])
     urgent = db.execute("SELECT COUNT(*) FROM abu_system_events WHERE level='URGENT' AND at>=? AND at<?",
                         (lo, hi)).fetchone()[0]
     flagged = (late or unobserved > 0 or urgent > 0

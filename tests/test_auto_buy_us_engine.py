@@ -987,3 +987,46 @@ def test_report_read_failure_does_not_skip_plan(env, monkeypatch):
     assert env.q("SELECT * FROM abu_decisions WHERE ticker='CCC' AND verdict='PLANNED'")
     ev = env.events("LEDGER_BUSY") + env.events("REPORT_FAILED")
     assert ev
+
+
+def test_held_trigger_defers_exit_without_moving_reference_price(env):
+    """연속 오류 보류 중 손절 트리거는 청산을 미루되 기준 시세(last_valid_price)를 갱신하지 않는다 (D2).
+    보류가 풀린 뒤 첫 손절가 이하 유효 시세에서 그 시세로 청산한다 (중간 반등이 청산을 지우지 않는다)."""
+    _open_position(env)
+    before = env.q("SELECT id, last_valid_price FROM abu_positions ORDER BY id")
+    with env.store.tx() as db:
+        Store.set_runtime(db, "consecutive_errors", env.settings.max_consecutive_errors)
+    env.market.set_price("AAA", D(85))
+    out = env.tick(at(TUE, 9, 40))
+    assert out["status"] == "ERROR_HOLD"
+    after = env.q("SELECT id, state, last_valid_price FROM abu_positions ORDER BY id")
+    assert {p["state"] for p in after} == {"OPEN"}                       # 보류 중에는 청산 없음
+    assert [p["last_valid_price"] for p in after] == [p["last_valid_price"] for p in before]
+    assert not _runtime(env, "consecutive_errors")                        # 유효 시세로 보류는 풀렸다
+    env.market.set_price("AAA", D(84))
+    env.tick(at(TUE, 9, 43))
+    closed = env.q("SELECT state, exit_price FROM abu_positions WHERE state='CLOSED'")
+    assert closed and {p["exit_price"] for p in closed} == {"84"}        # 풀린 뒤 첫 유효 시세에서 청산
+
+
+def _window_end_metrics(env, price):
+    from tests.auto_buy_us_fakes import ScriptedExecutor
+    from trading.auto_buy_us import report
+    env.use(ScriptedExecutor(never_fill=True))
+    env.plan_monday(("AAA",))
+    env.market.set_price("AAA", price)
+    env.run(TUE, (9, 31), (10, 33))
+    with env.store.read() as db:
+        return report.metrics(db, "B00", "2026-11-24"), report.daily_report(db, "2026-11-24")
+
+
+def test_window_end_cancel_with_observation_gap_is_unobserved(env):
+    """10:30 WINDOW_END 로 끝난 미체결도 WORKING 구간 공백이 있으면 정상 미체결이 아니다 (체결률 분모 제외, 미관측 1)."""
+    m, text = _window_end_metrics(env, lambda t: None if at(TUE, 9, 40) <= t < at(TUE, 10, 29) else D(105))
+    assert m["unobserved"] == 1 and m["fill_rate"] is None
+    assert "미관측 매수 3건" in text          # 전략 3개 각각 1건
+
+
+def test_window_end_cancel_without_gap_counts_as_unfilled(env):
+    m, _text = _window_end_metrics(env, D(105))
+    assert m["unobserved"] == 0 and m["fill_rate"] == 0.0

@@ -591,3 +591,23 @@ def test_sigkilled_worker_mid_tick_next_process_recovers(env):
     assert _runtime(env, "api_phase") is None                     # 새 작업자 tick 정상 종료로 지워졌다
     env.tick(at(MON, 17, 1, 10), eng)
     assert env.market.calls and env.market.calls[0][0] >= at(MON, 17, 1, 10)
+
+
+def test_direct_urgent_dedupe_starts_only_after_successful_send(env, monkeypatch):
+    """직접 전송이 거부(False)되면 중복 억제를 시작하지 않아 다음 tick 에 다시 보낸다."""
+    real = Store.set_runtime
+
+    def fake(db, k, value):
+        if k == "error_dedupe":
+            raise sqlite3.OperationalError("disk I/O error")
+        return real(db, k, value)
+    monkeypatch.setattr(Store, "set_runtime", staticmethod(fake))
+    env.engine._after_close = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("bug"))
+    attempts: list = []
+    env.engine.notifier = lambda sev, text: attempts.append(text) or len(attempts) > 1   # 첫 시도만 False
+    assert env.tick(at(MON, 17))["status"] == "ERROR"
+    assert len(attempts) == 1
+    assert env.tick(at(MON, 17, 0, 30))["status"] == "ERROR"
+    assert len(attempts) == 2                                     # 실패 뒤 바로 재전송
+    env.tick(at(MON, 17, 1))
+    assert len(attempts) == 2                                     # 성공 뒤에는 억제
