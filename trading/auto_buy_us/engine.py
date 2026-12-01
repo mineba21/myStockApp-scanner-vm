@@ -235,7 +235,7 @@ class Engine:
         try:
             status = self._work_inner(now, clk, held)
         except AuthFailed as exc:
-            self._auth_failed(now, exc, "read")
+            self._auth_failed(self.clock(), exc, "read")      # 관측 시각 기준 (#7): tick 시작 시각이 아니다
             self._save_token_flag()
             return "AUTH_ERROR"
         with self.store.read() as db:
@@ -862,12 +862,14 @@ class Engine:
             elif q.invalid_reason != AFTER_CLOSE:       # 마감 이후 시세는 조회 오류가 아니다
                 invalid_n += 1
             try:
-                self._process_ticker(market, ticker, ex, q, clk, held)
+                # 첫 유효 시세가 보류를 푼다 (#4): 그 시세부터 손절·급변 재확인은 정상 처리한다 (stop_held=False).
+                # 새 매수 시작·재주문은 이 시세에서도 보류 그대로다 (PLANNED → BLOCKED(ERROR_HOLD), 보수적 해석).
+                self._process_ticker(market, ticker, ex, q, clk, held, stop_held=held and not q.valid)
             except (RateLimited, BudgetExhausted) as exc:
                 rate_limited = rate_limited or isinstance(exc, RateLimited)
                 break
             if held and q.valid:
-                break
+                break                                   # 보류 중 조회는 1건뿐이다 (_watch 가 1건으로 제한)
         if valid_n:
             self._auth_ok(self.clock())
             self._set_errors(0)
@@ -890,7 +892,7 @@ class Engine:
                     ledger.end_buy(db, o["id"], to, reason, now)
                     self.actions[to.lower()] += 1
 
-    def _process_ticker(self, market, ticker, ex, q, clk, held: bool):
+    def _process_ticker(self, market, ticker, ex, q, clk, held: bool, stop_held: bool | None = None):
         now = self.clock()
         confirms: list = []
         try:
@@ -898,16 +900,18 @@ class Engine:
                 q_id = ledger.record_quote(db, q)
                 self.actions["quotes"] += 1
                 if q.valid:
-                    confirms = self._apply_quote(db, ticker, q, q_id, now, clk, held)
+                    confirms = self._apply_quote(db, ticker, q, q_id, now, clk, held,
+                                                 held if stop_held is None else stop_held)
         except Exception as exc:
             self._note_error("ticker_tx", {"ticker": ticker}, exc)
             return
         if confirms:
             self._confirm(market, ticker, ex, confirms, clk)
 
-    def _apply_quote(self, db, ticker, q, q_id, now, clk, held: bool) -> list:
+    def _apply_quote(self, db, ticker, q, q_id, now, clk, held: bool, stop_held: bool | None = None) -> list:
         """그 종목의 열린 BUY → 포지션 순서로 유효 시세 q 를 적용한다. 급변 재확인이 필요한 (로트 id, 첫 시세) 목록을 돌려준다."""
         s = self.settings
+        stop_held = held if stop_held is None else stop_held    # 손절·재확인에만 쓰는 보류 (#4: 회복 시세는 False)
         today = clk.session.day.isoformat()
         orders = [dict(r) for r in db.execute(
             _ORDER_SQL + f"WHERE o.ticker=? AND o.side='BUY' AND o.state IN ({_OPEN_MARKS}) ORDER BY o.id",
@@ -935,10 +939,10 @@ class Engine:
                 v = stop_check(_LATE_STOP if late else Decimal(p["initial_stop"]), q.price,
                                _dec(p["last_valid_price"]), s)
                 if v.action == "CONFIRM":
-                    if not held:
+                    if not stop_held:
                         confirms.append((p["id"], q.price))
                     continue
-                if v.action == "TRIGGER" and held:
+                if v.action == "TRIGGER" and stop_held:
                     continue        # 보류 중 청산 유보: 기준 시세(손절가 이하 첫 유효 시세)를 갱신하지 않는다 (D2)
                 ledger.set_last_price(db, p["id"], q.price, now)
                 if v.action == "TRIGGER":
@@ -999,14 +1003,18 @@ class Engine:
                 ref = res.ref
             self.actions["buy_" + ledger.start_buy(db, o["id"], q_id, q, verdict, ref, now).lower()] += 1
             return
-        # WORKING: 체결 판정 → 종료 조건 → 10:30 → 재주문 요청 (7.2)
+        # WORKING: 10:30 선검사 → 체결 판정 → 종료 조건 → 재주문 요청 (7.2)
+        # 10:30 이후 수신 시세로는 가상 체결을 추론하지 않는다 (#2). 기한 뒤 반영하는 체결은 취소 확인에서 executor 가
+        # 보고한 것(CancelResult.fill_qty)뿐이다.
         o["filled_qty"] = ledger.filled_qty(db, o["id"])
-        obs = ex.observe(o, q)
-        if self._apply_fill(db, o, obs.state == "FILLED", obs.qty, obs.price, q_id, now, obs.basis):
-            return
-        reason = end_condition(S, K, P)
-        if reason is None and t_eff >= self._manage_end(o["session_day"]):
+        reason = None
+        if t_eff >= self._manage_end(o["session_day"]):
             reason = "WINDOW_END"
+        else:
+            obs = ex.observe(o, q)
+            if self._apply_fill(db, o, obs.state == "FILLED", obs.qty, obs.price, q_id, now, obs.basis):
+                return
+            reason = end_condition(S, K, P)
         if (reason is None and not held and now - o["created_at"] >= s.replace_after_sec
                 and ledger.replace_count(db, o["decision_id"]) < s.max_replaces_per_session):
             v = self._reprice(db, o, P)
