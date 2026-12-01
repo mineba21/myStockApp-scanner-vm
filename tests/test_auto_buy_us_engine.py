@@ -36,9 +36,11 @@ class Env:
         self.path = str(tmp_path / "j.sqlite")
         upgrade_journal(self.path, allow_create=True)
         self.store = Store(self.path)
+        # 검증 토큰 두 개를 기본으로 켠다 (rev4 10장 7). 토큰 없는 경우는 test_auto_buy_us_preopen 전용 시험이 맡는다.
         self.settings = dataclasses.replace(Settings.from_env(), mode="SHADOW", journal_path=self.path,
                                             calls_per_sec=1000.0, per_tr_per_sec=1000.0,
-                                            startup_cooldown_sec=0)    # 재시작 쿨다운은 test_auto_buy_us_restart 몫
+                                            startup_cooldown_sec=0,    # 재시작 쿨다운은 test_auto_buy_us_restart 몫
+                                            verified_contracts=frozenset({"USA20101_PREOPEN", "USA20101_HIGH_SCOPE"}))
         self.clock = FakeClock(at(MON, 17))
         self.lock = WorkerLock(self.path, self.clock)                  # 이 Env 의 모든 엔진이 같은 작업자(같은 잠금)
         self.budget = CallBudget(self.settings, self.clock, self.clock.sleep)
@@ -47,6 +49,10 @@ class Env:
         self.reports: list = []
         self.report_late: list = []
         self.report_fail: set = set()           # 이 날짜의 보고는 실패한다 (보고 재시도 시험)
+        # 장전 검사 시험 보조 (rev4 H2): tick 이 거래일의 장전 창(09:25~09:29:30 ET)을 창 안 tick 없이 건너뛰면 먼저
+        # 그날 09:26 tick 을 돈다 (FakeMarket 장전 관측 기본값 = 시세 대본). 장전 전용 시험은 False 로 끈다.
+        self.auto_preopen = True
+        self._last_tick: float | None = None
         self.engine = self.new_engine("A")
 
     def new_engine(self, label, settings=None, market=None, lock=None, executor=None):
@@ -81,8 +87,24 @@ class Env:
                   utc_naive(datetime(day.year, day.month, day.day, 16, 40, tzinfo=NEW_YORK)), rows)
 
     def tick(self, t, engine=None):
+        if self.auto_preopen:
+            self._preopen_catch_up(t, engine)
         self.clock.set(t)
+        self._last_tick = t
         return (engine or self.engine).tick()
+
+    def _preopen_catch_up(self, t, engine):
+        from trading.auto_stop.us_calendar import ny_date, session_for
+        last = self._last_tick if self._last_tick is not None else self.clock.t
+        d, end = ny_date(last), ny_date(t)
+        while d <= end:
+            if session_for(d, extra_closed=self.settings.extra_closed_dates,
+                           extra_early=self.settings.extra_early_close_dates) is not None:
+                if last < at(d, 9, 25) and t >= at(d, 9, 29, 30):
+                    self.clock.set(at(d, 9, 26))
+                    self._last_tick = at(d, 9, 26)
+                    (engine or self.engine).tick()
+            d += timedelta(days=1)
 
     def run(self, day, start, end, step=3, engine=None):
         """start~end(분 단위 (hh,mm)) 를 step 분 간격으로 tick."""
@@ -283,6 +305,7 @@ def test_missed_window_end_expires_by_observation_gap(env, monkeypatch):
 
 def test_not_started_without_quote(env):
     env.plan_monday(("AAA",))
+    env.market.set_preopen("AAA", 100)                  # 장전 통과 (rev4 H2). 정규장 시세만 없다
     env.market.set_price("AAA", None)
     env.tick(at(TUE, 9, 31))
     env.tick(at(TUE, 9, 45))
@@ -361,6 +384,8 @@ def test_error_hold_after_5_errors(env):
     env.plan_monday()
     env.market.set_price("AAA", None)
     env.market.set_price("BBB", None)
+    env.market.set_preopen("AAA", 100)                  # 장전 통과 (rev4 H2). 정규장 시세만 무효
+    env.market.set_preopen("BBB", 100)
     for m in range(31, 36):
         assert env.tick(at(TUE, 9, m))["status"] == "OK"
     n = len([c for c in env.market.calls if c[1] == "quote"])
@@ -383,7 +408,7 @@ def test_429_skips_rest_of_tick(env):
     env.market.rate_limited = {"BBB"}
     n = len(env.market.calls)
     out = env.tick(at(TUE, 9, 31))
-    assert [c[2] for c in env.market.calls[n:]] == ["AAA", "BBB"]
+    assert [c[2] for c in env.market.calls[n:] if c[1] == "quote"] == ["AAA", "BBB"]   # 장전 관측(09:26) 제외
     assert out["status"] == "OK"
     rows = env.q("SELECT SUM(n) n FROM abu_api_calls WHERE outcome='http_429'")
     assert rows[0]["n"] == 1
@@ -441,6 +466,7 @@ def test_token_invalid_forces_next_build(env):
     from trading.auto_buy_us.engine import Engine
     eng = Engine(env.store, factory, env.settings, session_factory=env.factory, budget=env.budget,
                  clock=env.clock, lock=env.lock)
+    env.tick(at(TUE, 9, 26))                            # 장전 검사는 기본 엔진으로 먼저 (rev4 H2)
     env.market.token_invalid = True
     env.tick(at(TUE, 9, 31), eng)
     env.market.token_invalid = False
@@ -779,6 +805,7 @@ def _runtime(env, key):
 
 def test_reports_regenerated_for_missed_days_without_duplicates(env):
     """월 계획(슬리브 생성) → 화·수 다운 → 금 10:00 tick 에서 화·수 보고가 지연 생성으로 채워진다. 재실행해도 추가 0."""
+    env.auto_preopen = False                                         # 화~금 다운 (장전 tick 도 없다)
     env.plan_monday()
     env.tick(at(MON, 17, 5))
     assert env.reports == ["2026-11-23"] and env.report_late == [False]
@@ -794,6 +821,7 @@ def test_reports_regenerated_for_missed_days_without_duplicates(env):
 
 
 def test_report_failure_does_not_block_and_retries(env):
+    env.auto_preopen = False                                         # 화~금 다운 (장전 tick 도 없다)
     env.plan_monday()
     env.tick(at(MON, 17, 5))
     env.report_fail = {"2026-11-24"}
@@ -810,6 +838,7 @@ def test_report_failure_does_not_block_and_retries(env):
 
 
 def test_first_run_reports_only_last_session(env):
+    env.auto_preopen = False                                         # 화~금 다운 (장전 tick 도 없다)
     env.plan_monday()                                                # last_report_day 없음, 슬리브는 방금 생겼다
     assert _runtime(env, "last_report_day") is None and env.reports == []
     env.tick(at(FRI, 10, 0))

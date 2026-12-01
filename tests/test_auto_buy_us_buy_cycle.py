@@ -91,6 +91,7 @@ def test_first_order_at_scanner_plus_1pct(env):
 
 def test_chase_at_start_skips_permanently(env):
     env.plan_monday(("AAA",))
+    env.market.set_preopen("AAA", 100)                  # 장전 통과 (rev4 H2), 정규장 첫 시세에서 7%
     env.market.set_price("AAA", 107)                    # = S×1.07: 7% 도달
     env.tick(at(TUE, 9, 31))
     orders = env.orders(side="BUY")
@@ -585,6 +586,8 @@ def test_manage_window_on_early_close_and_dst_days(env, plan_day, trade_day):
     env.market.set_price("AAA", 103)
     env.market.set_price("CCC", lambda t: D(103) if t >= at(trade_day, 9, 59, 50) else None)
     env.market.set_price("BBB", lambda t: D(103) if t >= at(trade_day, 10) else None)
+    for t in ("BBB", "CCC"):
+        env.market.set_preopen(t, 103)                  # 장전 통과 (rev4 H2). 정규장 시세 공백만 시험한다
     env.tick(at(trade_day, 9, 31))
     env.tick(at(trade_day, 9, 59, 50))                  # 개장 + 29분 50초: 아직 시작 가능
     assert {o["state"] for o in buys(env, ticker="CCC")} == {"WORKING"}

@@ -21,6 +21,14 @@
   매수 처리 뒤 포지션을 다시 읽으므로 같은 tick 에 체결된 수량도 같은 시세로 판정한다(부분체결 중 손절, D11).
   늦게 확인된 체결로 생긴 로트(같은 사이클의 다른 로트가 이미 CLOSED)는 체결 반영 뒤 받은 첫 유효 시세에서 가격과
   관계없이 STOP_LATE_FILL 로 청산한다(설계자 결정 4).
+- 장전 프리마켓 검사(rev4 1.3, H2): 거래일 09:25:00 ≤ t < 09:29:30 ET 의 tick 에서 그날 PLANNED BUY 의 종목마다
+  usa20101 장전 관측을 `_mkt()` 경유로 1건 받는다 (같은 종목은 전략이 달라도 1건 공유, 응답을 받은 종목은 다시 보내지
+  않고, 예산·429·쿨다운으로 보내지 못했으면 창 안 다음 tick 에 다시 시도). 관측은 abu_quotes(source='PREOPEN')에 남긴다.
+  유효이고 P ≥ S×1.07 → SKIPPED_OPEN(CHASE_7PCT_PREOPEN), 유효이고 P < S×1.07 → 통과(PLANNED 유지), 무효 → 그 종목만
+  BLOCKED(PREOPEN_UNVERIFIED). 창이 끝난 뒤 첫 처리(09:29:30 이후 또는 개장 뒤)에서 판정되지 않은 계획은 모두
+  BLOCKED(PREOPEN_UNVERIFIED). 통과 여부는 runtime 키 없이 abu_quotes 로 다시 계산한다. 검증 토큰 USA20101_PREOPEN 이
+  없으면 장전 조회를 보내지 않고(WARN 1건) 창이 끝날 때 보류한다. 정규장 첫 시세 시작 검사는 검증 토큰
+  USA20101_HIGH_SCOPE 가 있을 때만 고가(high_pric) ≥ S×1.07 도 CHASE_7PCT 로 본다.
 """
 from __future__ import annotations
 
@@ -31,7 +39,7 @@ import sqlite3
 import time
 from collections import Counter
 from contextlib import contextmanager
-from datetime import date, timedelta
+from datetime import date, datetime, time as dtime, timedelta
 from decimal import Decimal
 from typing import Callable
 
@@ -41,12 +49,13 @@ from trading.auto_buy_us.decision import (OpenVerdict, Reprice, chase_hit, confi
 from trading.auto_buy_us.executor import ShadowExecutor
 from trading.auto_buy_us.fill_model import has_gap
 from trading.auto_buy_us.limiter import BudgetExhausted, CallBudget, RateLimited
-from trading.auto_buy_us.market import AFTER_CLOSE, AccountSnapshot, AuthFailed, ReadBlocked, auth_failure, close_guard
-from trading.auto_buy_us.settings import STRATEGIES
+from trading.auto_buy_us.market import (AFTER_CLOSE, PREOPEN_SOURCE, AccountSnapshot, AuthFailed, QuoteEvidence,
+                                        ReadBlocked, auth_failure, close_guard)
+from trading.auto_buy_us.settings import HIGH_TOKEN, PREOPEN_END, PREOPEN_START, PREOPEN_TOKEN, STRATEGIES
 from trading.auto_buy_us.signals import capture_day
 from trading.auto_buy_us.store import Store
 from trading.auto_buy_us.worker import LockFileRefused, WorkerLock, consistency_problems
-from trading.auto_stop.us_calendar import market_clock, next_session, ny_date, session_for
+from trading.auto_stop.us_calendar import NEW_YORK, market_clock, next_session, ny_date, session_for
 
 log = logging.getLogger(__name__)
 
@@ -69,6 +78,9 @@ OPEN_STATES = ledger.OPEN_BUY_STATES          # 열린 BUY 주문 상태 4개 (S
 _OPEN_MARKS = ",".join("?" * len(OPEN_STATES))
 _UNSETTLED = ("CANCEL_REQUESTED", "UNKNOWN")   # 취소 결과를 기다리는 BUY (예약 유지, 만료하지 않음)
 _LATE_STOP = Decimal("Infinity")               # 늦은 체결 로트의 손절 기준: 어떤 유효 시세든 청산 (급변이면 재확인)
+PREOPEN_WINDOW, PREOPEN_ENDED = "WINDOW", "ENDED"   # 장전 검사 단계: 창 안(조회) / 창이 끝난 뒤(미판정 보류, DB 전용)
+PREOPEN_BLOCK = "PREOPEN_UNVERIFIED"
+PREOPEN_CHASE = "CHASE_7PCT_PREOPEN"
 # 주문 + 사이클 결정 값 (S=decision_price, K=stop_price, 계획 위험, 목표 수량).
 _ORDER_SQL = ("SELECT o.*, d.decision_price AS dec_price, d.stop_price AS dec_stop, d.planned_risk AS dec_risk, "
               "d.qty AS dec_qty FROM abu_orders o LEFT JOIN abu_decisions d ON d.id=o.decision_id ")
@@ -236,10 +248,16 @@ class Engine:
         self._expire_due(now)
         self._settle_without_quote(now, clk)           # 재시작 직후에도 남은 CANCEL_REQUESTED/UNKNOWN 확인부터 (HTTP 없음)
         self._catch_up_reports(now)
+        preopen = self._preopen_phase(now, clk)
         if clk.is_open:
+            if preopen is not None:
+                self._preopen_check(now, clk, preopen)  # 개장 뒤 처리: 판정되지 않은 계획 보류 (DB 전용, 시세 루프 전)
             self._regular(now, clk, held)
-        elif last is not None:
-            self._after_close(now, last)
+        else:
+            if last is not None:
+                self._after_close(now, last)           # 개장 전에는 그날 계획을 만든다 (이미 있으면 바로 돌아온다)
+            if preopen is not None:
+                self._preopen_check(now, clk, preopen)
         self._save_token_flag()
         return "ERROR_HOLD" if held and clk.is_open else "OK"
 
@@ -620,6 +638,164 @@ class Engine:
                 block[(p.strategy, p.ticker)] = "LIVE_INSUFFICIENT_ORDERABLE_CASH"
         return block
 
+    # ── 장전 프리마켓 검사 (rev4 1.3, H2) ─────────────────────────────
+    @staticmethod
+    def _preopen_bounds(session) -> tuple[float, float]:
+        """장전 창 [09:25:00, min(09:29:30, 개장)) ET 의 시각."""
+        start = datetime.combine(session.day, PREOPEN_START, tzinfo=NEW_YORK).timestamp()
+        end = datetime.combine(session.day, PREOPEN_END, tzinfo=NEW_YORK).timestamp()
+        return start, min(end, session.open_ts)
+
+    def _preopen_phase(self, now, clk) -> str | None:
+        """거래일 09:25 ~ 마감 전이면 장전 검사 단계 (창 안이면 WINDOW, 창이 끝났으면 ENDED). 그 밖에는 None."""
+        sess = clk.session
+        if sess is None or now >= sess.close_ts:
+            return None
+        start, end = self._preopen_bounds(sess)
+        if now < start:
+            return None
+        return PREOPEN_WINDOW if now < end else PREOPEN_ENDED
+
+    @staticmethod
+    def _preopen_obs(db, session_day: str, ticker: str) -> tuple[int, QuoteEvidence] | None:
+        """그 세션일(ET 달력일)에 받은 그 종목의 마지막 장전 관측 (abu_quotes id, 근거). 없으면 None."""
+        d = date.fromisoformat(session_day)
+        lo = datetime.combine(d, dtime(0), tzinfo=NEW_YORK).timestamp()
+        hi = datetime.combine(d + timedelta(days=1), dtime(0), tzinfo=NEW_YORK).timestamp()
+        r = db.execute("SELECT * FROM abu_quotes WHERE source=? AND ticker=? AND received_at>=? AND received_at<? "
+                       "ORDER BY id DESC LIMIT 1", (PREOPEN_SOURCE, ticker, lo, hi)).fetchone()
+        if r is None:
+            return None
+        return r["id"], QuoteEvidence(r["ticker"], r["exchange"], r["requested_at"], r["received_at"], r["as_of"],
+                                      _dec(r["price"]), r["source"], bool(r["valid"]), r["invalid_reason"])
+
+    @staticmethod
+    def _preopen_pass(o, q: QuoteEvidence) -> bool:
+        return q.valid and not chase_hit(Decimal(o["dec_price"]), q.price)
+
+    @classmethod
+    def _preopen_passed(cls, db, o) -> bool:
+        """장전 통과 = 그날 유효 장전 관측이 있고 P < S×1.07 (runtime 키 없이 abu_quotes 로 다시 계산)."""
+        obs = cls._preopen_obs(db, o["session_day"], o["ticker"])
+        return obs is not None and cls._preopen_pass(o, obs[1])
+
+    def _preopen_check(self, now, clk, phase: str) -> None:
+        """그날 PLANNED BUY 의 장전 판정. WINDOW: 미응답 종목 조회 (`_mkt()` 경유). ENDED: 미판정 계획 보류 (HTTP 없음)."""
+        s = self.settings
+        day = clk.session.day.isoformat()
+        with self.store.read() as db:
+            plans = [dict(r) for r in db.execute(
+                _ORDER_SQL + "WHERE o.side='BUY' AND o.state='PLANNED' AND o.session_day=? ORDER BY o.id", (day,))]
+            seen = {}
+            for p in plans:
+                if p["ticker"] not in seen:
+                    seen[p["ticker"]] = self._preopen_obs(db, day, p["ticker"])
+        if not plans:
+            return
+        # 이미 받은 관측: 그 관측으로 판정 (기록 tx 뒤 판정이 실패했던 경우도 여기서 다시 맞춘다)
+        observed = [p for p in plans if seen[p["ticker"]] is not None]
+        if observed:
+            self._preopen_apply(observed, seen, now)
+        missing: dict = {}
+        for p in plans:
+            if seen[p["ticker"]] is None:
+                missing.setdefault(p["ticker"], p["exchange"])
+        if not missing:
+            return
+        if PREOPEN_TOKEN not in s.verified_contracts:
+            # 쓸 수 없는 관측에 API 예산을 쓰지 않는다. 오류가 아니라 설정 상태라 WARN 1건 (같은 키는 1시간 중복 억제)
+            self._note_error("preopen", {"session_day": day},
+                             RuntimeError(f"{day} 장전 프리마켓 검사를 할 수 없습니다: 검증 토큰 {PREOPEN_TOKEN} 이 "
+                                          "AUTO_BUY_US_RT_VERIFIED_CONTRACTS 에 없습니다. 조회하지 않고 계획 종목을 "
+                                          f"BLOCKED({PREOPEN_BLOCK})로 보류합니다."),
+                             level="WARN", kind="PREOPEN_UNVERIFIED_CONTRACT", busy_as_warn=False)
+        if phase == PREOPEN_ENDED:
+            self._preopen_block([p for p in plans if seen[p["ticker"]] is None], now)
+            return
+        if PREOPEN_TOKEN not in s.verified_contracts:
+            return
+        market = self._mkt()
+        if market is None:
+            return                                      # 쿨다운·인증 재시도 대기: 창 안 다음 tick 에 다시 시도
+        _, end = self._preopen_bounds(clk.session)
+        valid = False
+        for ticker, ex in missing.items():
+            if ex is None:
+                continue                                # 거래소 미확정 계획은 없다 (창이 끝나면 보류)
+            if self.clock() >= end:
+                self.actions["preopen_window_end_stop"] += 1
+                break                                   # 창이 끝난 뒤에는 보내지 않는다
+            try:
+                q = market.preopen_quote(ticker, ex)
+            except RateLimited:
+                self.actions["rate_limited"] += 1
+                break
+            except BudgetExhausted:
+                self.actions["budget_skip"] += 1
+                break
+            valid = valid or q.valid
+            self._preopen_record(q, [p for p in plans if p["ticker"] == ticker], now)
+        if valid:
+            self._auth_ok(self.clock())
+
+    def _preopen_record(self, q: QuoteEvidence, plans: list, now) -> None:
+        """장전 응답 1건을 남기고 그 종목의 계획마다 판정한다 (한 트랜잭션, 계획 단위 SAVEPOINT)."""
+        try:
+            with self.store.tx() as db:
+                q_id = ledger.record_quote(db, q)
+                self.actions["preopen_quotes"] += 1
+                for p in plans:
+                    with self._guard(db, "preopen", order_id=p["id"], ticker=p["ticker"]):
+                        if self._preopen_decide(db, p, q, q_id, now) == "PASS":
+                            self.actions["preopen_pass"] += 1
+        except Exception as exc:
+            self._note_error("preopen_tx", {"ticker": q.ticker}, exc)
+
+    def _preopen_apply(self, plans: list, seen: dict, now) -> None:
+        """저장된 관측으로 판정한다 (통과는 쓰기 없음: 판정이 필요한 계획이 없으면 트랜잭션도 열지 않는다)."""
+        todo = [p for p in plans if not self._preopen_pass(p, seen[p["ticker"]][1])]
+        if not todo:
+            return
+        try:
+            with self.store.tx() as db:
+                for p in todo:
+                    q_id, q = seen[p["ticker"]]
+                    with self._guard(db, "preopen", order_id=p["id"], ticker=p["ticker"]):
+                        self._preopen_decide(db, p, q, q_id, now)
+        except Exception as exc:
+            self._note_error("preopen_tx", {}, exc)
+
+    def _preopen_decide(self, db, p, q: QuoteEvidence, q_id, now) -> str | None:
+        """계획 하나를 장전 관측으로 판정 (호출 측 SAVEPOINT 안). 이미 PLANNED 가 아니면 건드리지 않는다."""
+        row = db.execute("SELECT state FROM abu_orders WHERE id=?", (p["id"],)).fetchone()
+        if row is None or row["state"] != "PLANNED":
+            return None
+        if not q.valid:
+            ledger.end_buy(db, p["id"], "BLOCKED", PREOPEN_BLOCK, now)
+            self.actions["blocked"] += 1
+            return "BLOCKED"
+        if chase_hit(Decimal(p["dec_price"]), q.price):
+            ledger.start_buy(db, p["id"], q_id, q, OpenVerdict(False, PREOPEN_CHASE), "", now)
+            self.actions["buy_skipped_open"] += 1
+            return "SKIPPED_OPEN"
+        return "PASS"
+
+    def _preopen_block(self, plans: list, now) -> None:
+        """창이 끝났는데 장전 관측이 없는 계획: BLOCKED(PREOPEN_UNVERIFIED) (그 종목만)."""
+        if not plans:
+            return
+        try:
+            with self.store.tx() as db:
+                for p in plans:
+                    with self._guard(db, "preopen_block", order_id=p["id"], ticker=p["ticker"]):
+                        row = db.execute("SELECT state FROM abu_orders WHERE id=?", (p["id"],)).fetchone()
+                        if row is None or row["state"] != "PLANNED":
+                            continue
+                        ledger.end_buy(db, p["id"], "BLOCKED", PREOPEN_BLOCK, now)
+                        self.actions["blocked"] += 1
+        except Exception as exc:
+            self._note_error("preopen_block_tx", {}, exc)
+
     # ── 정규장 ───────────────────────────────────────────────────
     def _watch(self, now, clk, held: bool) -> list:
         """조회 대상. 매수 중인 종목은 매 tick, 포지션만 있는 종목은 quote_interval_sec 간격.
@@ -796,12 +972,19 @@ class Engine:
                 ledger.end_buy(db, o["id"], "NOT_STARTED", "NO_VALID_QUOTE_30M", now)
                 self.actions["not_started"] += 1
                 return
+            if not self._preopen_passed(db, o):         # H2: 장전 통과 기록이 없으면 시작하지 않는다 (그 종목만)
+                ledger.end_buy(db, o["id"], "BLOCKED", PREOPEN_BLOCK, now)
+                self.actions["blocked"] += 1
+                return
             if held:                                    # 오류 보류 중 유효 시세: 시작하지 않고 BLOCKED
                 ledger.end_buy(db, o["id"], "BLOCKED", "ERROR_HOLD", now)
                 self.actions["blocked"] += 1
                 return
-            # 7% 는 시작 검사보다 먼저 본다: 도달하면 이 신호는 영구 종료 (사이클이 주문 행으로 닫힌다)
-            verdict = OpenVerdict(False, "CHASE_7PCT") if chase_hit(S, P) else open_check(K, P)
+            # 7% 는 시작 검사보다 먼저 본다: 도달하면 이 신호는 영구 종료 (사이클이 주문 행으로 닫힌다).
+            # 고가는 USA20101_HIGH_SCOPE 검증 토큰이 있을 때만 쓴다 (없으면 현재가만, rev4 1.4).
+            high = getattr(q, "high", None) if HIGH_TOKEN in s.verified_contracts else None
+            chase = chase_hit(S, P) or (high is not None and chase_hit(S, high))
+            verdict = OpenVerdict(False, "CHASE_7PCT") if chase else open_check(K, P)
             ref = ""
             if verdict.ok and ledger.buy_cash_short(db, o["id"]):
                 ledger.end_buy(db, o["id"], "BLOCKED", "INSUFFICIENT_CASH", now)

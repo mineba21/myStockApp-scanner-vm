@@ -1,9 +1,10 @@
-"""자동매수 RT1 SHADOW 설정. env 는 모드·저널·킬스위치·추가 휴장일만 받고 나머지는 상수."""
+"""자동매수 RT1 SHADOW 설정. env 는 모드·저널·킬스위치·추가 휴장일·검증 토큰만 받고 나머지는 상수."""
 from __future__ import annotations
 
+import logging
 import os
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, time
 from decimal import Decimal
 from pathlib import Path
 
@@ -27,6 +28,18 @@ COSTS = {"buy_commission": 0.0025, "sell_commission": 0.0025, "sell_tax": 0.0000
 
 MODES = ("OFF", "SHADOW")
 
+# 장전 프리마켓 검사 (rev4 1.3, H2). 모두 미국 동부시간(ET) 벽시계 시각이다.
+PREOPEN_START = time(9, 25)          # 장전 창 시작 (포함)
+PREOPEN_END = time(9, 29, 30)        # 장전 창 끝 (제외). 이 시각 이후 첫 tick 에서 미응답 종목을 보류한다
+PREMARKET_START = time(4, 0)         # 미국 프리마켓 시작. 이보다 이른 시세 시각은 프리마켓 관측이 아니다
+
+# 실제 VM 조회로 응답 계약을 확인한 뒤에만 켜는 검증 토큰 (rev4 1.2). 기본은 빈 집합.
+PREOPEN_TOKEN = "USA20101_PREOPEN"       # usa20101 이 개장 전에 당일 프리마켓 가격·시각을 준다
+HIGH_TOKEN = "USA20101_HIGH_SCOPE"       # usa20101 high_pric 가 정규장 고가(또는 프리마켓 포함 당일 고가)다
+VERIFIED_TOKENS = frozenset({PREOPEN_TOKEN, HIGH_TOKEN})
+
+log = logging.getLogger(__name__)
+
 
 def _flag(name: str) -> bool:
     return os.getenv(name, "").strip().lower() in ("1", "true", "yes", "on")
@@ -44,6 +57,22 @@ def _dates(name: str) -> tuple[frozenset, str | None]:
             bad.append(part)
     reason = f"{name}에 잘못된 날짜가 있습니다: {', '.join(bad)}" if bad else None
     return frozenset(out), reason
+
+
+def _verified(name: str) -> frozenset:
+    """쉼표 구분 검증 토큰. 모르는 토큰은 무시하고 경고만 남긴다 (모드를 끄지 않는다: 토큰이 없으면 그 시세를 쓰지 않을 뿐)."""
+    out, unknown = set(), []
+    for part in os.getenv(name, "").split(","):
+        token = part.strip().upper()
+        if not token:
+            continue
+        if token in VERIFIED_TOKENS:
+            out.add(token)
+        else:
+            unknown.append(part.strip())
+    if unknown:
+        log.warning("[자동매수 SHADOW] %s 에 모르는 검증 토큰이 있어 무시합니다: %s", name, ", ".join(unknown))
+    return frozenset(out)
 
 
 def _same_path(a: str, b: str) -> bool:
@@ -78,6 +107,7 @@ class Settings:
     startup_cooldown_sec: int = 60     # 잠금 획득 뒤 첫 HTTP 까지 최소 대기 (설계 10.1-5). env 로 받지 않는다 (C10)
     extra_closed_dates: frozenset = frozenset()
     extra_early_close_dates: frozenset = frozenset()
+    verified_contracts: frozenset = frozenset()   # AUTO_BUY_US_RT_VERIFIED_CONTRACTS (rev4 1.2). 기본 빈 집합
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -98,4 +128,5 @@ class Settings:
             mode, block = "OFF", r1 or r2
         return cls(mode=mode, mode_block=block, journal_path=journal,
                    kill=_flag("AUTO_BUY_US_RT_KILL"),
-                   extra_closed_dates=closed, extra_early_close_dates=early)
+                   extra_closed_dates=closed, extra_early_close_dates=early,
+                   verified_contracts=_verified("AUTO_BUY_US_RT_VERIFIED_CONTRACTS"))

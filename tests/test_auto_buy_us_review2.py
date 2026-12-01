@@ -304,6 +304,7 @@ def test_p2_market_build_oauth_401_is_not_reported_as_normal_tick(env):
 def test_p2_auth_failure_bounded_retry_and_recovery(env):
     env.plan_monday(("AAA",))
     env.market.set_price("AAA", 100)
+    env.tick(at(TUE, 9, 26))                           # 장전 검사(rev4 H2)는 정상 토큰으로 먼저 끝낸다
     state = {"fail": True}
     calls = []
 
@@ -329,6 +330,7 @@ def test_p2_quote_auth_failure_stops_tick_and_forces_refresh_next(env):
     env.plan_monday(("AAA", "BBB"))
     env.market.set_price("AAA", 100)
     env.market.set_price("BBB", 100)
+    env.tick(at(TUE, 9, 26))                           # 장전 검사(rev4 H2)는 기본 엔진으로 먼저 끝낸다
     forced = []
     eng = env.new_engine("A")
 

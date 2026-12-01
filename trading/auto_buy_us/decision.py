@@ -1,14 +1,16 @@
-"""SHADOW/LIVE 공통 판단 (순수 함수): 진입 계획, 개장 확인, 손절 판정, 7% 추격 상한·재주문 검사."""
+"""SHADOW/LIVE 공통 판단 (순수 함수): 진입 계획, 개장 확인, 장전 관측 검증, 손절 판정, 7% 추격 상한·재주문 검사."""
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import date, datetime
 from decimal import ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP, Decimal
 from typing import Literal, Optional
 
 from trading.auto_buy_us import strategy
-from trading.auto_buy_us.settings import CHASE_PCT, LIMIT_PCT, RISK, STRATEGIES
+from trading.auto_buy_us.settings import CHASE_PCT, LIMIT_PCT, PREMARKET_START, PREOPEN_TOKEN, RISK, STRATEGIES
 from trading.auto_buy_us.sizing import SleeveState, sector_of, size_order, unit_cost
 from trading.auto_stop import quotes
+from trading.auto_stop.us_calendar import NEW_YORK, ny_date
 
 ZERO = Decimal("0")
 
@@ -103,6 +105,34 @@ def open_check(stop: Decimal, price: Decimal) -> OpenVerdict:
     if (price - stop) / price * 100 < Decimal(str(RISK["MIN_R_PCT"])):
         return OpenVerdict(False, "OPEN_R_TOO_SMALL")
     return OpenVerdict(True, None)
+
+
+def preopen_reason(price, as_of: Optional[float], received_at: float, session_open_ts: float, session_day: date,
+                   verified: frozenset, settings) -> Optional[str]:
+    """장전 프리마켓 관측(rev4 1.3)으로 쓸 수 없으면 사유 코드, 쓸 수 있으면 None.
+
+    정규장 검증(S01 `validate` 의 pre_open 거부)·마감 가드는 적용하지 않는다. 판정 순서:
+    토큰 → 가격 → 시세 시각 유무 → 당일 → 04:00 ET 이상 → 개장 전 → 시세 나이(수신 시각 기준) → 미래 시각.
+    시세 시각(dt+bid_tm)은 ET 로 해석된 값이다 (rev4 10장 3).
+    """
+    if PREOPEN_TOKEN not in verified:
+        return "PREOPEN_UNVERIFIED_CONTRACT"
+    if not isinstance(price, Decimal) or not price.is_finite() or price <= 0:
+        return "price_invalid"
+    if as_of is None:
+        return "no_quote_time"
+    if ny_date(as_of) != session_day:
+        return "not_today"
+    if as_of < datetime.combine(session_day, PREMARKET_START, tzinfo=NEW_YORK).timestamp():
+        return "before_premarket"
+    if as_of >= session_open_ts:
+        return "not_preopen"
+    age = received_at - as_of
+    if age > settings.quote_max_age_sec:
+        return "stale"
+    if age < -60:                      # 분 단위 시각이라 1분까지는 허용 (S01 validate 와 같은 여유)
+        return "future_time"
+    return None
 
 
 @dataclass(frozen=True)

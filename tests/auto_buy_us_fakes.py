@@ -151,7 +151,15 @@ class FakeMarket:
 
     def __init__(self, clock, budget):
         self.clock, self.budget = clock, budget
+        self.settings = getattr(budget, "settings", None)   # 장전 관측 검증(검증 토큰·시세 나이)에 쓴다
         self.prices: dict = {}
+        self.highs: dict = {}                 # 정규장 시세의 고가 (usa20101 high_pric 대역). 없으면 None
+        # 장전 관측 대본. 종목이 없으면 prices 대본을 장전 수신 시각에 평가한다 (Env auto_preopen 의 기본 통과).
+        self.preopen_prices: dict = {}
+        # 장전 관측 응답 변조 (무효 사례 시험): {종목: {"as_of": ts, "ticker": 응답 종목, "exchange": 응답 거래소,
+        #                                              "verified": 검증 토큰 집합}}
+        self.preopen_overrides: dict = {}
+        self.preopen_rate_limited: set = set()   # 장전 조회만 429 (정규장 rate_limited 와 분리)
         self.exchanges: dict = {}
         self.rate_limited: set = set()
         self.snapshot = None
@@ -161,6 +169,17 @@ class FakeMarket:
 
     def set_price(self, ticker, value):
         self.prices[ticker] = value if callable(value) or value is None else Decimal(str(value))
+
+    def set_preopen(self, ticker, value):
+        self.preopen_prices[ticker] = value if callable(value) or value is None else Decimal(str(value))
+
+    def set_high(self, ticker, value):
+        self.highs[ticker] = value if callable(value) or value is None else Decimal(str(value))
+
+    @staticmethod
+    def _eval(spec, t):
+        value = spec(t) if callable(spec) else spec
+        return None if value is None else Decimal(str(value))
 
     def _spend(self, kind, ticker, api, n=1, rate_limit=False):
         self.calls.append((self.clock(), kind, ticker))
@@ -180,7 +199,33 @@ class FakeMarket:
         if price is None:
             return QuoteEvidence(ticker, exchange, requested, received, None, None, "FAKE", False, "no price")
         return QuoteEvidence(ticker, exchange, requested, received, received - received % 60,
-                             Decimal(str(price)), "FAKE", True, None)
+                             Decimal(str(price)), "FAKE", True, None,
+                             high=self._eval(self.highs.get(ticker), received))
+
+    def preopen_quote(self, ticker, exchange):
+        """장전 관측 대역: 대본 응답을 실제 장전 검증(market.preopen_evidence)에 통과시킨다."""
+        import dataclasses as _dc
+
+        from trading.auto_buy_us.market import PREOPEN_SOURCE, QuoteEvidence, preopen_evidence
+        from trading.auto_stop.quotes import Quote
+        requested = self.clock()
+        self.calls.append((requested, "preopen", ticker))
+        if self.hook:
+            self.hook("preopen", ticker)
+        self.budget.acquire("usa20101")
+        self.budget.on_response("usa20101", 429 if ticker in self.preopen_rate_limited else 200)
+        received = self.clock()
+        spec = self.preopen_prices[ticker] if ticker in self.preopen_prices else self.prices.get(ticker)
+        price = self._eval(spec, received)
+        if price is None:
+            return QuoteEvidence(ticker, exchange, requested, received, None, None, PREOPEN_SOURCE, False, "no price")
+        ov = self.preopen_overrides.get(ticker, {})
+        raw = Quote(ov.get("ticker", ticker), ov.get("exchange", exchange), price,
+                    ov.get("as_of", received - received % 60), "FAKE")
+        settings = self.settings
+        if "verified" in ov:
+            settings = _dc.replace(settings, verified_contracts=frozenset(ov["verified"]))
+        return preopen_evidence(ticker, exchange, requested, received, raw, settings)
 
     def resolve_exchange(self, ticker):
         self._spend("resolve", ticker, "usa20101", n=3)
