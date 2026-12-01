@@ -47,3 +47,16 @@ def test_doc_simplified_structure():
     assert "OPEN_PRIOR_BUY" in text and "RECOVERY_HOLD" in text and "LOCK_REFUSED" in text
     from trading.auto_buy_us.report import STOP_ASSUMPTION
     assert STOP_ASSUMPTION in text
+
+
+def test_doc_rev4_preopen_no_reprice_and_report_policy():
+    """rev4: 장전 검사·검증 토큰·재주문 0회·누락일/손절 감시 공백 표시가 문서에 있다."""
+    text = DOC.read_text(encoding="utf-8")
+    for needle in ("CHASE_7PCT_PREOPEN", "PREOPEN_UNVERIFIED", "AUTO_BUY_US_RT_VERIFIED_CONTRACTS",
+                   "USA20101_PREOPEN", "USA20101_HIGH_SCOPE", "09:25", "max_replaces_per_session",
+                   "손절 감시 공백", "누락 거래일", "REPLACE_LIMIT", "프리마켓 고점 미확인",
+                   "SHADOW 활성화 조건"):
+        assert needle in text, needle
+    # 재주문 기본 3회·누락일 복원 설명은 제거됐다
+    assert "REPLACE`, 최대 3회" not in text
+    assert "빠진 날을 원장에서 차례로 만든다" not in text

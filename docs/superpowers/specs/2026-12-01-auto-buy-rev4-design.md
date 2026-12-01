@@ -262,3 +262,26 @@ CANCEL_REQUESTED ─(확정 불가)→ UNKNOWN ─(확정 보고)→ FILLED / CA
 5. 재주문 코드는 남기고 테스트는 설정으로 유지한다. 재주문을 다시 켜려면 3장 #1을 먼저 고친다.
 6. 손절 감시 공백은 보고서에만 표시한다. 자동으로 청산하거나 보정하지 않는다.
 7. #3 Migration: 커밋 뒤 검증이 실패해도 **자동 복원하지 않는다**(기존 정책). 대신 커밋 전 검증 범위를 넓히고, 실패한 저널은 런타임이 쓰지 않는다.
+
+## 부록 B. rev4 테스트 변경 목록 (2026-12-01, 작업 1~6)
+
+삭제하거나 의미가 바뀐 테스트와 사유, 대체 테스트다. 안전성 테스트는 삭제·완화하지 않았다. 새 테스트는 작업별 파일(`test_auto_buy_us_buy_cycle.py`, `_preopen.py`, `_review3.py` 등)에 있다.
+
+| 작업 | 테스트 | 변경 | 사유 / 대체 |
+|---|---|---|---|
+| 1 | `test_reprice_every_5min_max_3_then_hold_until_1030`, `test_reprice_creates_replace_only_after_cancel_confirmed`, `test_chase_after_reprice_ends_cycle_permanently`, `test_chase_at_confirm_recheck_ends_cycle`, `test_cancel_confirmed_without_quote_waits`, `test_unknown_keeps_reservation_no_replace_and_urgent`, `test_unknown_resolved_as_fill_is_recorded`, `test_partial_fill_reorders_only_remaining_with_risk_recalc`, `test_confirm_and_replace_failure_rolls_back_both`, `test_late_response_after_manage_end_never_replaces`, `test_confirm_recheck_uses_current_cash`, `test_replace_grows_again_when_room_is_restored`, `test_sector_room_shrinks_replace_qty`, `test_restart_with_cancel_requested_resumes_confirmation`, `test_manage_window_on_early_close_and_dst_days`, engine `test_full_day_fill_and_stop`, `test_early_close_day_expires_at_1300`, `test_restart_gap_marks_unobserved`, `_plan_tuesday_with_unknown` | `Env.use(executor, reprice=True)`로 `max_replaces_per_session=3`을 명시 (단언 불변) | 기본값이 0이 되었어도 비활성 재주문 코드의 회귀를 계속 지킨다 |
+| 1 | (신규) `test_default_no_reprice`, `test_leftover_reprice_confirms_without_replace`, `test_no_carry_over_next_day` | 추가 | 기본 재주문 0회, 남은 REPRICE의 REPLACE_LIMIT 확정, 이월 없음 |
+| 2 | buy_cycle `test_chase_at_start_skips_permanently`, `test_manage_window_on_early_close_and_dst_days`; engine `test_not_started_without_quote`, `test_error_hold_after_5_errors` | 장전 시세 대본(`set_preopen`) 추가 | 정규장 동작을 시험하는 테스트가 기본 장전값(=107)이나 시세 공백(None)으로 장전 단계에서 먼저 끝나지 않게 함. 단언 불변 |
+| 2 | engine `test_429_skips_rest_of_tick` | 호출 목록을 `kind=="quote"`로 거름 | 09:26 장전 호출이 섞임. 조회 순서 단언 불변. 이후 작업 5에서 시각 필터 복원 |
+| 2 | engine `test_token_invalid_forces_next_build`, review2 `test_p2_auth_failure_bounded_retry_and_recovery`, `test_p2_quote_auth_failure_stops_tick_and_forces_refresh_next` | 정상 엔진으로 09:26 tick을 먼저 돌림 | 시험용 factory·인증 실패 주입이 장전 tick에 먼저 쓰이지 않게 함. 단언 불변 |
+| 2 | engine 누락일 보고 3건(`test_reports_regenerated_for_missed_days_without_duplicates`, `test_report_failure_does_not_block_and_retries`, `test_first_run_reports_only_last_session`) | `env.auto_preopen = False` | 화~금 프로세스 다운 시나리오에 장전 tick을 주입하면 "떠 있었음"이 되어 의미가 변함. 작업 5에서 교체 |
+| 2 | (신규) `tests/test_auto_buy_us_preopen.py` 25건 | 추가 | 창 경계(`test_preopen_window_bounds`), 같은 종목 공유(`test_preopen_shared_ticker`), 재시작 쿨다운(`test_preopen_startup_cooldown_blocks`), 토큰 없음 조용한 보류(`test_no_token_blocks_all_quietly`) 등 |
+| 3 | `test_held_trigger_defers_exit_without_moving_reference_price` → `test_held_trigger_exits_on_first_valid_quote_after_hold` | 이름·기대 변경 | 옛 기대(보류 해제 시세에서 청산을 미룸)가 결함 #4 그 자체. 이제 회복 시세에서 청산(85)한다. 새 매수 시작은 같은 시세에서도 보류 |
+| 3 | (신규) `tests/test_auto_buy_us_review3.py` | 추가 | #2(10:30 이후 체결 추론 금지), #4, #7 |
+| 4 | (신규) 6건 | 추가 | #5 fork 안전(실제 `os.fork`), #6 가드 여유, #3 구조 검증·커밋 후 실패 메시지. 기존 테스트 변경 없음 |
+| 5 | `test_reports_regenerated_for_missed_days_without_duplicates` | **삭제** | 누락일 복원이 R4로 제거됨. 대체: `test_missed_days_listed_not_regenerated`, `test_late_single_report_when_next_session_open`, report `test_missed_days_listed_in_report` |
+| 5 | `test_report_failure_does_not_block_and_retries` | 복원 전제 제거 | 수요일 보고 실패·재시도, 화요일 복원 없음으로 변경 |
+| 5 | `test_needs_review_positions_are_priced_but_never_acted_on` 마지막 단언 | 변경 | 그날 시세가 1건뿐이라 새 규칙상 감시 공백 → `INCOMPLETE`. 미평가 0은 유지 확인 |
+| 5 | `보고 누락` 문자열 → `누락 거래일` (report·docs 테스트, 운영 문서) | 변경 | 표시 문구 변경 |
+| 5 | (신규) report: `open_buy_cycle_not_counted_closed`, `stop_watch_gap_reported`, `..._closed_lot_interval_ends_at_close`, `no_gap_no_flag`, `preopen_quote_does_not_fill_gap_or_stats`, `preopen_limitation_lines`, `cycle_summary_counts_preopen_chase_and_unverified`; preopen: 고가 evidence, WARN 로그 | 추가 | #8, 손절 감시 공백, 장전 한계 문구 |
+| 6 | docs `test_doc_rev4_preopen_no_reprice_and_report_policy` | 추가 | rev4 문서 needle(`CHASE_7PCT_PREOPEN`, `PREOPEN_UNVERIFIED`, `AUTO_BUY_US_RT_VERIFIED_CONTRACTS`, `USA20101_PREOPEN`, `USA20101_HIGH_SCOPE`, `09:25`, `max_replaces_per_session`, `손절 감시 공백`, `누락 거래일` 등)와 옛 설명(재주문 최대 3회, 누락일 복원) 제거 확인. 기존 docs needle은 제거하지 않았다 |
