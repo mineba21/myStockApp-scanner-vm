@@ -870,8 +870,9 @@ def test_plan_held_on_recovery_hold(env):
 
 
 def test_consecutive_error_hold_does_not_hold_plan_and_clears_on_first_quote(env):
-    """연속 오류 보류는 계획을 막지 않는다 (교착 방지). 다음 세션 첫 유효 시세에서 주문은 BLOCKED(ERROR_HOLD), 오류 해제,
-    그 다음 세션 계획은 정상 시작한다. (사람이 지우는 recovery_hold 만 ERROR_HOLD 계획 보류로 남는 대신 RECOVERY_HOLD 다.)"""
+    """연속 오류 보류(consecutive_errors ≥ 한도)는 계획을 막지 않는다 (막으면 시세 조회가 없어 오류가 풀리지 않는 교착).
+    다음 세션 첫 유효 시세에서 주문은 BLOCKED(ERROR_HOLD)로 끝나고 오류 횟수는 해제되며, 그 다음 세션 계획은 정상 시작한다.
+    계획 전체를 보류하는 영속 보류는 사람이 지우는 recovery_hold 뿐이다 (PLAN_HELD 사유 RECOVERY_HOLD)."""
     env.scan(MON, ["AAA"])
     env.market.exchanges["AAA"] = "NAS"
     env.market.set_price("AAA", 103)

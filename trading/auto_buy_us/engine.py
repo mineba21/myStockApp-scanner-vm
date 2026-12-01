@@ -3,7 +3,8 @@
 - 작업자는 하나다: `<저널>.lock` 수명 flock(`WorkerLock`)을 첫 SHADOW tick 에서 잡고 프로세스가 끝날 때까지 쥔다.
   잡지 못하면 BUSY, 잠금 파일이 안전하지 않거나 교체되었으면 LOCK_REFUSED (HTTP·저널 쓰기 없음).
 - 잠금 획득 직후 복구 점검(HTTP 없음)을 통과해야 정상 tick 이 시작된다. `recovery_hold` 가 있거나 정합성이 깨졌으면
-  ERROR_HOLD (사람이 키를 지울 때까지, 자동 해소 없음), DB 잠금 대기 초과면 RECOVERY_RETRY.
+  ERROR_HOLD (영속 `recovery_hold` 키를 사람이 지울 때까지, 자동 해소 없음), DB 잠금 대기 초과면 RECOVERY_RETRY.
+  (연속 오류 5회 보류 `consecutive_errors` 는 별개의 일시 보류다: 주문 시작·재주문만 막고 다음 유효 시세에서 풀린다.)
 - HTTP 는 잠금 획득 + `startup_cooldown_sec`(60초)과 저널 `api_cooldown_until` 중 늦은 시각 이후에만 보낸다.
 - tick 의 첫 HTTP 전에 `api_phase` 를 기록하고 tick 이 끝나면 지운다. 남아 있으면 직전 작업자가 응답을 다 받지 못했다.
 - 모든 키움 호출은 DB 트랜잭션 밖에서 한다. 종목당 시세는 tick 안에서 한 번만 조회하고, 그 종목의 모든 주문·포지션을

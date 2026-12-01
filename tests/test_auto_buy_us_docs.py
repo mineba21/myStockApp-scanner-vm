@@ -17,7 +17,6 @@ def test_doc_needs_review_procedure_and_live_prerequisites():
     assert "### NEEDS_REVIEW 운영 절차" in text
     assert "자동 해소는 없다" in text and "자동으로 청산하지 않는다" in text
     assert "트랜잭션 **안에서**" in text and "LIVE Executor를 만들기 전에" in text
-    assert "`carry_over_count`를 올리지 않으므로" in text
     assert "LIVE_ORDERABLE_CASH_UNKNOWN" in text and "`fc_ord_alowa`" in text
     for kind in ("SIGNAL_DAY_MISSED", "NO_SIGNAL_SCAN", "READ_BLOCKED", "보고 누락"):
         assert kind in text, kind
@@ -32,10 +31,19 @@ def test_doc_s01_compat_and_activation_prerequisites():
         assert needle in text, needle
 
 
-def test_doc_codex_157ffad_fixes():
+def test_doc_simplified_structure():
     text = DOC.read_text(encoding="utf-8")
-    for needle in ("### Lease fencing (Codex P1-1", "fencing token", "CLOSE_FAILED", "CLOSE_HOLD", "STALE_SELL_ORDER",
-                   "max(쓰기 시각, 시세 수신 시각)", "api_budget", "08:59:59", "require_state", "리다이렉트",
-                   "`sent`", "AuthFailed", "AUTH_RECOVERED", "foreign_key_check", "O_NOFOLLOW", "최소 한 번 전송",
-                   "2026-11-30-kiwoom-api-priority-design.md"):
+    for needle in ("CANCEL_REQUESTED", "UNKNOWN", "CHASE_7PCT", "WINDOW_END", "STOP_EXIT", "STOP_LATE_FILL",
+                   "106.99", "10:30", "flock", "recovery_hold", "api_cooldown_until", "api_phase", "60초",
+                   "abu0002", "OPEN_SELL_ORDERS", "INCOMPATIBLE_POSITION_EXITING", "OPEN_BUY_WORKING",
+                   "CLOSE_INCOMPLETE", "지연 생성", "최소 한 번 전송", "S01 우선권 미보장",
+                   "2026-11-30-kiwoom-api-priority-design.md", "foreign_key_check", "O_NOFOLLOW",
+                   "max(쓰기 시각, 시세 수신 시각)", "08:59:59", "리다이렉트", "`sent`", "AuthFailed", "AUTH_RECOVERED"):
         assert needle in text, needle
+    for gone in ("Lease fencing", "fencing token", "CLOSE_HOLD", "STALE_SELL_ORDER", "api_budget", "notify_inflight"):
+        assert gone not in text, gone
+    # recovery_hold 해제 절차와 두 보류의 구분
+    assert "DELETE FROM abu_runtime WHERE key='recovery_hold'" in text
+    assert "OPEN_PRIOR_BUY" in text and "RECOVERY_HOLD" in text and "LOCK_REFUSED" in text
+    from trading.auto_buy_us.report import STOP_ASSUMPTION
+    assert STOP_ASSUMPTION in text

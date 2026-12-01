@@ -2,7 +2,7 @@
 
 - 작성: 2026-11-30, PR #16 계속 (브랜치 `ccr-c4e498f2-e6cfic`, 기준 head `7ea0fdc`)
 - 개정: **rev3** (2026-11-30). 사용자가 전체 방향과 1~7항을 확정했다(0.1장). rev2 변경은 0장에 있다.
-- 상태: **설계 확정, 구현 계획 작성됨** (`docs/superpowers/plans/2026-11-30-auto-buy-simplification.md`). 제품 코드 수정과 Commit·Push는 아직 하지 않는다.
+- 상태: **구현 완료(작업 1~11), 테스트 교체 목록은 부록 A.** 운영 VM 반영·Migration·SHADOW 활성화는 별도 승인이다.
 - 이전 설계: `2026-11-28-kiwoom-live-oriented-shadow-design.md`. 이 문서와 충돌하는 부분은 이 문서를 따른다.
 - API 우선권: `2026-11-30-kiwoom-api-priority-design.md`. 결론은 그대로다. 공통 승인기가 있어야 SHADOW를 활성화할 수 있다.
 
@@ -676,3 +676,76 @@ abu0001은 그대로 두고 새 리비전 abu0002를 추가한다.
   - 운영 VM 변경, 운영 Migration
   - 실제 키움 호출·주문
   - SHADOW 활성화, LIVE
+
+## 부록 A. 테스트 교체 목록
+
+구현(작업 1~11)에서 삭제·변경한 기존 테스트의 실제 결과다. 원칙: 안전성 테스트를 통과시키려고 삭제·완화하지 않는다. 대상 기능이 제거돼 무효가 된 테스트는 사유와 같은 안전 요구사항을 확인하는 대체 테스트를 적는다. Lease 테스트는 전부 flock 단독 소유(다중 프로세스 경쟁)와 프로세스 종료·복구 테스트로 대체했다. 출처는 작업별 보고서(`.superpowers/sdd/2026-11-30-auto-buy-simplification/task-N-report.md`).
+
+### A.1 Lease·fencing·저널 호출 예약 (작업 3)
+
+| 기존 테스트 | 처리 | 사유 | 대체 안전성 테스트 |
+|---|---|---|---|
+| store `test_lease_exclusive` | 삭제 | Lease API 제거 | worker `test_lock_held_across_calls_and_second_instance_busy`, `test_lock_multi_process_contention_single_winner`, restart `test_second_lock_same_process_is_busy` |
+| store `test_renew_after_takeover_raises` | 삭제 | 갱신·인수 개념 없음(살아 있는 프로세스는 flock을 잃지 않음) | worker `test_lock_busy_across_processes_and_released_on_death`, restart `test_lock_kept_between_ticks_and_in_off_mode` |
+| store `test_renew_expired_raises` | 삭제 | 만료 개념 없음 | worker `test_lock_released_when_holder_sigkilled_by_pid_and_fresh_process_acquires`, restart `test_sigkilled_worker_mid_tick_next_process_recovers` |
+| store `test_release_only_owner` | 삭제 | 해제 API 없음(종료 시 OS가 해제) | worker `test_lock_busy_across_processes_and_released_on_death`, restart `test_sigkilled_…` |
+| engine `test_two_engines_same_tick_no_duplicates` | 교체 | `LEASE_BUSY` → `BUSY` | restart `test_second_lock_same_process_is_busy` (BUY 중복 없음·WORKING 전이 중복 없음·`abu_fills == []`, tick 사이 잠금 유지) |
+| engine `test_lease_lost_stops_writes`, `…_during_exchange_resolution_writes_nothing`, `…_before_finish_skips_finish_writes` | 삭제 | 살아 있는 작업자는 잠금을 잃지 않음. 잠금 파일 교체는 별도 차단 | restart `test_lock_file_replaced_after_acquire_is_refused` (HTTP 0·저널 sha256 불변), `test_lock_refused_symlink_makes_no_call_and_no_write` |
+| engine `test_unexpected_exception_records_tick_error_and_releases_lease` | 이름 변경, lease 단언 삭제 | lease 없음 | `TICK_ERROR` URGENT·heartbeat 단언 유지 |
+| engine `test_save_plans_integrity_error_…` | `lease is None` → `api_phase is None` | lease 없음 | 마무리 쓰기 완료를 `api_phase` 삭제로 확인 |
+| engine `test_restart_gap_marks_unobserved` | lease 만료 흉내 → `lock.close()` + 새 `WorkerLock` | 재시작 표현 변경 | 원래 단언(EXPIRED_UNOBSERVED) 그대로 |
+| engine `test_token_invalid_forces_next_build`, `test_read_access_block_is_warn_and_deduped` | `owner="A"` → `lock=env.lock` | 생성자 변경 | 단언 그대로 |
+| review2 `test_p1_lease_takeover_between_renew_and_write_commits_nothing` | 삭제 | 갱신과 쓰기 사이 인수 불가(수명 flock) | worker `test_lock_busy_across_processes_and_released_on_death`, restart `test_lock_file_replaced_after_acquire_is_refused` |
+| review2 `test_p1_fenced_tx_rejects_after_takeover_and_rolls_back`, `…_when_lease_expires_during_tx` | 삭제 | fencing·만료 제거 | 위와 같음 + `test_lock_multi_process_contention_single_winner` |
+| review2 `test_p1_same_owner_name_old_incarnation_is_fenced` | 삭제 | 이전 인스턴스는 죽어야 잠금이 풀린다 | restart `test_sigkilled_…`, `test_new_process_after_unrecorded_429_waits_from_lock` |
+| review2 `test_p1_fencing_token_monotonic_across_release`, `test_p1_fencing_under_concurrent_workers` | 삭제 | token 없음, 단일 승자 보장으로 대체 | worker `test_lock_multi_process_contention_single_winner` |
+| review2 `test_p1_notify_stops_when_lease_lost_and_keeps_event_pending` | 삭제 | lease 상실 경로 없음 | engine `test_notifier_failure_keeps_event_pending`, 작업 10 `test_notify_marks_after_send_and_retries_on_failure` |
+| review2 `test_p1_notify_inflight_resend_is_marked_possible_duplicate` | 삭제 | 알림 전송 중 표지 제거(설계자 결정 8) | 작업 10 `test_notify_marks_after_send_and_retries_on_failure`, `test_notify_send_ok_but_mark_fails_resends_next_tick` (최소 한 번 전송, 보낸 뒤에만 `notified=1`) |
+| review2 `_journal_budget`, `test_p1_429_cooldown_survives_new_budget_and_process` | 삭제 | 저널 예약 제거 | restart `test_new_process_after_unrecorded_429_waits_from_lock`, `test_persisted_cooldown_longer_than_startup_wins`, `test_429_persist_failure_keeps_memory_cooldown_and_urgent` |
+| review2 `test_p1_spacing_holds_across_workers` | 삭제 | 간격은 메모리(단일 작업자). 교대 직후는 60초 쿨다운이 더 강하게 막음 | restart `test_new_process_after_unrecorded_429_waits_from_lock`, `test_sigkilled_…`, `test_no_http_for_60s_after_lock` |
+| review2 `test_p1_unreadable_persistent_state_holds_sending` | 삭제 | 전송 경로에 영속 상태 없음. 복구 점검을 못 읽으면 HTTP 0 | restart `test_recovery_unreadable_runtime_holds`(2건), `test_recovery_db_busy_retries_without_hold`, `test_api_phase_write_failure_sends_nothing` |
+| review2 `test_p1_engine_persists_cooldown_after_429` | 변경 | `api_budget` → `api_cooldown_until`(=9:31+60초) | 같은 테스트(+ `api_budget` 미생성 단언) |
+| report `test_engine_notify_sends_daily_report_once` | `acquire_lease` 줄 삭제 → 작업 10에서 실제 `session_reporter`+`_catch_up_reports` 경로로 재작성 | lease 없음 | DAILY_REPORT 생성·1회 전송·INFO 미전송 |
+
+유지: `test_p1_read_connection_is_query_only`, `test_p1_peak_boundary_rechecked_after_spacing_wait`, 리다이렉트·재시도 0·`budget_skip` 테스트.
+
+### A.2 가상 매도·이월·마감 (작업 8, 10)
+
+| 기존 테스트 | 처리 | 사유 | 대체 안전성 테스트 |
+|---|---|---|---|
+| engine `test_cutoff_trigger_carries_to_next_session` | 삭제 | 컷오프 이월 제거 | `test_stop_exit_at_first_quote_below_stop`, `test_early_close_day_expires_at_1300` |
+| engine `test_sell_reprice_after_replace_interval` | 삭제 | 매도 재가격 제거 | `test_stop_exit_at_first_quote_below_stop`, `test_no_sell_orders_except_stop_exit` |
+| engine `test_full_day_fill_and_stop` | 단언 변경 | EXITING·90.54 → 즉시 CLOSED·91.00, SELL `STOP_EXIT` FILLED, 현금은 `unit_proceeds(91.00)`로 10bp 1회. 작업 7: 재주문 체결로 9:36·9:38 tick 추가, 체결 9건. 작업 10: 보고 `["2026-11-23","2026-11-24"]` | 현금 정확 일치, 이벤트 seq 연속 등 강화 |
+| engine `test_gap_down_does_not_assume_stop_price` | 단언 변경 | 손절가 79.60 대신 갭다운 시세 80.00으로 그 tick 청산 | `test_gap_down_uses_quote_price` |
+| engine `test_quote_jump_is_confirmed_in_same_tick` | 단언 변경 | 청산 기준 = 두 번째 시세 | `test_jump_confirm_success_uses_second_quote` |
+| engine `test_early_close_day_expires_at_1300`, `test_quote_received_after_close_is_invalid_and_not_used` | 단언·시나리오 변경 | 컷오프 보류 제거. 후자는 마감 뒤 시세(K 아래)를 썼다면 STOP_EXIT가 생겼을 시나리오로 바꿔 SELL 0 확인 | 같은 테스트(`STOP_AFTER_CUTOFF` 0건) |
+| ledger `test_sell_fill_closes_and_realizes` | 삭제 | `record_sell_fill` 제거 | 작업 6 `test_stop_exit_raw_price_and_single_slippage` |
+| ledger `test_stop_trigger_and_fill_events_sequence` | 삭제 | `trigger_stop`/`reprice_sell` 제거 | `test_stop_exit_order_is_filled_and_immutable` |
+| ledger `test_carry_over_limit_review`, `test_needs_review_cancels_working_sell` | 삭제 | 이월·SELL 취소 루프 제거 | `test_needs_review_open_only`, 작업 6 원장 테스트 |
+| ledger `test_trigger_stop_kind_rules` | 삭제 | `trigger_stop` 제거 | `test_same_lot_cannot_be_exited_twice`, `test_double_exit_keeps_realized_pnl_and_cash` |
+| decision `test_exit_limit` | 삭제 | `exit_limit` 제거(기능 제거) | 체결가는 `test_stop_exit_raw_price_and_single_slippage` |
+| executor `test_sell_needs_newer_as_of` | 삭제 | `sell_fill` 제거 | `test_shadow_executor_never_observes_sell_orders` |
+| executor `test_invalid_quote_never_fills`, `test_shadow_observe`, `test_shadow_cancel_and_partial_qty` | SELL 관찰 줄 삭제 | 매도 분기 제거, BUY 단언 유지 | 위와 같음 |
+| review2 P1-2 전부(`_working_original_sell`, `test_p1_carry_over_failure_*`, `test_p1_close_retry_*`, `test_p1_prior_day_sell_*`, `test_p1_multi_day_downtime_*`, `test_p1_close_failure_holds_tick_*`, `test_p1_early_close_friday_*`) | 삭제 | 가상 매도·이월·마감 트랜잭션 제거 | 손절은 `test_auto_buy_us_stop.py`. "마감 실패 뒤 신규 계획 없음"은 작업 10 `test_expire_failure_then_retry_plans_once`, `test_plan_held_while_prior_buy_unresolved`, `test_plan_held_on_recovery_hold` |
+| review2 `test_p2_jump_reconfirm_success_still_triggers_stop` | 단언 변경 | EXITING → CLOSED + STOP_EXIT FILLED(60) | 같은 테스트 |
+
+### A.3 매수 상태 머신·원장·보고·스키마 (작업 1, 4, 5, 7, 9, 10)
+
+| 기존 테스트 | 처리 | 사유 | 대체·유지되는 안전성 단언 |
+|---|---|---|---|
+| schema `test_constants`, `test_upgrade_creates_expected_tables`, `test_upgrade_rerun_idempotent` | 기대 버전 `abu0002`, `structure_diff(version=…)` | 리비전 추가 | 구조·멱등 단언 그대로 + `test_auto_buy_us_schema_v2.py` 25건 |
+| schema `test_immutable_tables…`, `test_foreign_keys` | 위치 지정 INSERT → 열 이름 지정 | `abu_fills` 9열 | 단언 동일 |
+| schema `test_migrate_script_verify_failure_exit4` | monkeypatch 시그니처(`version=`) | `expected_objects`가 버전 인자를 받음 | 종료 코드 4 단언 동일 |
+| executor `test_shadow_submit_virtual_ref`, `test_shadow_cancel_returns_broker_ref` | `test_shadow_cancel_and_partial_qty`로 교체 | `cancel()`이 `CancelResult`를 돌려줌 | 취소 결과·누적 수량 단언. 작업 7에서 `qty==6`→`10`(누적) + `test_cumulative_fill_report_is_applied_once` |
+| ledger `test_buy_fill_atomic` | `StaleState`로 기대 변경 | 다른 사이클의 열린 포지션을 유니크 인덱스 전에 거부 | 롤백 단언 그대로, `test_second_partial_fill_failure_after_writes_rolls_back_all` 추가 |
+| ledger `test_buy_fill_negative_cash_rejected` | 체결 수량을 전체 수량으로 | 부분체결 가산 허용 뒤에도 현금 검사가 대상이 되도록 | 현금 부족 거부 단언 유지 |
+| ledger `test_double_fill_rejected`, `test_cash_math`, `test_buy_order_events_sequence` | `record_buy_fill` 새 시그니처 | 시그니처 변경 | 단언 동일 |
+| engine `test_expired_vs_unobserved` | never_fill 시나리오로 변경(10:30 `WINDOW_END`) | 미체결은 10:30에 끝난다 | 원래 "EXPIRED / EXPIRED_UNOBSERVED" 단언은 `test_missed_window_end_expires_by_observation_gap`로 이전 |
+| engine `test_early_close_day_expires_at_1300`, `test_restart_gap_marks_unobserved`, `test_regular_loop_stops_at_close` | 시나리오 조정 | 관리 창 10:30, 마감 만료는 안전망 | 관측 공백→UNOBSERVED, "마감 중 조회 루프 중단" 단언 유지 |
+| report `test_engine_notify_sends_daily_report_once` | 재작성 | 수동 이벤트 → 실제 보고 경로 | 1회 전송·INFO 미전송 |
+| report `test_fill_rate_excludes_unobserved`, `test_entries_40_*` | 변경 없음 | 주문·포지션이 각각 별도 사이클이라 사이클 기준에서도 동일 | — |
+| restart / Env 보고 대역 | `late` 인자 추가 | 보고 시그니처 | 동작 변경 없음 |
+| engine `test_plan_held_on_recovery_hold_and_error_hold` | ERROR_HOLD 단언 제거 → 분리 | 연속 오류 보류는 계획 보류가 아님(교착 방지) | `test_plan_held_on_recovery_hold`, `test_consecutive_error_hold_does_not_hold_plan_and_clears_on_first_quote` |
+| docs `test_doc_codex_157ffad_fixes` | `test_doc_simplified_structure`로 교체 | 제거된 메커니즘(Lease fencing·`CLOSE_FAILED`/`CLOSE_HOLD`·`STALE_SELL_ORDER`·`api_budget`·`require_state`·`carry_over_count` 문장)을 설명하는 needle 삭제, 이들은 부재 단언으로 반전 | 유효한 needle(`max(쓰기 시각, 시세 수신 시각)`, `08:59:59`, 리다이렉트, `sent`, `AuthFailed`, `AUTH_RECOVERED`, `foreign_key_check`, `O_NOFOLLOW`, 최소 한 번 전송, API 우선권 링크) 유지 + 새 구조 needle |
+
+안전성 테스트를 완화한 곳은 없다. 삭제된 테스트의 요구사항(단일 소유, 프로세스 사망 복구, 마감 실패 뒤 계획 보류, 알림 재전송, 429·복구 호출 제한)은 위 대체 테스트가 직접 확인한다.
