@@ -6,10 +6,24 @@ import fcntl
 import os
 import stat
 import time
+import weakref
 
 
 class LockFileRefused(Exception):
     """잠금 파일이 안전하지 않다(심볼릭 링크·일반 파일 아님·하드 링크·타 사용자 소유). 호출 측은 API 호출과 주문 처리를 하지 않는다."""
+
+
+_INSTANCES: "weakref.WeakSet[WorkerLock]" = weakref.WeakSet()
+
+
+def _reset_inherited() -> None:
+    """fork 자식에서 상속받은 잠금 fd 를 정리한다 (flock 은 열린 파일 기술자 단위라 unlock 하면 부모 잠금이 풀린다)."""
+    for lock in list(_INSTANCES):
+        lock._drop_inherited()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_inherited)
 
 
 class WorkerLock:
@@ -21,11 +35,27 @@ class WorkerLock:
         self._fd: int | None = None
         self.acquired_at: float | None = None
         self.recovered: bool = False
+        self.owner_pid: int | None = None
+        _INSTANCES.add(self)
+
+    def _drop_inherited(self) -> None:
+        """잠금을 잡은 프로세스가 아니면 fd 를 unlock 없이 닫고 상태를 초기화한다."""
+        if self._fd is not None and self.owner_pid != os.getpid():
+            try:
+                os.close(self._fd)                      # LOCK_UN 금지: 부모의 잠금까지 풀린다
+            except OSError:
+                pass
+            self._fd = None
+            self.acquired_at = None
+            self.recovered = False
+            self.owner_pid = None
 
     def held(self) -> bool:
+        self._drop_inherited()
         return self._fd is not None
 
     def try_acquire(self) -> bool:
+        self._drop_inherited()
         if self._fd is not None:
             return True
         try:
@@ -63,6 +93,7 @@ class WorkerLock:
                 pass
             raise
         self._fd = fd
+        self.owner_pid = os.getpid()
         self.acquired_at = self._clock()
         try:  # 내용은 참고용이다. 실패해도 잠금은 유효하다.
             os.ftruncate(fd, 0)
@@ -73,6 +104,7 @@ class WorkerLock:
 
     def intact(self) -> bool:
         """쥐고 있는 fd 가 지금 경로의 잠금 파일과 같은 파일인지(삭제·교체되지 않았는지) 확인한다."""
+        self._drop_inherited()
         if self._fd is None:
             return False
         try:
@@ -90,6 +122,7 @@ class WorkerLock:
                 self._fd = None
         self.acquired_at = None
         self.recovered = False
+        self.owner_pid = None
 
 
 def consistency_problems(db) -> list[str]:

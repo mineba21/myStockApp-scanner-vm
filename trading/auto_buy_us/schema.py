@@ -268,5 +268,6 @@ def upgrade_journal(path: str, *, allow_create: bool = False, revision: str = "h
             db.close()
     st = schema_status(path)
     if not st["schema_ready"]:
-        raise RuntimeError(f"Migration 후 스키마 검증 실패: {st['schema_error']}")
+        raise RuntimeError(f"Migration 은 이미 커밋되어 롤백할 수 없습니다. 백업에서 복원해야 합니다. "
+                           f"런타임은 SCHEMA_NOT_READY 로 거부합니다. 스키마 검증 실패: {st['schema_error']}")
     return st["schema_version"]

@@ -80,9 +80,18 @@ class CallBudget:
         self._stats[(api_id, "budget_skip")] += 1
         raise BudgetExhausted(f"{api_id}: {reason}")
 
-    def _gate(self, api_id: str, now: float) -> None:
+    @staticmethod
+    def _in_peak(now: float, guard_sec: float) -> bool:
+        """[09:00 KST − guard_sec, 10:00 KST) 인가. guard_sec 는 응답 대기(timeout) 중 피크에 걸치는 전송을 막는다."""
+        k = datetime.fromtimestamp(now, KST)
+        day0 = k.replace(hour=0, minute=0, second=0, microsecond=0)
+        start = day0.timestamp() + PEAK_START_HOUR * 3600 - max(0.0, guard_sec)
+        end = day0.timestamp() + PEAK_END_HOUR * 3600
+        return start <= now < end
+
+    def _gate(self, api_id: str, now: float, guard_sec: float = 0.0) -> None:
         """전송 직전 검사 (대기 뒤에도 다시 부른다). 메모리만 본다."""
-        if PEAK_START_HOUR <= datetime.fromtimestamp(now, KST).hour < PEAK_END_HOUR:
+        if self._in_peak(now, guard_sec):
             self._skip(api_id, "KST 09:00~10:00 피크 시간에는 SHADOW 조회를 하지 않습니다.")
         hold = max(self.cooldown_until, self.not_before)
         if now < hold:
@@ -91,12 +100,12 @@ class CallBudget:
         if self.calls_this_tick >= self.settings.max_calls_per_tick:
             self._skip(api_id, f"tick 당 호출 상한 {self.settings.max_calls_per_tick}회에 도달했습니다.")
 
-    def acquire(self, api_id: str) -> None:
+    def acquire(self, api_id: str, *, guard_sec: float = 0.0) -> None:
         gap_any = 1.0 / self.settings.calls_per_sec
         gap_tr = 1.0 / self.settings.per_tr_per_sec
         for _ in range(_MAX_WAIT_ROUNDS):
             now = self.clock()
-            self._gate(api_id, now)
+            self._gate(api_id, now, guard_sec)
             wait = max(self._last_any + gap_any, self._last_by_tr.get(api_id, -math.inf) + gap_tr) - now
             if wait > 0:
                 self.sleep(wait)
@@ -141,6 +150,15 @@ def _no_retry_adapter() -> HTTPAdapter:
                                          raise_on_redirect=False, raise_on_status=False))
 
 
+def _request_timeout(timeout) -> float:
+    """requests timeout(숫자 또는 (connect, read))의 합. 없으면 10초."""
+    if timeout is None:
+        return 10.0
+    if isinstance(timeout, (tuple, list)):
+        return float(sum(t for t in timeout if t is not None))
+    return float(timeout)
+
+
 class ThrottledSession(requests.Session):
     """SHADOW 전용 세션. 모든 요청이 예산을 거치고, 리다이렉트·어댑터 재시도 없이 요청 1건 = 전송 1건이다.
     429 는 응답을 돌려주기 전에 RateLimited 로 끊는다."""
@@ -154,7 +172,7 @@ class ThrottledSession(requests.Session):
     def request(self, method, url, *args, headers=None, **kw):
         api_id = (headers or {}).get("api-id") or OAUTH_API_ID
         kw["allow_redirects"] = False
-        self.budget.acquire(api_id)
+        self.budget.acquire(api_id, guard_sec=_request_timeout(kw.get("timeout")) + 1.0)
         self.budget.on_sent(api_id)
         try:
             response = super().request(method, url, *args, headers=headers, **kw)

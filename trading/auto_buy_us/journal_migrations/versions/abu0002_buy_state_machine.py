@@ -11,7 +11,8 @@ downgrade 는 지원하지 않는다.
 from alembic import op
 
 from trading.auto_buy_us.journal_migrations.ddl_v2 import DDL_V2, REMOVED_RUNTIME_KEYS
-from trading.auto_buy_us.schema import (abu_foreign_key_violations, preservation_digest, v2_incompatibilities)
+from trading.auto_buy_us.schema import (abu_foreign_key_violations, preservation_digest, structure_diff,
+                                        v2_incompatibilities)
 
 revision = "abu0002"
 down_revision = "abu0001"
@@ -39,6 +40,9 @@ def upgrade():
     integrity = raw.execute("PRAGMA integrity_check").fetchone()[0]
     if integrity != "ok":
         raise RuntimeError(f"저널 무결성 검사 실패: {integrity}")
+    diff = structure_diff(raw, version="abu0002")
+    if diff:
+        raise RuntimeError(f"abu0002 적용 뒤 저널 구조가 기대와 다릅니다 ({'; '.join(diff[:5])}). Migration 을 롤백합니다.")
     after = preservation_digest(raw)
     if after != before:
         changed = sorted(t for t in before if before[t] != after.get(t))
