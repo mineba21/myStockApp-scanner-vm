@@ -307,9 +307,9 @@ def test_report_lists_skipped_session_days(store):
         report.close_day(db, "2026-11-25", NOW)
     with store.read() as db:
         text = report.daily_report(db, "2026-11-25")
-    assert "보고 누락: 2026-11-23, 2026-11-24" in text
+    assert "누락 거래일: 2026-11-23, 2026-11-24 (2일)" in text
     with store.read() as db:
-        assert "보고 누락" not in report.daily_report(db, "2026-11-20")
+        assert "누락 거래일" not in report.daily_report(db, "2026-11-20")
 
 
 def test_session_reporter_does_not_duplicate_daily_report(store):
@@ -475,3 +475,126 @@ def test_report_shows_mdd_excluded_days_and_missing_data(store):
     assert "MDD 제외 거래일 2일, 데이터 누락(미평가 포지션) 1건" in text and "성과 확정 불가" in text
     assert "판정 NOT_RECOMMENDED, B01 NEED_MORE_DATA, 실거래 승인 False" in text
     assert ms["verdict"] == "NOT_RECOMMENDED" and ms["live_approval"] is False
+
+
+# ── Task 5: 누락일 목록·미확정 사이클·손절 감시 공백·장전 한계 ─────────────────
+def quote(db, ticker, t, source="TR", valid=1, as_of=None, price="100"):
+    db.execute("INSERT INTO abu_quotes(ticker,exchange,requested_at,received_at,as_of,price,source,valid) "
+               "VALUES(?,?,?,?,?,?,?,?)", (ticker, "NAS", t, t, as_of if as_of is not None else t, price, source, valid))
+
+
+def lot(db, ticker="AAA", opened_at=None, closed_at=None, state="OPEN"):
+    db.execute("INSERT INTO abu_positions(strategy,ticker,exchange,qty,entry_price,initial_stop,state,opened_at,"
+               "opened_day,closed_at,exit_price) VALUES('B00',?,'NAS',10,'100','90',?,?,?,?,?)",
+               (ticker, state, opened_at if opened_at is not None else ny_ts(2026, 11, 24, 9, 31), DAY, closed_at,
+                "90" if closed_at else None))
+
+
+def _full_coverage(db, ticker="AAA", skip=None):
+    """09:30~16:00 을 2분 간격으로 덮는다 (skip=(시작, 끝) 구간은 비운다)."""
+    t = ny_ts(2026, 11, 24, 9, 30)
+    end = ny_ts(2026, 11, 24, 16, 0)
+    while t <= end:
+        if not (skip and skip[0] <= t <= skip[1]):
+            quote(db, ticker, t)
+        t += 120
+
+
+def test_missed_days_listed_in_report(store):
+    with store.tx() as db:
+        perf(db, "B00", "2026-11-20", "15000")
+        report.close_day(db, "2026-11-25", ny_ts(2026, 11, 25, 17, 0), late=True)
+    with store.read() as db:
+        txt = report.daily_report(db, "2026-11-25", late=True)
+        assert db.execute("SELECT COUNT(*) FROM abu_daily_perf WHERE day IN ('2026-11-23','2026-11-24')"
+                          ).fetchone()[0] == 0
+    assert "누락 거래일: 2026-11-23, 2026-11-24 (2일)" in txt
+
+
+def test_open_buy_cycle_not_counted_closed(store):
+    """로트가 모두 CLOSED 여도 같은 사이클에 열린 BUY(UNKNOWN)가 남으면 closed=False (청산 40 에 세지 않는다)."""
+    with store.tx() as db:
+        dec = _dec(db, "AAA")
+        first = _order(db, dec, "ENTRY", "FILLED")
+        _order(db, dec, "REPLACE", "UNKNOWN")
+        _lot(db, first, 10, "100", exit_price="95", closed_at=NOW)
+    with store.read() as db:
+        tr = report.trades(db, "B00")
+        m = report.metrics(db, "B00")
+        ms = report.milestones(db, "B00")
+    assert len(tr) == 1 and tr[0]["closed"] is False
+    assert m["closed"] == 0 and m["pf_closed"] is None and ms["closed"] == 0 and ms["closed_40"] is False
+
+
+def test_stop_watch_gap_reported(store):
+    with store.tx() as db:
+        lot(db)
+        _full_coverage(db, skip=(ny_ts(2026, 11, 24, 9, 59), ny_ts(2026, 11, 24, 10, 11)))
+        rows = report.close_day(db, DAY, NOW)
+    with store.read() as db:
+        gaps = report.stop_watch_gaps(db, DAY)
+        assert len(gaps) == 1 and gaps[0]["ticker"] == "AAA" and gaps[0]["seconds"] > 300
+        txt = report.daily_report(db, DAY)
+    assert "손절 감시 공백: 1건 [AAA]" in txt
+    day_line = next(l for l in txt.split("■ B00")[1].splitlines() if l.startswith("일 평가"))
+    assert "데이터 부족: 성과 확정 불가" in day_line and {r["strategy"]: r["status"] for r in rows}["B00"] == "INCOMPLETE"
+    assert rows
+
+
+def test_stop_watch_gap_closed_lot_interval_ends_at_close(store):
+    with store.tx() as db:
+        lot(db, closed_at=ny_ts(2026, 11, 24, 10, 0), state="CLOSED")
+        t = ny_ts(2026, 11, 24, 9, 30)
+        while t <= ny_ts(2026, 11, 24, 10, 0):
+            quote(db, "AAA", t)
+            t += 120                                   # 청산 뒤 공백은 감시 공백이 아니다
+    with store.read() as db:
+        assert report.stop_watch_gaps(db, DAY) == []
+
+
+def test_no_gap_no_flag(store):
+    with store.tx() as db:
+        lot(db)
+        _full_coverage(db)
+    with store.read() as db:
+        assert report.stop_watch_gaps(db, DAY) == []
+        txt = report.daily_report(db, DAY)
+    assert "손절 감시 공백: 0건" in txt
+    day_line = next(l for l in txt.split("■ B00")[1].splitlines() if l.startswith("일 평가"))
+    assert "성과 확정 불가" not in day_line
+
+
+def test_preopen_quote_does_not_fill_gap_or_stats(store):
+    """PREOPEN 관측은 감시 공백을 메우지 않고 시세 무효율·신선도에도 들어가지 않는다."""
+    with store.tx() as db:
+        lot(db)
+        quote(db, "AAA", ny_ts(2026, 11, 24, 9, 26), source="PREOPEN", valid=0)     # 무효 장전
+        quote(db, "AAA", ny_ts(2026, 11, 24, 9, 27), source="PREOPEN", as_of=ny_ts(2026, 11, 24, 8, 0))
+        _full_coverage(db)
+    with store.read() as db:
+        m = report.metrics(db, "B00", day=DAY)
+        assert m["quote_invalid_rate"] == 0.0
+        assert m["quote_freshness_p95_sec"] == 0
+        txt = report.daily_report(db, DAY)
+    assert "시세 무효율 0.00%" in txt
+    assert "누락·무효 0건" in txt
+
+
+def test_preopen_limitation_lines(store, monkeypatch):
+    monkeypatch.delenv("AUTO_BUY_US_RT_VERIFIED_CONTRACTS", raising=False)
+    with store.read() as db:
+        txt = report.daily_report(db, DAY)
+    assert "프리마켓 고점 미확인(1회 관측)" in txt and "정규장 고가 미검증" in txt
+    with store.read() as db:
+        txt = report.daily_report(db, DAY, high_verified=True)
+    assert "프리마켓 고점 미확인(1회 관측)" in txt and "정규장 고가 미검증" not in txt
+
+
+def test_cycle_summary_counts_preopen_chase_and_unverified(store):
+    with store.tx() as db:
+        _order(db, _dec(db, "AAA"), "ENTRY", "SKIPPED_OPEN", ticker="AAA", end_reason="CHASE_7PCT_PREOPEN")
+        _order(db, _dec(db, "BBB"), "ENTRY", "SKIPPED_OPEN", ticker="BBB", end_reason="CHASE_7PCT")
+        _order(db, _dec(db, "CCC"), "ENTRY", "BLOCKED", ticker="CCC", end_reason="PREOPEN_UNVERIFIED")
+    with store.read() as db:
+        txt = report.daily_report(db, DAY)
+    assert "7% 종료 2" in txt and "장전 7% 종료 1" in txt and "장전 미확인 1" in txt

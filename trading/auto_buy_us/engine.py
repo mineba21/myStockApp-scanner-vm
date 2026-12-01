@@ -268,7 +268,10 @@ class Engine:
 
         busy_as_warn=False 는 안전 장치 기록 실패(429 쿨다운 등)처럼 원인과 관계없이 URGENT 여야 하는 경우다.
         """
-        log.error("[자동매수 SHADOW] %s 오류 %s: %r", step, ctx, exc, exc_info=exc)
+        if level == "WARN":                         # 설정 상태 등 오류가 아닌 알림은 틱마다 ERROR 로그를 남기지 않는다
+            log.warning("[자동매수 SHADOW] %s 경고 %s: %s", step, ctx, exc)
+        else:
+            log.error("[자동매수 SHADOW] %s 오류 %s: %r", step, ctx, exc, exc_info=exc)
         if busy_as_warn and _ledger_busy(exc):
             level, kind = "WARN", "LEDGER_BUSY"
             self.actions["ledger_busy"] += 1
@@ -439,10 +442,11 @@ class Engine:
 
     # ── 일일 보고 (DB 전용) ───────────────────────────────────────
     def _catch_up_reports(self, now) -> None:
-        """마지막 마감 세션까지 보고가 빠진 날을 날짜 순서대로 채운다 (하루당 tx 하나, 슬리브가 있을 때만).
+        """직전 마감 세션 하나의 보고만 만든다 (슬리브가 있을 때만). 누락일은 복원하지 않는다 (R4).
 
-        첫 실행(last_report_day 없음)은 마지막 마감 세션 하나만 만든다. 다음 세션 개장 뒤에 만든 보고는 late 로 표시한다.
-        실패하면 오류를 남기고 그 뒤 날짜는 다음 tick 으로 미루되 다른 처리는 막지 않는다.
+        last_report_day 가 그 세션이면 아무것도 하지 않는다. 다음 세션 개장 뒤에 만든 보고는 late 로 표시한다.
+        그 사이 빠진 거래일은 보고서가 `누락 거래일` 로 표시만 하고 abu_daily_perf 행은 만들지 않는다.
+        실패하면 오류를 남기고 다음 tick 에 다시 시도하되 다른 처리는 막지 않는다.
         """
         last = self._last_closed_session(now)
         if self.reporter is None or last is None:
@@ -454,30 +458,19 @@ class Engine:
         except Exception as exc:
             self._note_error("report_read", {}, exc, kind="REPORT_FAILED")
             return
-        if not has_sleeves:
+        if not has_sleeves or (last_day is not None and last_day >= last.day.isoformat()):
             return
-        if last_day is None:
-            days = [last.day]
-        else:
-            days, d = [], date.fromisoformat(last_day)
-            while True:
-                d = d + timedelta(days=1)
-                if d > last.day:
-                    break
-                if self._session(d) is not None:
-                    days.append(d)
-        for d in days:
-            day = d.isoformat()
-            nxt = self._next_session(d)
-            late = nxt is not None and now >= nxt.open_ts
-            try:
-                with self.store.tx() as db:
-                    self.reporter(db, day, now, late=late)
-                    Store.set_runtime(db, RT_LAST_REPORT, day)
-            except Exception as exc:
-                self._note_error("report", {"session_day": day}, exc, kind="REPORT_FAILED")
-                return
-            self.actions["reports"] += 1
+        day = last.day.isoformat()
+        nxt = self._next_session(last.day)
+        late = nxt is not None and now >= nxt.open_ts
+        try:
+            with self.store.tx() as db:
+                self.reporter(db, day, now, late=late)
+                Store.set_runtime(db, RT_LAST_REPORT, day)
+        except Exception as exc:
+            self._note_error("report", {"session_day": day}, exc, kind="REPORT_FAILED")
+            return
+        self.actions["reports"] += 1
 
     # ── 마감 후 / 휴장: 신호 수집·계획 ────────────────────────────
     def _after_close(self, now, last):
@@ -1001,7 +994,7 @@ class Engine:
                     self.actions["blocked"] += 1
                     return
                 ref = res.ref
-            self.actions["buy_" + ledger.start_buy(db, o["id"], q_id, q, verdict, ref, now).lower()] += 1
+            self.actions["buy_" + ledger.start_buy(db, o["id"], q_id, q, verdict, ref, now, high=high).lower()] += 1
             return
         # WORKING: 10:30 선검사 → 체결 판정 → 종료 조건 → 재주문 요청 (7.2)
         # 10:30 이후 수신 시세로는 가상 체결을 추론하지 않는다 (#2). 기한 뒤 반영하는 체결은 취소 확인에서 executor 가

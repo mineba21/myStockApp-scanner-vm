@@ -64,7 +64,7 @@ VM 배포, 저널 Migration 실행, SHADOW 활성화는 **하지 않았고** 각
 2. 잠금: `<저널>.lock`에 `flock`을 시도한다. 못 잡으면 `BUSY`(다음 tick에 다시 시도). 잠금 파일이 이상하면 `LOCK_REFUSED`로 끝낸다(아래 "단일 작업자와 잠금"). 잠금 확인까지는 저널을 열지 않는다.
 3. 잠금을 처음 잡은 직후 **복구 점검**(HTTP 없음)을 한다(아래 "재시작 복구"). 통과해야 정상 tick이 시작된다. 점검 실패는 `ERROR_HOLD`, DB 잠금 대기 초과는 `RECOVERY_RETRY`.
 4. 킬스위치가 켜져 있으면 `KILLED`로 키움 호출 없이 DB 처리만 한다(기한이 지난 PLANNED → `BLOCKED(KILLED)`, 10:30 지난 WORKING 취소 확정).
-5. 처리 순서: 만료(`_expire_due`: 마감이 지난 WORKING BUY → `EXPIRED`/`EXPIRED_UNOBSERVED`, 마감까지 남은 PLANNED → `NOT_STARTED`) → 시세 없이 가능한 정리(`CANCEL_REQUESTED`·`UNKNOWN` 확인, 개장 30분 기한이 지난 PLANNED → `NOT_STARTED`, 10:30이 지난 WORKING 취소) → **일일 보고 누락분 재생성** → 정규장이면 시세 조회·체결·종료 조건·재주문·가상 손절, 마감 후면 신호 수집·진입 계획(BUY `PLANNED`)·신규 종목 거래소 확정·계좌 참고 스냅샷·가상 자금 초기화(`SLEEVE_INIT_PENDING`이면 재시도).
+5. 처리 순서: 만료(`_expire_due`: 마감이 지난 WORKING BUY → `EXPIRED`/`EXPIRED_UNOBSERVED`, 마감까지 남은 PLANNED → `NOT_STARTED`) → 시세 없이 가능한 정리(`CANCEL_REQUESTED`·`UNKNOWN` 확인, 개장 30분 기한이 지난 PLANNED → `NOT_STARTED`, 10:30이 지난 WORKING 취소) → **직전 마감 세션 일일 보고 1건(누락일 복원 없음)** → 정규장이면 시세 조회·체결·종료 조건·재주문·가상 손절, 마감 후면 신호 수집·진입 계획(BUY `PLANNED`)·신규 종목 거래소 확정·계좌 참고 스냅샷·가상 자금 초기화(`SLEEVE_INIT_PENDING`이면 재시도).
 6. 시세 조회 대상은 매수 관리 중인 종목(매 tick, 30초)과 보유 종목(`NEEDS_REVIEW` 포함, 60초 간격)이다. 종목당 시세는 tick 안에서 한 번만 조회하고 그 종목의 모든 주문·포지션을 한 트랜잭션에서 처리한다. 종목마다 조회 전에 마감 시각을 다시 확인한다. 연속 오류 보류(`consecutive_errors` ≥ 5) 중이면 회복 조회 1건만 한다.
 7. 오류 이벤트 기록, heartbeat(잠금 보유 PID·획득 시각 포함), 알림 outbox 전송(`WARN`/`URGENT`/`DAILY_REPORT`, 최대 20건).
 
@@ -440,7 +440,7 @@ python -m scripts.auto_buy_us_journal_migrate --journal "$AUTO_BUY_US_RT_JOURNAL
 마감 후 `DAILY_REPORT` 이벤트가 Slack/Telegram으로 전송되고 저널에도 남는다.
 
 - 첫 줄이 `⚠ 미완료 데이터 포함`이면 `INCOMPLETE`인 날, 시세 없는 포지션(`UNPRICED`), 미관측 매수(`EXPIRED_UNOBSERVED`, `NOT_STARTED`, 관측 공백이 있는 `WINDOW_END` 취소), 또는 그 뉴욕 날짜의 `URGENT` 이벤트가 있다는 뜻이다. 해당 지표는 '불명 포함' 범위로 읽는다.
-- 직전 보고일과 이 날 사이에 일 성과가 없는 세션일이 있으면 `보고 누락: …`으로 나열한다 (기본 거래 달력 기준이라 `AUTO_BUY_US_RT_EXTRA_CLOSED_DATES` 임시 휴장일도 누락으로 보일 수 있다).
+- 직전 보고일과 이 날 사이에 일 성과가 없는 세션일이 있으면 `누락 거래일: … (N일)`으로 나열하고(누락일에는 `abu_daily_perf` 행을 만들지 않으며 정상 거래일·손익 0으로 보지 않는다), 보유 로트의 손절 감시 공백(유효 시세 간격 300초 초과)은 `손절 감시 공백: N건 [종목…]`과 `데이터 부족: 성과 확정 불가`로 표시한다. 보고에는 `프리마켓 고점 미확인(1회 관측)`(항상)과 `정규장 고가 미검증`(`USA20101_HIGH_SCOPE` 토큰이 없을 때)을 적는다 (기본 거래 달력 기준이라 `AUTO_BUY_US_RT_EXTRA_CLOSED_DATES` 임시 휴장일도 누락으로 보일 수 있다).
 - 섹션: 계획 근거(신호일 수집 상태 `CAPTURED`/`MISSED`/`NO_SIGNAL_SCAN`/`기록 없음`, 전략별 판단 verdict 건수), 감시(종목·정상/무효 시세·최대 지연), 주문(방향·상태별 건수), 포지션·손절, API(TR·결과별 호출, 429), 오류·이벤트(레벨·종류별), 전략별 지표.
 - "평가됨"의 정의는 하나다: 포지션은 보고일(뉴욕 날짜)에 유효 시세(`last_valid_at`)가 있을 때만 그날 평가된 것이다. 일 평가, 평균 R(미청산 포함), Current Heat가 모두 이 정의를 쓴다. 전일 가격이나 체결가는 평가로 치지 않는다.
 - 전략별: 일 평가(`COMPLETE`/`INCOMPLETE`, 자산, 미평가 수), 누적수익률·MDD(고점은 `initial_cash`에서 시작, 불완전일 있으면 `INCOMPLETE_DAYS:n` 표시), PF(청산), 평균 R(청산만 / 미청산 포함, 시세 없음 제외 수), 진입·청산·체결률·미관측·관측공백률, Entry/Current Heat(미평가 포지션이 있으면 `불명`), 시세 무효율·신선도 p95, 마일스톤.

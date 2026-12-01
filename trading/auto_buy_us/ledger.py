@@ -299,8 +299,11 @@ def transition(db, order_id: int, frm: str, to: str, now: float, **evidence) -> 
     _move(db, order_id, frm, to, now, sets, evidence)
 
 
-def start_buy(db, order_id: int, q_id: int, q: QuoteEvidence, verdict: OpenVerdict, ref: str, now: float) -> str:
+def start_buy(db, order_id: int, q_id: int, q: QuoteEvidence, verdict: OpenVerdict, ref: str, now: float,
+              high: Decimal | None = None) -> str:
     ev = {"quote_id": q_id, "price": _s(q.price), "as_of": q.as_of}
+    if high is not None:
+        ev["high"] = _s(high)                       # 검증된 고가를 본 판정의 근거 (7% 종료 추적용)
     if verdict.ok:
         _move(db, order_id, "PLANNED", "WORKING", now,
               {"created_at": now, "created_quote_id": q_id, "created_quote_as_of": q.as_of, "broker_ref": ref}, ev)

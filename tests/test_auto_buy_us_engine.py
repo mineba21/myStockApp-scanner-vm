@@ -406,9 +406,8 @@ def test_429_skips_rest_of_tick(env):
     for t in ("AAA", "BBB", "CCC"):
         env.market.set_price(t, 100)
     env.market.rate_limited = {"BBB"}
-    n = len(env.market.calls)
     out = env.tick(at(TUE, 9, 31))
-    assert [c[2] for c in env.market.calls[n:] if c[1] == "quote"] == ["AAA", "BBB"]   # 장전 관측(09:26) 제외
+    assert [c[2] for c in env.market.calls if c[0] >= at(TUE, 9, 31) and c[1] == "quote"] == ["AAA", "BBB"]  # 장전 관측(09:26) 제외
     assert out["status"] == "OK"
     rows = env.q("SELECT SUM(n) n FROM abu_api_calls WHERE outcome='http_429'")
     assert rows[0]["n"] == 1
@@ -705,7 +704,9 @@ def test_needs_review_positions_are_priced_but_never_acted_on(env):
     assert env.orders(side="SELL") == []
     with env.store.tx() as db:
         perf = report.close_day(db, "2026-11-25", at(WED, 16, 1))
-    assert {r["status"] for r in perf} == {"COMPLETE"}
+    # 평가는 있다(미평가 0). 다만 그날 시세가 09:31 한 건뿐이라 감시 공백(Task 5)이 있어 성과 확정은 불가(INCOMPLETE)다.
+    assert {r["unpriced"] for r in perf if r["strategy"] in ("B00", "B01")} == {0}
+    assert {r["status"] for r in perf} == {"INCOMPLETE"}
 
 
 # ── I8: BLOCKED 전이 ─────────────────────────────────────────────────
@@ -803,37 +804,43 @@ def _runtime(env, key):
         return Store.get_runtime(db, key)
 
 
-def test_reports_regenerated_for_missed_days_without_duplicates(env):
-    """월 계획(슬리브 생성) → 화·수 다운 → 금 10:00 tick 에서 화·수 보고가 지연 생성으로 채워진다. 재실행해도 추가 0."""
+def test_missed_days_listed_not_regenerated(env):
+    """월 계획 → 화~목 다운 → 금 13:01 tick: 직전 마감 세션(금) 보고 1건만 만든다. 화·수는 만들지 않는다 (R4)."""
     env.auto_preopen = False                                         # 화~금 다운 (장전 tick 도 없다)
     env.plan_monday()
     env.tick(at(MON, 17, 5))
     assert env.reports == ["2026-11-23"] and env.report_late == [False]
-    env.tick(at(FRI, 10, 0))                                         # 화·수 tick 없음 (수요일 다음 개장 9:30 이후)
-    assert env.reports == ["2026-11-23", "2026-11-24", "2026-11-25"]
-    assert env.report_late == [False, True, True]                    # 다음 세션 개장 뒤에 만든 보고는 지연 표시
-    assert _runtime(env, "last_report_day") == "2026-11-25"
-    env.tick(at(FRI, 10, 3))
-    env.tick(at(FRI, 10, 6))
-    assert env.reports == ["2026-11-23", "2026-11-24", "2026-11-25"]
     env.tick(at(FRI, 13, 1))                                         # 조기 마감 13:00 → 금 보고는 제때
-    assert env.reports[-1] == "2026-11-27" and env.report_late[-1] is False and len(env.reports) == 4
+    assert env.reports == ["2026-11-23", "2026-11-27"] and env.report_late == [False, False]
+    assert _runtime(env, "last_report_day") == "2026-11-27"
+    env.tick(at(FRI, 13, 4))
+    assert env.reports == ["2026-11-23", "2026-11-27"]
+    # 화·수 daily_perf 행은 없다 (엔진 테스트의 reporter 는 기록하지 않으므로 실제 report 모듈로도 확인: test_missed_days_listed_in_report)
+
+
+def test_late_single_report_when_next_session_open(env):
+    """수요일 마감 뒤 금 10:00 첫 tick: 수요일 보고 하나만, 다음 세션 개장 뒤라 late."""
+    env.auto_preopen = False
+    env.plan_monday()
+    env.tick(at(MON, 17, 5))
+    env.tick(at(FRI, 10, 0))
+    assert env.reports == ["2026-11-23", "2026-11-25"] and env.report_late == [False, True]
 
 
 def test_report_failure_does_not_block_and_retries(env):
     env.auto_preopen = False                                         # 화~금 다운 (장전 tick 도 없다)
     env.plan_monday()
     env.tick(at(MON, 17, 5))
-    env.report_fail = {"2026-11-24"}
+    env.report_fail = {"2026-11-25"}
     env.tick(at(FRI, 10, 0))
-    # 화요일 실패 → 그 뒤 수요일도 다음 tick 으로 미룬다. 다른 처리(Tue PLANNED 만료)는 계속한다.
+    # 직전 마감 세션(수) 보고 실패 → last_report_day 는 그대로. 다른 처리(Tue PLANNED 만료)는 계속한다.
     assert env.reports == ["2026-11-23"] and _runtime(env, "last_report_day") == "2026-11-23"
     ev = env.events("REPORT_FAILED")
     assert len(ev) == 1 and ev[0]["level"] == "URGENT"
     assert {o["state"] for o in env.orders()} == {"NOT_STARTED"}
     env.report_fail = set()
     env.tick(at(FRI, 10, 3))
-    assert env.reports == ["2026-11-23", "2026-11-24", "2026-11-25"]
+    assert env.reports == ["2026-11-23", "2026-11-25"]               # 화는 복원하지 않는다
     assert _runtime(env, "last_report_day") == "2026-11-25"
 
 

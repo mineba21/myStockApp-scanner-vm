@@ -1,4 +1,5 @@
 """rev4 장전 프리마켓 검사(H2)와 검증 고가 (작업 2). 가짜 시계·가짜 시장·임시 운영 DB·임시 저널."""
+import json
 import dataclasses
 import logging
 from decimal import Decimal
@@ -222,7 +223,7 @@ def test_preopen_startup_cooldown_blocks(env):
 
 
 # ── 토큰 없는 기본 설정 (검토 중점 4) ─────────────────────────────────
-def test_no_token_blocks_all_quietly(env):
+def test_no_token_blocks_all_quietly(env, caplog):
     _with(env, verified_contracts=frozenset())
     env.plan_monday()
     env.market.set_price("AAA", 100)
@@ -237,6 +238,9 @@ def test_no_token_blocks_all_quietly(env):
     assert env.events("TICK_ERROR") == []
     assert env.q("SELECT * FROM abu_system_events WHERE level='URGENT'") == []
     assert [sev for sev, _ in env.notes if sev != "INFO"] == ["WARN"]
+    # M2: 설정 상태(WARN)는 틱마다 ERROR 로그를 남기지 않는다
+    assert [r for r in caplog.records if r.levelname == "ERROR" and "preopen" in r.getMessage()] == []
+    assert [r for r in caplog.records if r.levelname == "WARNING" and "preopen" in r.getMessage()]
 
 
 # ── 정규장 첫 시세의 검증 고가 ─────────────────────────────────────────
@@ -248,6 +252,9 @@ def test_verified_high_blocks_start(env):
     env.tick(at(TUE, 9, 31))
     assert {(o["state"], o["end_reason"]) for o in env.orders(ticker="AAA", side="BUY")} == {
         ("SKIPPED_OPEN", "CHASE_7PCT")}
+    ev = env.q("SELECT e.evidence_json FROM abu_order_events e JOIN abu_orders o ON o.id=e.order_id "
+               "WHERE o.ticker='AAA' AND e.to_state='SKIPPED_OPEN'")
+    assert json.loads(ev[0]["evidence_json"])["high"] == "107.50"      # M3: 근거 추적 (스키마 변경 없음)
 
 
 def test_unverified_high_ignored(env):

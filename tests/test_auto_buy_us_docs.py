@@ -18,7 +18,7 @@ def test_doc_needs_review_procedure_and_live_prerequisites():
     assert "자동 해소는 없다" in text and "자동으로 청산하지 않는다" in text
     assert "트랜잭션 **안에서**" in text and "LIVE Executor를 만들기 전에" in text
     assert "LIVE_ORDERABLE_CASH_UNKNOWN" in text and "`fc_ord_alowa`" in text
-    for kind in ("SIGNAL_DAY_MISSED", "NO_SIGNAL_SCAN", "READ_BLOCKED", "보고 누락"):
+    for kind in ("SIGNAL_DAY_MISSED", "NO_SIGNAL_SCAN", "READ_BLOCKED", "누락 거래일"):
         assert kind in text, kind
 
 
