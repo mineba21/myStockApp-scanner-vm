@@ -64,7 +64,7 @@ class Settings:
     buy_manage_min: int = 60           # 매수 주문 관리 창: 개장 후 분 (10:30 ET, 조기폐장일도 같다). env 로 받지 않는다
     gap_max_sec: int = 300
     replace_after_sec: int = 300
-    max_replaces_per_session: int = 3
+    max_replaces_per_session: int = 0
     session_start_offset_min: int = 0
     session_cutoff_min: int = 5        # S01 market_clock 이 읽는다 (자동매수는 컷오프를 쓰지 않는다)
     quote_jump_pct: int = 25

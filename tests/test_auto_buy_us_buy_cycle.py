@@ -123,7 +123,7 @@ def test_buy_tickers_quoted_every_tick_until_manage_end(env):
 
 # ── 재주문 (8.2) ────────────────────────────────────────────────────
 def test_reprice_every_5min_max_3_then_hold_until_1030(env):
-    env.use(ScriptedExecutor(never_fill=True))
+    env.use(ScriptedExecutor(never_fill=True), reprice=True)
     env.plan_monday(("AAA",))
     env.market.set_price("AAA", 103)
     run_sec(env, TUE, (9, 31, 0), (10, 29, 30))
@@ -148,7 +148,7 @@ def test_reprice_every_5min_max_3_then_hold_until_1030(env):
 
 
 def test_reprice_creates_replace_only_after_cancel_confirmed(env):
-    ex = env.use(ScriptedExecutor(never_fill=True))
+    ex = env.use(ScriptedExecutor(never_fill=True), reprice=True)
     env.plan_monday(("AAA",))
     env.market.set_price("AAA", 103)
     env.tick(at(TUE, 9, 31))
@@ -171,7 +171,7 @@ def test_reprice_creates_replace_only_after_cancel_confirmed(env):
 
 
 def test_chase_after_reprice_ends_cycle_permanently(env):
-    env.use(ScriptedExecutor(never_fill=True))
+    env.use(ScriptedExecutor(never_fill=True), reprice=True)
     env.plan_monday(("AAA",))
     marks = [(at(TUE, 9, 50), D(101)), (at(TUE, 9, 43), D(107)), (at(TUE, 9, 41), D(106)),
              (at(TUE, 9, 36), D(104)), (0, D(103))]
@@ -187,7 +187,7 @@ def test_chase_after_reprice_ends_cycle_permanently(env):
 
 
 def test_chase_at_confirm_recheck_ends_cycle(env):
-    ex = env.use(ScriptedExecutor(never_fill=True))
+    ex = env.use(ScriptedExecutor(never_fill=True), reprice=True)
     env.plan_monday(("AAA",))
     price = {"v": D(103)}
     env.market.set_price("AAA", lambda t: price["v"])
@@ -204,7 +204,7 @@ def test_chase_at_confirm_recheck_ends_cycle(env):
 
 
 def test_cancel_confirmed_without_quote_waits(env):
-    ex = env.use(ScriptedExecutor(never_fill=True))
+    ex = env.use(ScriptedExecutor(never_fill=True), reprice=True)
     env.plan_monday(("AAA",))
     price = {"v": D(103)}
     env.market.set_price("AAA", lambda t: price["v"])
@@ -224,9 +224,64 @@ def test_cancel_confirmed_without_quote_waits(env):
     assert orders[1]["created_quote_id"] == last_quote["id"]   # 같은 tick 의 유효 시세로 다시 검사해 만든다
 
 
+# ── 재주문 0회 기본값 (rev4) ────────────────────────────────────────
+def _reprice_events(env):
+    return env.q("SELECT id FROM abu_orders WHERE end_reason='REPRICE' OR kind='REPLACE'")
+
+
+def test_default_no_reprice(env):
+    """기본 설정(max_replaces_per_session=0): 5분이 지나도 REPRICE 0건, 10:30 에 WINDOW_END 로 종료된다."""
+    assert env.settings.max_replaces_per_session == 0
+    env.use(ScriptedExecutor(never_fill=True))
+    env.plan_monday(("AAA",))
+    env.market.set_price("AAA", 103)
+    run_sec(env, TUE, (9, 31, 0), (10, 29, 30))
+    orders = buys(env)
+    assert [(o["kind"], o["state"]) for o in orders] == [("ENTRY", "WORKING")]
+    assert _reprice_events(env) == []
+    env.tick(at(TUE, 10, 30))
+    orders = buys(env)
+    assert [(o["kind"], o["state"], o["end_reason"]) for o in orders] == [("ENTRY", "CANCELLED", "WINDOW_END")]
+    assert all(len(buys(env, s)) == 1 for s in ("B00", "B00N", "B01"))   # 사이클당 BUY 주문 1건
+
+
+def test_leftover_reprice_confirms_without_replace(env):
+    """기존 저널에 남은 CANCEL_REQUESTED(REPRICE): 새 프로세스(max=0)는 시세 없이도 REPLACE_LIMIT 으로 확정한다."""
+    ex = ScriptedExecutor(never_fill=True)
+    eng3 = env.new_engine("old", settings=dataclasses.replace(env.settings, max_replaces_per_session=3), executor=ex)
+    env.plan_monday(("AAA",))
+    env.market.set_price("AAA", 103)
+    env.tick(at(TUE, 9, 31), eng3)
+    entry = buys(env)[0]
+    ex.cancel_script[entry["id"]] = [CancelResult("PENDING")]
+    env.tick(at(TUE, 9, 36), eng3)
+    assert [(o["state"], o["end_reason"]) for o in buys(env)] == [("CANCEL_REQUESTED", "REPRICE")]
+    ex2 = ScriptedExecutor(never_fill=True)
+    eng, market = _restart(env, env.settings, ex2)            # 기본 max=0, 새 WorkerLock
+    env.market.set_price("AAA", None)
+    market.prices = env.market.prices
+    env.tick(at(TUE, 9, 37), eng)                              # 시세 무효 tick
+    assert [(o["kind"], o["state"], o["end_reason"]) for o in buys(env)] == [("ENTRY", "CANCELLED", "REPLACE_LIMIT")]
+    assert [o for o in buys(env) if o["kind"] == "REPLACE"] == []
+    assert env.events("LEDGER_ERROR") == []
+
+
+def test_no_carry_over_next_day(env):
+    """미체결 주문은 다음 거래일에 남지 않는다: 10:30 에 닫히고 다음 날 새 주문이 생기지 않는다."""
+    env.use(ScriptedExecutor(never_fill=True))
+    env.plan_monday(("AAA",))
+    env.market.set_price("AAA", 103)
+    run_sec(env, TUE, (9, 31, 0), (10, 31, 0))
+    assert [(o["state"], o["end_reason"]) for o in buys(env)] == [("CANCELLED", "WINDOW_END")]
+    for hh, mm in ((9, 31), (9, 45), (10, 15), (10, 30)):
+        env.tick(at(WED, hh, mm))
+    assert [(o["state"], o["end_reason"]) for o in buys(env)] == [("CANCELLED", "WINDOW_END")]
+    assert not any(o["state"] in ("WORKING", "CANCEL_REQUESTED", "UNKNOWN") for o in buys(env))
+
+
 # ── 불명확 (7.5) ────────────────────────────────────────────────────
 def test_unknown_keeps_reservation_no_replace_and_urgent(env):
-    ex = env.use(ScriptedExecutor(never_fill=True))
+    ex = env.use(ScriptedExecutor(never_fill=True), reprice=True)
     env.plan_monday(("AAA", "BBB"))
     env.market.set_price("AAA", 103)
     env.market.set_price("BBB", 103)
@@ -254,7 +309,7 @@ def test_unknown_keeps_reservation_no_replace_and_urgent(env):
 
 
 def test_unknown_resolved_as_fill_is_recorded(env):
-    ex = env.use(ScriptedExecutor(never_fill=True))
+    ex = env.use(ScriptedExecutor(never_fill=True), reprice=True)
     env.plan_monday(("AAA",))
     env.market.set_price("AAA", 103)
     env.tick(at(TUE, 9, 31))
@@ -279,7 +334,7 @@ def test_unknown_resolved_as_fill_is_recorded(env):
 
 # ── 부분체결 (8.3) ──────────────────────────────────────────────────
 def test_partial_fill_reorders_only_remaining_with_risk_recalc(env):
-    ex = env.use(ScriptedExecutor(never_fill=True))
+    ex = env.use(ScriptedExecutor(never_fill=True), reprice=True)
     env.plan_monday(("AAA",))
     env.market.set_price("AAA", 103)
     env.tick(at(TUE, 9, 31))
@@ -340,7 +395,7 @@ def test_fill_report_above_order_qty_is_rejected(env):
 def test_confirm_and_replace_failure_rolls_back_both(env, monkeypatch):
     """취소 확인 + REPLACE 는 한 SAVEPOINT: 중간 실패를 주입하면 CANCELLED 도 REPLACE 도 남지 않는다 (16.1)."""
     from trading.auto_buy_us import ledger
-    env.use(ScriptedExecutor(never_fill=True))
+    env.use(ScriptedExecutor(never_fill=True), reprice=True)
     env.plan_monday(("AAA",))
     env.market.set_price("AAA", 103)
     env.tick(at(TUE, 9, 31))
@@ -363,7 +418,7 @@ def test_confirm_and_replace_failure_rolls_back_both(env, monkeypatch):
 
 # ── 10:30 과 늦은 응답 (C6) ─────────────────────────────────────────
 def test_late_response_after_manage_end_never_replaces(env):
-    ex = env.use(ScriptedExecutor(never_fill=True))
+    ex = env.use(ScriptedExecutor(never_fill=True), reprice=True)
     env.plan_monday(("AAA", "BBB"))
     price = {"AAA": D(103), "BBB": D(103)}
     late = {"on": False}
@@ -405,7 +460,7 @@ def _move_cash_to_other_position(env, strategy, left: Decimal):
 
 
 def test_confirm_recheck_uses_current_cash(env):
-    ex = env.use(ScriptedExecutor(never_fill=True))
+    ex = env.use(ScriptedExecutor(never_fill=True), reprice=True)
     env.plan_monday(("AAA",))
     env.market.set_price("AAA", 103)
     env.tick(at(TUE, 9, 31))
@@ -428,7 +483,7 @@ def test_confirm_recheck_uses_current_cash(env):
 
 def test_replace_grows_again_when_room_is_restored(env):
     """한도 여유로 줄어든 REPLACE 뒤에 여유가 돌아오면 다음 재주문은 직전 잔량보다 큰 수량으로 만든다 (오류 없음)."""
-    ex = env.use(ScriptedExecutor(never_fill=True))
+    ex = env.use(ScriptedExecutor(never_fill=True), reprice=True)
     env.plan_monday(("AAA",))
     env.market.set_price("AAA", 103)
     env.tick(at(TUE, 9, 31))
@@ -452,7 +507,7 @@ def test_replace_grows_again_when_room_is_restored(env):
 
 def test_sector_room_shrinks_replace_qty(env, monkeypatch):
     from trading.auto_buy_us import ledger
-    env.use(ScriptedExecutor(never_fill=True))
+    env.use(ScriptedExecutor(never_fill=True), reprice=True)
     env.plan_monday(("AAA", "BBB"))                     # 같은 섹터(Tech)
     env.market.set_price("AAA", 103)
     env.market.set_price("BBB", 103)
@@ -480,7 +535,7 @@ def _restart(env, settings, executor):
 
 
 def test_restart_with_cancel_requested_resumes_confirmation(env):
-    ex = env.use(ScriptedExecutor(never_fill=True))
+    ex = env.use(ScriptedExecutor(never_fill=True), reprice=True)
     env.plan_monday(("AAA",))
     env.market.set_price("AAA", 103)
     env.tick(at(TUE, 9, 31))
@@ -521,7 +576,7 @@ def test_restart_after_manage_end_confirms_cancel_without_http(env):
     (date(2026, 3, 6), date(2026, 3, 9)),               # DST 시작 다음 거래일 (EDT)
 ])
 def test_manage_window_on_early_close_and_dst_days(env, plan_day, trade_day):
-    env.use(ScriptedExecutor(never_fill=True))
+    env.use(ScriptedExecutor(never_fill=True), reprice=True)
     env.scan(plan_day, ["AAA", "BBB", "CCC"], signal_date=plan_day.isoformat())
     for t in ("AAA", "BBB", "CCC"):
         env.market.exchanges[t] = "NAS"

@@ -1,7 +1,8 @@
 # 자동매수 SHADOW rev4 설계 (정규장 초반 전용 · 재주문 없음 · 프리마켓 7% 차단)
 
 - 작성: 2026-12-01. PR #16 계속. 브랜치는 `ccr-c4e498f2-e6cfic`이고, 기준 head는 `78a5e1e`(rev3 구현 완료)다.
-- 상태: **설계 확정안 검토 단계.** 코드 수정, Merge, 운영 배포, Migration, 실제 키움 조회, SHADOW 활성화는 모두 별도 승인 뒤에 한다.
+- 상태: **구현 승인 (2026-12-01).** 코드 수정, 테스트, PR #16 커밋·Push까지 승인됐다. main Merge, 운영 VM 변경, 운영 Migration, S01 변경, SHADOW 활성화, LIVE 주문은 승인되지 않았다.
+- 사용자 확인 (2026-12-01): 키움 REST가 프리마켓 시세를 지원하는 것으로 보인다. 그러나 **지원 가능성**과 **실제 응답 계약 검증 완료**는 다르다. 실제 VM 조회 증거를 확인하기 전까지 검증 토큰은 켜지 않는다.
 - 기반 문서: `2026-11-30-auto-buy-simplification-design.md`(rev3). rev4는 rev3를 바꾸는 부분만 적는다. 여기 적지 않은 내용은 rev3를 따른다.
 - 원칙:
   - 자동매수는 **미국 정규장 초반에만** 한다.
@@ -12,7 +13,7 @@
 
 | # | 결정 | rev3와의 차이 |
 |---|---|---|
-| R1 | **프리마켓 추격 차단 H2:** 09:25 ET 전후에 계획 종목마다 프리마켓 시세를 1회 조회한다. S×1.07 이상이면 그 신호의 매수 자격을 영구 종료한다. 조회에 실패하면 **그 종목만** 보류한다 | 새로 추가 |
+| R1 | **프리마켓 추격 차단 H2:** 09:25~09:29:30 ET에 계획 종목마다 프리마켓 시세를 1회 조회한다. S×1.07 이상이면 그 신호의 매수 자격을 영구 종료한다. 조회에 실패하면 **그 종목만** 보류한다 | 새로 추가 |
 | R2 | 정규장 첫 유효 시세에서 현재가와 **검증된** 고가로 7%를 다시 검사한다 | 고가 검사 추가 |
 | R3 | **재주문 C:** 최초 지정가(Scanner +1%) 1회만 낸다. `max_replaces_per_session = 0`. 시작 창 09:30~10:00, 10:30 이후 신규 매수와 신규 가상 체결 추론을 금지한다. 미체결은 취소하고 이월하지 않는다 | 재주문 3회 → 0회 |
 | R4 | 보고서 누락일 자동 복원을 **제거**한다. 당일 결과만 기록하고, 누락일과 관측 공백은 목록·건수로 표시한다 | 복원 제거 |
@@ -42,7 +43,7 @@ S01 운영 절차에 있는 조회 전용 스크립트 방식으로 확인한다
 
 | 확인 토큰 | 확인 방법 | 결과에 따라 달라지는 것 |
 |---|---|---|
-| `USA20101_PREOPEN` | 09:20 ET 조회 결과가 다음을 만족하는지: `dt`=당일, `bid_tm`이 04:00~09:29 사이 분 단위로 갱신, `cur_prc`가 키움 앱의 프리마켓 가격과 같음 | 프리마켓 판정 사용 가능 여부 |
+| `USA20101_PREOPEN` | 09:25 ET 조회 결과가 다음을 만족하는지: `dt`=당일, `bid_tm`이 04:00~09:29 사이 분 단위로 갱신, `cur_prc`가 키움 앱의 프리마켓 가격과 같음 | 프리마켓 판정 사용 가능 여부 |
 | `USA20101_HIGH_SCOPE` | 개장 직후 `high_pric`가 앱의 (a) 정규장 고가인지, (b) 프리마켓 포함 당일 고가인지, (c) 그 외인지 | 정규장 고가 검사 사용 여부와 의미 |
 
 - 두 토큰은 VM 확인을 통과한 뒤에만 설정 `AUTO_BUY_US_RT_VERIFIED_CONTRACTS`(쉼표 구분)에 넣는다. S01의 `AUTO_STOP_US_VERIFIED_CONTRACTS`와 같은 방식이다.
@@ -50,8 +51,8 @@ S01 운영 절차에 있는 조회 전용 스크립트 방식으로 확인한다
 
 ### 1.3 개장 전 검사 (H2)
 
-- **시각:** 09:20:00 ~ 09:29:30 ET 사이의 tick에서 한다(장전 창).
-  - KST로는 22:20~22:29(서머타임) 또는 23:20~23:29라서 KST 09~10시 피크와 겹치지 않는다.
+- **시각:** 09:25:00 ~ 09:29:30 ET 사이의 tick에서 한다(장전 창, 사용자 확정).
+  - KST로는 22:25~22:29(서머타임) 또는 23:25~23:29라서 KST 09~10시 피크와 겹치지 않는다.
 - **대상:** 당일 `PLANNED` BUY의 **종목**. 같은 종목을 여러 전략이 계획했어도 종목당 응답 1건을 공유한다.
 - **조회:** 기존 `usa20101`을 쓴다. 새 API는 없다. 종목마다 **유효 응답 1건을 받으면 끝**이다.
   - 예산 부족이나 429로 보내지 못했으면 창 안의 다음 tick에서 다시 시도한다. 보낸 요청은 다시 보내지 않는다.
@@ -100,7 +101,7 @@ CANCEL_REQUESTED ─(확정 불가)→ UNKNOWN ─(확정)→ FILLED/CANCELLED
 ### 2.2 rev4
 
 ```
-PLANNED ─(09:20~09:29:30 장전 검사: 유효 관측 P≥1.07S)→ SKIPPED_OPEN(CHASE_7PCT_PREOPEN)   [영구 종료]
+PLANNED ─(09:25~09:29:30 장전 검사: 유효 관측 P≥1.07S)→ SKIPPED_OPEN(CHASE_7PCT_PREOPEN)   [영구 종료]
 PLANNED ─(장전 유효 관측 없음)→ BLOCKED(PREOPEN_UNVERIFIED)                              [그 종목만]
 PLANNED ─(09:30~10:00 첫 유효 시세: 현재가/검증 고가 7%, open_check, 현금 통과)→ WORKING(ENTRY, L0=S×1.01)
 WORKING ─(체결 보고: 부분/전량, 누적 기준)→ 로트 반영 / FILLED
@@ -183,10 +184,10 @@ CANCEL_REQUESTED ─(확정 불가)→ UNKNOWN ─(확정 보고)→ FILLED / CA
 
 | 파일 | 변경 |
 |---|---|
-| `settings.py` | `max_replaces_per_session = 0`. `PREOPEN_WINDOW`(09:20:00~09:29:30 ET), `PREMARKET_START`(04:00 ET), `AUTO_BUY_US_RT_VERIFIED_CONTRACTS` 파싱(`USA20101_PREOPEN`, `USA20101_HIGH_SCOPE`) |
+| `settings.py` | `max_replaces_per_session = 0`. `PREOPEN_WINDOW`(09:25:00~09:29:30 ET), `PREMARKET_START`(04:00 ET), `AUTO_BUY_US_RT_VERIFIED_CONTRACTS` 파싱(`USA20101_PREOPEN`, `USA20101_HIGH_SCOPE`) |
 | `engine.py` | `_preopen_check`(신규, 작음). 시작 검사에 검증 고가 추가. `_buy_step` 10:30 선검사(#2). 시세별 `held` 해제(#4). 인증 관측 시각(#7). `_catch_up_reports` → 직전 세션 1회(R4) |
 | `decision.py` | `preopen_observation_valid(q, session, verified)` 순수 함수 |
-| `market.py` | `QuoteEvidence`에 `high`(usa20101 `high_pric`)를 추가할지 검토. 응답에 이미 있으므로 파싱만 추가하며, S01 `quotes`는 바꾸지 않는다 |
+| `market.py` | `QuoteEvidence.high` 추가. S01 `Quote`에는 고가가 없다. 그래서 자동매수가 직접 만드는 조회 클라이언트(`KiwoomReadOnlyClient` 하위 클래스, 자동매수 코드)가 `usa20101` 응답 요약을 종목별로 기억하고, `high_pric`를 읽는다. S01 코드는 바꾸지 않는다. 장전 조회용 `preopen_quote()`를 추가한다: 정규장 검증(`validate`) 대신 장전 검증을 쓴다 |
 | `worker.py` | `owner_pid`, fork 후 자식 초기화(#5) |
 | `limiter.py` | 피크 경계 여유(#6) |
 | `schema.py`, `abu0002`, migrate 스크립트 | 커밋 전 v2 구조·버전 검증, 사전 권한 검사(#3). abu0002 리비전 내용 수정은 운영 Migration 전이므로 허용된다(아직 운영에 적용되지 않음) |
@@ -234,6 +235,8 @@ CANCEL_REQUESTED ─(확정 불가)→ UNKNOWN ─(확정 보고)→ FILLED / CA
 
 ## 10. 구현 세부 (구현자 점검 반영, 설계자 판단)
 
+0. **남은 취소 대기 주문의 처리 (사용자 조건):** 재주문 0회에서는 기존 저널에 남은 `CANCEL_REQUESTED(REPRICE)`를 복구하더라도 REPLACE를 만들지 않는다. 취소가 확인되면 시세를 기다리지 않고 바로 `CANCELLED(REPLACE_LIMIT)`로 확정한다(재주문 횟수 검사를 시세 대기보다 먼저 한다).
+
 1. **재주문 0회의 의미:** 주문을 낸 시각과 관계없이 모든 미체결 주문은 **10:30 ET에 `WINDOW_END`로 취소**한다. 5분 미체결 취소나 재가격 전이는 없다(2.2에도 없다). 재주문 요청 조건 `replace_count < max_replaces_per_session`이 0에서 늘 거짓이므로 따로 가드를 두지 않는다.
 2. **장전 tick:** 스케줄러는 이미 30초마다 tick을 돈다(`IntervalTrigger`, 시간 제한 없음). 그래서 스케줄은 바꾸지 않는다.
    - 엔진 `_work_inner`에는 "당일이 거래일이고, 개장 전이며, 장전 창 안"이면 `_preopen_check`를 부르는 분기를 추가한다. 지금은 개장 전 시각에 `_after_close`(전날 마감 뒤 계획) 경로만 탄다.
@@ -252,7 +255,7 @@ CANCEL_REQUESTED ─(확정 불가)→ UNKNOWN ─(확정 보고)→ FILLED / CA
 
 ## 11. 설계자 결정 (확인 부탁)
 
-1. 장전 창을 **09:20:00~09:29:30 ET**로 정하고, 응답 1건이면 끝, 보내지 못했을 때만 창 안에서 재시도한다. "1회 조회"는 성공 응답 1건으로 해석했다.
+1. 장전 창은 **09:25:00~09:29:30 ET**(사용자 확정)이고, 응답 1건이면 끝, 보내지 못했을 때만 창 안에서 재시도한다. "1회 조회"는 성공 응답 1건으로 해석했다.
 2. 프리마켓 시세 유효 조건에 **04:00 ET 이상, 나이 120초 이하**를 넣었다. 04:00은 미국 프리마켓 시작이고, 120초는 S01·rev3의 `quote_max_age_sec`과 같다.
 3. 검증 토큰은 환경변수 `AUTO_BUY_US_RT_VERIFIED_CONTRACTS`로 받는다(S01과 같은 방식). 토큰이 없으면 H2에 따라 매수는 0건이다.
 4. 장전 보류 상태는 `BLOCKED(PREOPEN_UNVERIFIED)`, 장전 7%는 `SKIPPED_OPEN(CHASE_7PCT_PREOPEN)`이다. 둘 다 스키마 변경이 없다.

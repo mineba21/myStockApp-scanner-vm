@@ -893,11 +893,11 @@ class Engine:
         if t_eff >= self._manage_end(o["session_day"]):
             self._confirm_cancel(db, o, now, "WINDOW_END")   # 10:30 이후에는 REPLACE 를 만들지 않는다 (늦은 응답 포함)
             return
+        if ledger.replace_count(db, o["decision_id"]) >= s.max_replaces_per_session:
+            self._confirm_cancel(db, o, now, "REPLACE_LIMIT")   # 한도(기본 0) 소진: 시세 없이 확정, REPLACE 없음
+            return
         if q is None or held:
             self.actions["buy_cancel_wait_quote"] += 1       # 같은 tick 유효 시세로 다시 검사해야 한다 (예약 유지)
-            return
-        if ledger.replace_count(db, o["decision_id"]) >= s.max_replaces_per_session:
-            self._confirm_cancel(db, o, now, "REPLACE_LIMIT")
             return
         v = self._reprice(db, o, q.price)
         if not v.ok:

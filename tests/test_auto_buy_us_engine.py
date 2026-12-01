@@ -61,8 +61,14 @@ class Env:
         self.reports.append(day)
         self.report_late.append(late)
 
-    def use(self, executor):
-        """기본 엔진을 이 executor 로 바꾼다 (같은 잠금·같은 작업자)."""
+    def use(self, executor, reprice=False):
+        """기본 엔진을 이 executor 로 바꾼다 (같은 잠금·같은 작업자).
+
+        reprice=True 면 재주문을 전제한 시험이다: env.settings 와 엔진에 max_replaces_per_session=3 을 명시한다
+        (기본값은 0 — 재주문 비활성 경로의 회귀 보호는 기본 설정 시험이 맡는다).
+        """
+        if reprice:
+            self.settings = dataclasses.replace(self.settings, max_replaces_per_session=3)
         self.executor = executor
         self.engine = self.new_engine("A", executor=executor)
         return executor
@@ -172,6 +178,7 @@ def test_plans_and_live_block(env):
 def test_full_day_fill_and_stop(env):
     from trading.auto_buy_us import ledger
     from trading.auto_buy_us.sizing import unit_cost, unit_proceeds
+    env.use(None, reprice=True)                      # 재주문을 전제한 시험 (기본값 0)
     out = env.plan_monday()
     assert out["status"] == "OK" and out["phase"] == "AFTER_CLOSE"
     assert [len(env.orders(strategy=s)) for s in ("B00", "B00N", "B01")] == [2, 2, 2]
@@ -306,7 +313,7 @@ def test_shared_ticker_queried_once_per_tick(env):
 def test_early_close_day_expires_at_1300(env):
     """조기폐장일(13:00)에도 매수 관리 창은 개장 + 60분(10:30)이다. 미체결 AAA 는 10:30 에 WINDOW_END 로 끝난다."""
     from tests.auto_buy_us_fakes import ScriptedExecutor
-    env.use(ScriptedExecutor(never_fill={"AAA"}))
+    env.use(ScriptedExecutor(never_fill={"AAA"}), reprice=True)
     env.scan(WED, ["AAA", "BBB"])
     env.market.exchanges.update({"AAA": "NAS", "BBB": "NAS"})
     env.tick(at(WED, 17))
@@ -333,7 +340,7 @@ def test_early_close_day_expires_at_1300(env):
 def test_restart_gap_marks_unobserved(env):
     """재시작 지연으로 10:30 처리를 놓친 WORKING 은 장 마감에 EXPIRED_UNOBSERVED 로 만료한다 (관측 공백)."""
     from tests.auto_buy_us_fakes import ScriptedExecutor
-    ex = env.use(ScriptedExecutor(never_fill=True))
+    ex = env.use(ScriptedExecutor(never_fill=True), reprice=True)
     env.plan_monday(("AAA",))
     env.market.set_price("AAA", 105)
     env.run(TUE, (9, 31), (10, 0), engine=env.engine)
@@ -821,7 +828,7 @@ def test_no_report_without_sleeves(env):
 def _plan_tuesday_with_unknown(env, *, resolve=False):
     from tests.auto_buy_us_fakes import ScriptedExecutor
     from trading.auto_buy_us.executor import CancelResult
-    ex = env.use(ScriptedExecutor(never_fill=True))
+    ex = env.use(ScriptedExecutor(never_fill=True), reprice=True)
     env.plan_monday(("AAA",))
     env.market.set_price("AAA", 103)
     env.tick(at(TUE, 9, 31))
