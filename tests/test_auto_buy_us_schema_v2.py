@@ -427,3 +427,21 @@ def test_migrate_script_rerun_on_v2_allows_fill_position_id(tmp_path, v2):
     db.commit()
     db.close()
     assert run_script("--journal", v2, "--backup-dir", str(tmp_path / "bk")) == 0
+
+
+@pytest.mark.parametrize("target", ["secure_files", "schema_status"])
+def test_migrate_script_post_commit_failure_is_exit4_with_backup(tmp_path, monkeypatch, capsys, target):
+    """커밋 뒤 단계(권한 정리·스키마 검증) 실패는 롤백 불가 — exit 4 + 백업 경로·복원 안내 (exit 3 아님)."""
+    p = make_v1_journal(tmp_path, seed_history)
+
+    def boom(*a, **k):
+        raise OSError("post-commit boom")
+    monkeypatch.setattr(schema, target, boom)
+    assert run_script("--journal", p, "--backup-dir", str(tmp_path / "bk")) == 4
+    err = capsys.readouterr().err
+    assert "백업" in err and "복원" in err and "롤백 불가" in err
+    backups = list((tmp_path / "bk").glob("*.sqlite3"))
+    assert backups and str(backups[0]) in err
+    assert "트랜잭션 롤백, 저널 원본 유지" not in err
+    reports = list((tmp_path / "bk").glob("auto_buy_us_migrate-*.json"))
+    assert reports and json.loads(reports[0].read_text())["result"] == "FAILED_VERIFY"

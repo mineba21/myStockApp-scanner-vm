@@ -40,13 +40,13 @@ VM 배포, 저널 Migration 실행, SHADOW 활성화는 **하지 않았고** 각
 | `trading/auto_buy_us/signals.py` | 운영 DB 읽기 전용. 정규 스캔 완료 확인 후 신호 스냅샷을 저널에 기록, 최초 통과 판정 |
 | `trading/auto_buy_us/strategy.py` | B00/B01 적격·등급 순위 (순수 함수) |
 | `trading/auto_buy_us/sizing.py` | 수량, Entry Heat, Current Heat, 섹터, 열린 BUY 예약 (순수 함수) |
-| `trading/auto_buy_us/decision.py` | 진입 계획, 개장 검사, 7% 상한(`cap7`)·재주문 검사, 종료 조건, 손절 판정 (순수 함수) |
+| `trading/auto_buy_us/decision.py` | 진입 계획, 개장 검사, 7% 상한(`cap7`)·재주문 검사(재주문 경로는 비활성: `max_replaces_per_session = 0`), 종료 조건, 손절 판정 (순수 함수) |
 | `trading/auto_buy_us/market.py` | 조회 전용 어댑터. 시세·거래소 확정·계좌 스냅샷. S01 브로커를 `allow_orders=False`로 재사용하되 전용 클라이언트·세션 |
 | `trading/auto_buy_us/limiter.py` | SHADOW 호출 제한(`CallBudget`, 메모리 간격·429 쿨다운·재시작 쿨다운)과 `ThrottledSession` |
 | `trading/auto_buy_us/worker.py` | 수명 flock `WorkerLock`, 복구 정합성 점검 `consistency_problems` |
 | `trading/auto_buy_us/fill_model.py` | `CUR_V1` 체결 근거, 관측 공백(`has_gap`) |
 | `trading/auto_buy_us/executor.py` | `ShadowExecutor`(브로커 호출 없음, 취소는 즉시 확인). LIVE는 생성 거부 |
-| `trading/auto_buy_us/ledger.py` | 원자적 원장 함수(체결·취소 확인+재주문·가상 손절·늦은 체결 로트) |
+| `trading/auto_buy_us/ledger.py` | 원자적 원장 함수(체결·취소 확인+재주문·가상 손절·늦은 체결 로트). 재주문 경로는 `max_replaces_per_session = 0`이라 비활성 |
 | `trading/auto_buy_us/store.py` | 저널 SQLite 접근(DDL 없음, `mode=rw`, busy_timeout 2초), 트랜잭션, 이벤트 |
 | `trading/auto_buy_us/schema.py` | 런타임 스키마 검증(읽기 전용), Migration 진입점 |
 | `trading/auto_buy_us/journal_migrations/` | 저널 전용 Alembic (`abu0001`, `abu0002`, 버전 표 `abu_alembic_version`) |
@@ -65,8 +65,8 @@ VM 배포, 저널 Migration 실행, SHADOW 활성화는 **하지 않았고** 각
 2. 잠금: `<저널>.lock`에 `flock`을 시도한다. 못 잡으면 `BUSY`(다음 tick에 다시 시도). 잠금 파일이 이상하면 `LOCK_REFUSED`로 끝낸다(아래 "단일 작업자와 잠금"). 잠금 확인까지는 저널을 열지 않는다.
 3. 잠금을 처음 잡은 직후 **복구 점검**(HTTP 없음)을 한다(아래 "재시작 복구"). 통과해야 정상 tick이 시작된다. 점검 실패는 `ERROR_HOLD`, DB 잠금 대기 초과는 `RECOVERY_RETRY`.
 4. 킬스위치가 켜져 있으면 `KILLED`로 키움 호출 없이 DB 처리만 한다(기한이 지난 PLANNED → `BLOCKED(KILLED)`, 10:30 지난 WORKING 취소 확정).
-5. 처리 순서: 만료(`_expire_due`: 마감이 지난 WORKING BUY → `EXPIRED`/`EXPIRED_UNOBSERVED`, 마감까지 남은 PLANNED → `NOT_STARTED`) → 시세 없이 가능한 정리(`CANCEL_REQUESTED`·`UNKNOWN` 확인, 개장 30분 기한이 지난 PLANNED → `NOT_STARTED`, 10:30이 지난 WORKING 취소) → **직전 마감 세션 일일 보고 1건(누락일 복원 없음)** → 정규장이면 시세 조회·체결·종료 조건·재주문·가상 손절, 마감 후면 신호 수집·진입 계획(BUY `PLANNED`)·신규 종목 거래소 확정·계좌 참고 스냅샷·가상 자금 초기화(`SLEEVE_INIT_PENDING`이면 재시도).
-6. 시세 조회 대상은 매수 관리 중인 종목(매 tick, 30초)과 보유 종목(`NEEDS_REVIEW` 포함, 60초 간격)이다. 종목당 시세는 tick 안에서 한 번만 조회하고 그 종목의 모든 주문·포지션을 한 트랜잭션에서 처리한다. 종목마다 조회 전에 마감 시각을 다시 확인한다. 연속 오류 보류(`consecutive_errors` ≥ 5) 중이면 회복 조회 1건만 한다.
+5. 처리 순서: 만료(`_expire_due`: 마감이 지난 WORKING BUY → `EXPIRED`/`EXPIRED_UNOBSERVED`, 마감까지 남은 PLANNED → `NOT_STARTED`) → 시세 없이 가능한 정리(`CANCEL_REQUESTED`·`UNKNOWN` 확인, 개장 30분 기한이 지난 PLANNED → `NOT_STARTED`, 10:30이 지난 WORKING 취소) → **직전 마감 세션 일일 보고 1건(누락일 복원 없음)** → **장전 검사 단계**(09:25:00~09:29:30 ET 창에서 판정되지 않은 계획 종목의 프리마켓 시세 1회 조회와 판정, 창이 끝나면 판정 못 한 계획 `BLOCKED(PREOPEN_UNVERIFIED)`; 아래 "장전 검사" 절. 개장 뒤에는 시세 루프 전에 남은 계획만 보류 처리) → 정규장이면 시세 조회·체결·종료 조건·재주문·가상 손절, 마감 후면 신호 수집·진입 계획(BUY `PLANNED`)·신규 종목 거래소 확정·계좌 참고 스냅샷·가상 자금 초기화(`SLEEVE_INIT_PENDING`이면 재시도).
+6. 시세 조회 대상은 매수 관리 중인 종목(매 tick, 30초)과 보유 종목(`NEEDS_REVIEW` 포함, 60초 간격)이다. 종목당 시세는 tick 안에서 한 번만 조회하고 그 종목의 모든 주문·포지션을 한 트랜잭션에서 처리한다. 종목마다 조회 전에 마감 시각을 다시 확인한다. 연속 오류 보류(`consecutive_errors` ≥ 5) 중이면 회복 조회 1건만 한다. 단 **장전 검사 조회는 보류 중에도 그대로 보낸다**(보류는 개장 뒤 정규장 시세 루프에만 적용). 그 계획들은 개장 시점에 `ERROR_HOLD` 보류로 끝난다(`BLOCKED(ERROR_HOLD)`).
 7. 오류 이벤트 기록, heartbeat(잠금 보유 PID·획득 시각 포함), 알림 outbox 전송(`WARN`/`URGENT`/`DAILY_REPORT`, 최대 20건).
 
 키움 호출은 모두 트랜잭션 밖에서 하고 결과를 받은 뒤 짧은 트랜잭션에 쓴다. 단, `ShadowExecutor`는 로컬 계산이라 종목 트랜잭션 안(주문별 SAVEPOINT)에서 `submit`/`observe`/`cancel`을 부른다.
@@ -181,13 +181,13 @@ VM 배포, 저널 Migration 실행, SHADOW 활성화는 **하지 않았고** 각
 
 ## rev4 결정과 리뷰 결함 수정 요약 (2026-12-01)
 
-- **재주문 0회:** `max_replaces_per_session = 0`. 최초 지정가(`floor_cent(S×1.01)`) 1회만 내고 10:30까지 미체결이면 취소하며 이월하지 않는다. 재주문 코드는 남기되 비활성이다. **다시 켜려면 rev4 설계 3장 #1(취소 대기 중 영구 7% 종료 조건 보존)을 먼저 고쳐야 한다.** 구 저널에 남은 `CANCEL_REQUESTED(REPRICE)`는 재시작 후 시세 없이 `CANCELLED(REPLACE_LIMIT)`로 확정되며 REPLACE는 만들지 않는다.
+- **재주문 0회:** `max_replaces_per_session = 0`. 최초 지정가(`floor_cent(S×1.01)`) 1회만 내고 10:30까지 미체결이면 취소하며 이월하지 않는다. 재주문 코드는 남기되 비활성이다. **다시 켜려면 rev4 설계 3장 #1(취소 대기 중 영구 7% 종료 조건 보존)을 먼저 고쳐야 한다.** 구 저널에 남은 `CANCEL_REQUESTED(REPRICE)`는 재시작 후 시세 없이 확정되며 REPLACE는 만들지 않는다. 사유 우선순위: 유효 시각 `t_eff`가 해당 세션 10:30 ET 이후이거나 이전 세션 주문이면 `WINDOW_END`가 먼저, 아니면 `REPLACE_LIMIT`(한도 0 소진)이다.
 - **10:30 이후 체결 추론 금지(#2):** 10:30 ET 이후에는 가상 체결을 추론하지 않고 바로 `WINDOW_END` 취소를 요청한다. executor가 취소 결과로 보고한 체결은 마감 뒤에도 기록한다.
 - **오류 보류 해제 첫 시세(#4):** 연속 오류 보류 뒤 처음 받은 유효 시세(회복 시세)는 그 시세로 손절·급변 재확인을 적용한다. 단 **새 매수 시작은 그 시세에서도 보류**(`BLOCKED(ERROR_HOLD)`)한다.
 - **인증 재시도 시각(#7):** 인증 실패의 60초 재시도 제한은 tick 시작이 아니라 실패를 관측한 시각 기준이다.
 - **WorkerLock fork 안전(#5):** 잠금을 획득한 PID(`owner_pid`)를 기록하고, fork된 자식은 부모의 flock을 쥔 것으로 보지 않으며 fd만 닫고 **부모의 잠금을 풀지 않는다**(`os.register_at_fork`).
-- **KST 09:00 가드(#6):** `[09:00 − 여유, 10:00)` KST에 HTTP를 보내지 않는다. 여유 = 요청 timeout + 1초(기본 10+1초).
-- **abu0002 Migration(#3):** v2 구조 검증을 커밋 전(리비전 트랜잭션 안)에 한다. 커밋 뒤 검증이 실패하면 자동 복원하지 않고 종료 코드 4와 백업 경로를 출력하며, 운영자가 **백업에서 복원**하고 그동안 런타임은 `SCHEMA_NOT_READY`로 막는다.
+- **KST 09:00 가드(#6):** `[09:00 − 여유, 10:00)` KST에 HTTP를 보내지 않는다. 여유 = 요청 timeout + 1초. 요청 timeout은 `KiwoomConfig.timeout_seconds`(기본 15초, 환경변수 `KIWOOM_TIMEOUT_SECONDS`)이므로 기본 여유는 16초다. 10초는 timeout이 전달되지 않을 때만 쓰는 폴백이다.
+- **abu0002 Migration(#3):** v2 구조 검증을 커밋 전(리비전 트랜잭션 안)에 한다. 커밋 뒤 단계(권한 정리·스키마 검증·사후 검증)가 실패하면(`PostCommitVerifyFailed`) 롤백·자동 복원하지 않고 종료 코드 4와 백업 경로를 출력하며, 운영자가 **백업에서 복원**하고 그동안 런타임은 `SCHEMA_NOT_READY`로 막는다.
 - **미확정 BUY 사이클(#8):** 열린 BUY(`PLANNED`·`WORKING`·`CANCEL_REQUESTED`·`UNKNOWN`)가 남은 사이클은 청산 집계에서 제외한다(현금·실현손익·MDD 불변).
 - **보고서(R4):** 직전 마감 세션 하루만 생성, 누락일은 `누락 거래일: … (N일)`로 표시만(정상 거래일·손익 0으로 보지 않음), 손절 감시 공백(간격 >300초)은 `손절 감시 공백: N건 [종목]`과 날짜 `INCOMPLETE`(`데이터 부족: 성과 확정 불가`).
 - **S01 보호(R6):** 예산 순위는 보유 포지션 손절 감시 → 진행 중 BUY → 장전 검사·신규 시작. SHADOW 자체 제한(초당 1회, KST 09~10시 0회, 429 쿨다운)은 유지한다. 손절 조회 간격 60초는 변경 없다. **S01 우선권 미보장**: App Key 공통 승인기가 없으므로 이것은 활성화 선행 조건으로 남는다.
@@ -222,7 +222,7 @@ WORKING ──(체결 근거 시세: P ≤ 지정가)─────────
 WORKING ──(종료 조건)─────────────────────────────> CANCEL_REQUESTED (사유)
 WORKING ──(재주문은 비활성: max_replaces_per_session = 0)  (REPRICE 요청은 만들어지지 않는다)
 CANCEL_REQUESTED ──(취소 확인)────────────────────> CANCELLED  (REPLACE는 만들지 않는다)
-CANCEL_REQUESTED(REPRICE, 구 저널에 남은 것) ──(재시작 후, 시세 불필요)──> CANCELLED (REPLACE_LIMIT)
+CANCEL_REQUESTED(REPRICE, 구 저널에 남은 것) ──(재시작 후, 시세 불필요)──> CANCELLED (t_eff ≥ 10:30 또는 이전 세션이면 WINDOW_END, 아니면 REPLACE_LIMIT)
 CANCEL_REQUESTED ──(취소 확인, 같은 tick 유효 시세 없음)──> 상태 유지, 다음 tick에 확인부터 (예약 유지)
 CANCEL_REQUESTED ──(executor가 확정 불가)─────────> UNKNOWN
 UNKNOWN ──(확정 상태 보고)────────────────────────> FILLED / CANCELLED (REPLACE는 만들지 않는다)
@@ -231,7 +231,7 @@ WORKING ──(마감 도래, 10:30 처리를 못 한 경우, 관측 공백 없�
 
 - 열린 BUY 상태는 `PLANNED`, `WORKING`, `CANCEL_REQUESTED`, `UNKNOWN` 넷이다. (전략, 종목, BUY)마다 열린 주문은 하나이므로 `CANCEL_REQUESTED`·`UNKNOWN`이 남아 있으면 구조적으로 새 주문을 만들 수 없다. 이 넷은 모두 현금·위험 예약을 유지한다(잔량 × `unit_cost(지정가)`).
 - **새 BUY는 `PLANNED` → `WORKING`뿐이다**(rev4). 재주문 경로("취소 확인 + REPLACE" 한 SAVEPOINT)의 코드는 남아 있지만 `max_replaces_per_session = 0`으로 꺼져 있다. 다시 켜려면 먼저 rev4 설계 3장 #1(취소 대기 중 영구 7% 종료 조건 보존: `CANCEL_REQUESTED(REPRICE)` 동안 관측한 7%를 기록하지 않아, 확인 시점 재검사 가격이 낮으면 REPLACE가 생길 수 있음)을 고쳐야 한다.
-- **남은 `CANCEL_REQUESTED(REPRICE)`:** rev3 저널에 남은 것은 재시작 후 시세 없이 `CANCELLED(REPLACE_LIMIT)`로 확정되고 REPLACE는 만들지 않는다.
+- **남은 `CANCEL_REQUESTED(REPRICE)`:** rev3 저널에 남은 것은 재시작 후 시세 없이 확정되고 REPLACE는 만들지 않는다. 사유는 `t_eff` ≥ 해당 세션 10:30 ET이거나 이전 세션 주문이면 `WINDOW_END`가 먼저, 아니면 `REPLACE_LIMIT`이다(어느 경우도 REPLACE 아님).
 - **매수 사이클 = 계획 1건**(`decision_id`). ENTRY 1건(REPLACE 0건). 사이클 상태는 주문 행에서 계산한다(열린 주문 있음 = 진행, 주문이 있고 열린 주문이 없음 = 영구 종료). 그래서 종료된 사이클은 다시 열리지 않는다(7%에 닿은 뒤 가격이 내려와도).
 - 같은 tick 처리 순서: (10:30 이후면 `WINDOW_END` 취소가 먼저, 체결 추론 없음) → 체결 판정 → 종료 조건.
 - **10:30 ET 이후 가상 체결을 추론하지 않는다**(rev4). 마지막 취소 확인에서 executor가 보고한 체결(`CancelResult.fill_qty`)은 마감 뒤에도 그대로 기록한다.
@@ -254,7 +254,7 @@ WORKING ──(마감 도래, 10:30 처리를 못 한 경우, 관측 공백 없�
 | 재주문 없음, 미체결 | 10:30까지 유지한 뒤 | `WINDOW_END` |
 | 취소·체결 결과 불명확 | **종료하지 않는다.** 재주문 없이 예약 유지, 계속 확인 | — |
 
-방어 사유(실제로는 도달하기 어렵다): `REPLACE_LIMIT`(REPLACE 한도), `SUBMIT_*`(executor가 주문을 거부).
+방어 사유(실제로는 도달하기 어렵다): `REPLACE_LIMIT`(REPLACE 한도 0. 구 저널의 남은 `CANCEL_REQUESTED(REPRICE)`가 10:30 전 같은 세션일 때만 나온다. 10:30 이후·이전 세션이면 `WINDOW_END`가 우선), `SUBMIT_*`(executor가 주문을 거부).
 
 - 가격 한도: 재주문 지정가 `L = min(floor_cent(P×1.01), cap7)`, `cap7 = ceil_cent(S×1.07) − $0.01`(S×1.07보다 작은 가장 큰 센트 가격). S=$100이면 `cap7`은 $106.99다. `P == S×1.07`은 종료, `P == cap7`은 허용이다. 계산은 `Decimal`, 비교는 반올림 전 값이다.
 - (재주문 비활성 — 아래는 재주문을 다시 켤 때의 규칙) 재주문 수량: 계획 위험·종목 15%·섹터 35%·Entry Heat 4%·현금 한도 안으로 줄이고, 상한은 `계획 목표 − 사이클 누적 체결`이다(한도 여유가 회복되면 수량이 다시 커질 수 있다). 0이면 위 사유로 종료.
@@ -500,7 +500,7 @@ python -m scripts.auto_buy_us_journal_migrate --journal "$AUTO_BUY_US_RT_JOURNAL
 - 손절 감시 공백(유효 시세 간격 300초 초과)이 있는 날은 해당 전략이 `INCOMPLETE`가 되고 `데이터 부족: 성과 확정 불가`가 붙는다. 공백을 손절 미발생으로 보지 않는다. 열린 BUY(`PLANNED`·`WORKING`·`CANCEL_REQUESTED`·`UNKNOWN`)가 남은 사이클은 청산 집계(청산 수·PF·R·`closed_40`)에서 뺀다.
 - **지연 생성:** 다음 거래일 개장 뒤에 만든 보고는 첫 줄에 `지연 생성`을 표시하고 `abu_daily_perf`를 `INCOMPLETE`로 저장한다(현금·평가가 생성 시점 원장 기준이므로 MDD에서 제외).
 - 주문 섹션의 **매수 사이클 요약**: 시작 수, 재주문 수(rev4 이후 0), 종료 사유별 건수, 7% 종료 건수(`CHASE_7PCT`+`CHASE_7PCT_PREOPEN`), 장전 7% 종료·장전 미확인 건수, 미확정 주문 수, 늦은 체결 로트 수. 사이클은 첫 주문의 세션일 기준으로 그날에 센다.
-- 진입·청산·PF·R·체결률은 매수 사이클(`decision_id`) 단위다(`entries_40`/`closed_40`이 늦은 체결 로트로 부풀지 않는다). 전략별 줄에 `MDD 제외 거래일 N일, 데이터 누락(미평가 포지션) N건`을 표시하고, 하나라도 있으면 `데이터 부족: 성과 확정 불가`를 붙인다. 판정은 항상 `NOT_RECOMMENDED`, B01 `NEED_MORE_DATA`, `live_approval=False`다.
+- 진입·청산·PF·R·체결률은 매수 사이클(`decision_id`) 단위다(`entries_40`/`closed_40`이 늦은 체결 로트로 부풀지 않는다). 전략별 줄에 `MDD 제외 거래일 N일, 데이터 누락(미평가 포지션) N건, 누락 N일 제외`를 표시하고(`누락 N일` = 첫 성과일과 기준일 사이 `abu_daily_perf` 행이 없는 거래일), 하나라도 있으면 `데이터 부족: 성과 확정 불가`를 붙인다. 열린 BUY 때문에만 미확정인 사이클은 마지막 시세로 평균 R(미청산 포함)을 만들지 않고 `미확정 N`으로만 센다. 판정은 항상 `NOT_RECOMMENDED`, B01 `NEED_MORE_DATA`, `live_approval=False`다.
 - 보고 끝에 가상 손절 가정 문구(위 "포지션과 가상 손절")가 항상 들어간다.
 - 값이 없으면 0이나 전일값으로 채우지 않고 `불명`으로 표시한다.
 - 이벤트 종류와 의미:

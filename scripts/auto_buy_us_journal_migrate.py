@@ -23,7 +23,7 @@ from pathlib import Path
 
 from scripts.auto_stop_journal_backup import backup
 from trading.auto_buy_us.journal_migrations.ddl_v2 import REBUILT, REMOVED_RUNTIME_KEYS
-from trading.auto_buy_us.schema import (EXPECTED_SCHEMA_VERSION, VERSION_TABLE, expected_objects,
+from trading.auto_buy_us.schema import (EXPECTED_SCHEMA_VERSION, PostCommitVerifyFailed, VERSION_TABLE, expected_objects,
                                         preservation_digest, schema_status, structure_diff, target_problem,
                                         upgrade_journal, v2_incompatibilities)
 
@@ -129,6 +129,13 @@ def run(journal, backup_dir, *, allow_create=False, check=False, report_dir=None
             raise Abort(2, f"백업 실패: {exc}") from None
     try:
         rep["schema_version"] = upgrade_journal(journal, allow_create=allow_create)
+    except PostCommitVerifyFailed as exc:
+        # 커밋은 끝났다: 롤백되지 않았고 원본도 이미 바뀌었다. 복원은 백업으로만 가능하다 (exit 4).
+        rep["result"] = "FAILED_VERIFY"
+        rep["error"] = str(exc)
+        _write(rep, report_dir or backup_dir)
+        raise Abort(4, f"Migration 커밋 후 검증 실패 — 롤백 불가, 백업에서 복원하세요. 백업: {rep.get('backup', '없음')} "
+                       f"({exc}) 운영 배포를 진행하지 마세요.")
     except Exception as exc:
         rep["result"] = "MIGRATION_FAILED"
         rep["error"] = str(exc)
@@ -142,7 +149,8 @@ def run(journal, backup_dir, *, allow_create=False, check=False, report_dir=None
     rep["problems"] = problems
     _write(rep, report_dir or backup_dir)
     if problems:
-        raise Abort(4, "사후 검증 실패 — 운영 배포를 진행하지 마세요: " + "; ".join(problems))
+        raise Abort(4, "사후 검증 실패 — 운영 배포를 진행하지 마세요 (복원은 백업에서만, "
+                       f"백업: {rep.get('backup', '없음')}): " + "; ".join(problems))
     return rep
 
 

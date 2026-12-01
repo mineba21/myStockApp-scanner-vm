@@ -89,12 +89,14 @@ def trades(db, strategy: str) -> list[dict]:
         live = [p for p in lots if p["state"] != "CLOSED"] or lots
         priced = [p for p in live if p["last_valid_at"] is not None and p["last_valid_price"] is not None]
         last = max(priced, key=lambda p: p["last_valid_at"]) if priced else None
-        closed = all(p["state"] == "CLOSED" for p in lots) and key not in open_cycles
+        all_shut = all(p["state"] == "CLOSED" for p in lots)
+        closed = all_shut and key not in open_cycles
+        pending_buy = all_shut and not closed          # 포지션은 모두 청산됐지만 열린 BUY 가 남아 사이클 미확정 (#10)
         out.append({
             "key": key, "strategy": strategy, "qty": qty, "cost": cost, "proceeds": proceeds,
             "entry": sum(Decimal(p["entry_price"]) * p["qty"] for p in lots) / qty,
             "exit": (sum(Decimal(p["exit_price"]) * p["qty"] for p in shut) / sq) if shut and sq else None,
-            "stop": lots[0]["initial_stop"], "closed": closed,
+            "stop": lots[0]["initial_stop"], "closed": closed, "pending_buy": pending_buy,
             "last_price": last["last_valid_price"] if last else None,
             "last_valid_at": last["last_valid_at"] if last else None,
             "opened_day": min(p["opened_day"] for p in lots),
@@ -251,6 +253,8 @@ def metrics(db, strategy: str, day: str | None = None) -> dict:
                                         (strategy,))]
     if day is None and days:
         day = days[-1]["day"]
+    sessions_missed = (len([d for d in _sessions_between(days[0]["day"], day)
+                            if d not in {x["day"] for x in days}]) if days and day else 0)
     complete = [float(d["equity"]) for d in days if d["status"] == "COMPLETE" and d["equity"] is not None]
     n_incomplete = sum(1 for d in days if d["status"] != "COMPLETE")
     cum = (complete[-1] - initial) / initial if complete and initial else None
@@ -262,7 +266,8 @@ def metrics(db, strategy: str, day: str | None = None) -> dict:
 
     tr = trades(db, strategy)
     closed = [t for t in tr if t["closed"] and t["exit"] is not None]
-    opened = [t for t in tr if not t["closed"]]
+    pending = [t for t in tr if t["pending_buy"]]       # 열린 BUY 때문에만 미확정: 마지막 시세로 R 을 만들지 않는다
+    opened = [t for t in tr if not t["closed"] and not t["pending_buy"]]
     pnls = [t["proceeds"] - t["cost"] for t in closed]
     gain, loss = sum(x for x in pnls if x > 0), -sum(x for x in pnls if x < 0)
     r_closed = [x for x in (_r(t["exit"], t["entry"], t["stop"]) for t in closed) if x is not None]
@@ -298,7 +303,8 @@ def metrics(db, strategy: str, day: str | None = None) -> dict:
         "pf_closed": float(gain / loss) if closed and loss > 0 else None,
         "avg_r_closed": _avg(r_closed), "avg_r_incl_open": _avg(r_closed + r_open),
         "avg_r_unpriced_excluded": len(opened) - len(priced),
-        "mdd_excluded_days": n_incomplete, "missing_data": missing,
+        "mdd_excluded_days": n_incomplete, "mdd_missed_days": sessions_missed, "missing_data": missing,
+        "r_pending_cycles": len(pending),
         "entries": len(tr), "closed": len(closed),
         "fill_rate": sum(1 for c in observed if c["filled"]) / fill_den if fill_den else None,
         "unobserved": unobs,
@@ -406,7 +412,7 @@ def daily_report(db, session_day: str, *, late: bool = False, high_verified: boo
     urgent = db.execute("SELECT COUNT(*) FROM abu_system_events WHERE level='URGENT' AND at>=? AND at<?",
                         (lo, hi)).fetchone()[0]
     gaps = stop_watch_gaps(db, session_day)
-    if high_verified is None:
+    if high_verified is None:                       # 직접 호출 전용 폴백. 엔진은 설정에서 계산한 값을 넘긴다
         high_verified = "USA20101_HIGH_SCOPE" in Settings.from_env().verified_contracts
     flagged = (late or unobserved > 0 or urgent > 0 or bool(gaps)
                or any(s not in perf or perf[s]["status"] != "COMPLETE" for s in strats))
@@ -464,10 +470,12 @@ def daily_report(db, session_day: str, *, late: bool = False, high_verified: boo
                   f"일 평가: {day_txt}",
                   f"누적수익률 {_pct(m['cum_return'])}, MDD {_pct(m['mdd'])}"
                   + (f" ({m['mdd_status']})" if m["mdd_status"] else "")
-                  + f", MDD 제외 거래일 {m['mdd_excluded_days']}일, 데이터 누락(미평가 포지션) {m['missing_data']}건"
-                  + (" — 데이터 부족: 성과 확정 불가" if m["mdd_excluded_days"] or m["missing_data"] else ""),
+                  + f", MDD 제외 거래일 {m['mdd_excluded_days']}일, 데이터 누락(미평가 포지션) {m['missing_data']}건, "
+                  f"누락 {m['mdd_missed_days']}일 제외"
+                  + (" — 데이터 부족: 성과 확정 불가"
+                     if m["mdd_excluded_days"] or m["mdd_missed_days"] or m["missing_data"] else ""),
                   f"PF(청산) {_num(m['pf_closed'])}, 평균R 청산 {_num(m['avg_r_closed'])} / 미청산 포함 "
-                  f"{_num(m['avg_r_incl_open'])} (시세 없음 제외 {m['avg_r_unpriced_excluded']})",
+                  f"{_num(m['avg_r_incl_open'])} (시세 없음 제외 {m['avg_r_unpriced_excluded']}, 미확정 {m['r_pending_cycles']})",
                   f"진입 {m['entries']}, 청산 {m['closed']}, 체결률 {_pct(m['fill_rate'])}, 미관측 {m['unobserved']}, "
                   f"관측공백률 {_pct(m['observation_gap_rate'])}",
                   f"Entry Heat {_pct(m['entry_heat'])}, Current Heat "

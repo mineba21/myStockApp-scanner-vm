@@ -598,3 +598,49 @@ def test_cycle_summary_counts_preopen_chase_and_unverified(store):
     with store.read() as db:
         txt = report.daily_report(db, DAY)
     assert "7% 종료 2" in txt and "장전 7% 종료 1" in txt and "장전 미확인 1" in txt
+
+
+# ── rev4 최종 리뷰: MDD 누락일·열린 BUY 미확정 R ──────────────────────────────
+def test_mdd_counts_missed_sessions_without_perf_row(store):
+    """첫 성과일과 기준일 사이 daily_perf 행이 없는 세션은 MDD 에서 조용히 빠지지 않고 세어 '성과 확정 불가'에 넣는다."""
+    with store.tx() as db:
+        perf(db, "B00", "2026-11-20", "15000")          # 금
+        perf(db, "B00", "2026-11-24", "15000")          # 화 (11-23 월 누락)
+    with store.read() as db:
+        m = report.metrics(db, "B00", day=DAY)
+        text = report.daily_report(db, DAY)
+    assert m["mdd_missed_days"] == 1 and m["mdd_excluded_days"] == 0 and m["missing_data"] == 0
+    assert "누락 1일 제외" in text and "데이터 부족: 성과 확정 불가" in text
+
+
+def test_mdd_no_missed_days_keeps_decision_clean(store):
+    with store.tx() as db:
+        perf(db, "B00", "2026-11-23", "15000")
+        perf(db, "B00", "2026-11-24", "15000")
+    with store.read() as db:
+        m = report.metrics(db, "B00", day=DAY)
+        text = report.daily_report(db, DAY)
+    assert m["mdd_missed_days"] == 0
+    assert "누락 0일 제외" in text and "B00" in text
+    assert "데이터 부족: 성과 확정 불가" not in text.split("■ B00")[1].split("■ B01")[0]
+
+
+def test_pending_open_buy_cycle_excluded_from_r_incl_open(store):
+    """열린 BUY 때문에만 미확정인 사이클은 마지막 시세로 R 을 만들지 않고 미확정 건수로만 센다."""
+    with store.tx() as db:
+        dec = _dec(db, "AAA")
+        first = _order(db, dec, "ENTRY", "FILLED")
+        _order(db, dec, "REPLACE", "UNKNOWN")
+        pos(db, ticker="AAA", entry="100", stop="90", state="CLOSED", exit_price="95", closed_at=NOW,
+            last="120", last_at=PRICED, opened_day=DAY)                     # 청산 로트지만 마지막 시세 120 이 남아 있다
+        pid = db.execute("SELECT MAX(id) FROM abu_positions").fetchone()[0]
+        db.execute("INSERT INTO abu_fills(order_id,cum_qty,qty,price,at,position_id) VALUES(?,?,?,?,?,?)",
+                   (first, 10, 10, "100", 1.0, pid))
+        pos(db, ticker="OPN", entry="100", stop="90", last="110", last_at=PRICED)    # 진짜 미청산: R=1
+    with store.read() as db:
+        m = report.metrics(db, "B00", day=DAY)
+        text = report.daily_report(db, DAY)
+    assert m["r_pending_cycles"] == 1 and m["closed"] == 0
+    assert m["avg_r_incl_open"] == pytest.approx(1.0) and m["avg_r_closed"] is None
+    assert m["avg_r_unpriced_excluded"] == 0
+    assert "미확정 1" in text

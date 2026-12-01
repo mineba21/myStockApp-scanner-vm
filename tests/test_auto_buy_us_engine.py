@@ -61,7 +61,7 @@ class Env:
                            self.factory, lock=lock or self.lock, notifier=lambda sev, text: self.notes.append((sev, text)) or True,
                            reporter=self._reporter, executor=executor)
 
-    def _reporter(self, db, day, now, *, late=False):
+    def _reporter(self, db, day, now, *, late=False, high_verified=None):
         if day in self.report_fail:
             raise RuntimeError(f"보고 실패 주입 {day}")
         self.reports.append(day)
@@ -1045,6 +1045,21 @@ def test_held_trigger_exits_on_first_valid_quote_after_hold(env):
     assert not _runtime(env, "consecutive_errors")                        # 유효 시세로 보류는 풀렸다
     closed = env.q("SELECT state, exit_price FROM abu_positions WHERE state='CLOSED'")
     assert before and {p["exit_price"] for p in closed} == {"85"}        # rev4 #4: 보류를 푸는 첫 유효 시세로 바로 청산
+
+
+def test_held_jump_recovery_quote_is_reconfirmed_and_exits_at_second_quote(env):
+    """보류(연속 오류) 중이어도 유효 시세는 보류를 풀며, 급변이면 재확인(두 번째 조회, 추가 HTTP 1건) 뒤 두 번째 시세로 청산한다."""
+    _open_position(env)
+    with env.store.tx() as db:
+        Store.set_runtime(db, "consecutive_errors", env.settings.max_consecutive_errors)
+    seq = iter([D("60.00"), D("60.50")])                      # 100 → 60 급변 회복 시세, 재확인 60.50 일치
+    env.market.set_price("AAA", lambda t: next(seq))
+    n = len([c for c in env.market.calls if c[1] == "quote"])
+    out = env.tick(at(TUE, 9, 40))
+    assert out["status"] == "ERROR_HOLD"
+    assert len([c for c in env.market.calls if c[1] == "quote"]) == n + 2     # 보류 중 조회 1건 + 재확인 1건
+    closed = env.q("SELECT state, exit_price, exit_reason FROM abu_positions WHERE state='CLOSED'")
+    assert closed and {(p["exit_price"], p["exit_reason"]) for p in closed} == {("60.50", "STOP")}
 
 
 def _window_end_metrics(env, price):

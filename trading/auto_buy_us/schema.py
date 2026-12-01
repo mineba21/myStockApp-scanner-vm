@@ -225,6 +225,10 @@ def _preflight_existing(path: str) -> None:
         db.close()
 
 
+class PostCommitVerifyFailed(RuntimeError):
+    """Migration 은 커밋됐지만 사후 단계(권한 정리·스키마 검증)가 실패했다. 롤백할 수 없어 백업에서 복원해야 한다."""
+
+
 def upgrade_journal(path: str, *, allow_create: bool = False, revision: str = "head") -> str:
     """저널 전용 Alembic upgrade. 배포 스크립트·테스트에서만 부른다 (런타임 자동 실행 금지).
 
@@ -259,15 +263,19 @@ def upgrade_journal(path: str, *, allow_create: bool = False, revision: str = "h
         raise
     finally:
         os.umask(old_umask)
-    secure_files(path)
-    if revision != "head":
-        db = _ro_connect(path)
-        try:
-            return db.execute(f"SELECT version_num FROM {VERSION_TABLE}").fetchone()[0]
-        finally:
-            db.close()
-    st = schema_status(path)
+    try:
+        secure_files(path)
+        if revision != "head":
+            db = _ro_connect(path)
+            try:
+                return db.execute(f"SELECT version_num FROM {VERSION_TABLE}").fetchone()[0]
+            finally:
+                db.close()
+        st = schema_status(path)
+    except Exception as exc:
+        raise PostCommitVerifyFailed(f"Migration 은 이미 커밋되어 롤백할 수 없습니다. 백업에서 복원해야 합니다. "
+                                     f"커밋 뒤 단계 실패: {exc}") from exc
     if not st["schema_ready"]:
-        raise RuntimeError(f"Migration 은 이미 커밋되어 롤백할 수 없습니다. 백업에서 복원해야 합니다. "
-                           f"런타임은 SCHEMA_NOT_READY 로 거부합니다. 스키마 검증 실패: {st['schema_error']}")
+        raise PostCommitVerifyFailed(f"Migration 은 이미 커밋되어 롤백할 수 없습니다. 백업에서 복원해야 합니다. "
+                                     f"런타임은 SCHEMA_NOT_READY 로 거부합니다. 스키마 검증 실패: {st['schema_error']}")
     return st["schema_version"]
