@@ -24,10 +24,15 @@
 - 장전 프리마켓 검사(rev4 1.3, H2): 거래일 09:25:00 ≤ t < 09:29:30 ET 의 tick 에서 그날 PLANNED BUY 의 종목마다
   usa20101 장전 관측을 `_mkt()` 경유로 1건 받는다 (같은 종목은 전략이 달라도 1건 공유, 응답을 받은 종목은 다시 보내지
   않고, 예산·429·쿨다운으로 보내지 못했으면 창 안 다음 tick 에 다시 시도). 관측은 abu_quotes(source='PREOPEN')에 남긴다.
+  보내기 전에 시도 표지(source='PREOPEN_SENT')를 짧은 트랜잭션으로 남기고(실패하면 보내지 않음), 보내지 않은 것이 확실하면
+  (BudgetExhausted·429) PREOPEN_NOT_SENT 로 무효화한다. 표지 뒤 결과 행이 없으면(응답 기록 실패 등) 다시 조회하지 않고
+  그 종목을 BLOCKED(PREOPEN_UNVERIFIED) — `preopen_outcome`, 재시작 후에도 abu_quotes 로 다시 계산된다. 창 끝
+  min(09:29:30, 개장) 이후에 받은 응답은 무효(late_response)다(저장된 결과로 판정할 때도 다시 적용).
   유효이고 P ≥ S×1.07 → SKIPPED_OPEN(CHASE_7PCT_PREOPEN), 유효이고 P < S×1.07 → 통과(PLANNED 유지), 무효 → 그 종목만
   BLOCKED(PREOPEN_UNVERIFIED). 창이 끝난 뒤 첫 처리(09:29:30 이후 또는 개장 뒤)에서 판정되지 않은 계획은 모두
   BLOCKED(PREOPEN_UNVERIFIED). 통과 여부는 runtime 키 없이 abu_quotes 로 다시 계산한다. 검증 토큰 USA20101_PREOPEN 이
-  없으면 장전 조회를 보내지 않고(WARN 1건) 창이 끝날 때 보류한다. 정규장 첫 시세 시작 검사는 검증 토큰
+  없으면 장전 조회를 보내지 않고(WARN 1건) 창이 끝날 때 보류하며, 신규 매수 시작 직전에도 현재 설정의 토큰을 다시
+  확인한다(없으면 통과 기록이 있어도 보류). 정규장 첫 시세 시작 검사는 검증 토큰
   USA20101_HIGH_SCOPE 가 있을 때만 고가(high_pric) ≥ S×1.07 도 CHASE_7PCT 로 본다.
 """
 from __future__ import annotations
@@ -49,8 +54,9 @@ from trading.auto_buy_us.decision import (OpenVerdict, Reprice, chase_hit, confi
 from trading.auto_buy_us.executor import ShadowExecutor
 from trading.auto_buy_us.fill_model import has_gap
 from trading.auto_buy_us.limiter import BudgetExhausted, CallBudget, RateLimited
-from trading.auto_buy_us.market import (AFTER_CLOSE, PREOPEN_SOURCE, AccountSnapshot, AuthFailed, QuoteEvidence,
-                                        ReadBlocked, auth_failure, close_guard)
+from trading.auto_buy_us.market import (AFTER_CLOSE, PREOPEN_NOT_SENT_SOURCE, PREOPEN_SENT_SOURCE, PREOPEN_SOURCE,
+                                        AccountSnapshot, AuthFailed, QuoteEvidence, ReadBlocked, auth_failure,
+                                        close_guard)
 from trading.auto_buy_us.settings import HIGH_TOKEN, PREOPEN_END, PREOPEN_START, PREOPEN_TOKEN, STRATEGIES
 from trading.auto_buy_us.signals import capture_day
 from trading.auto_buy_us.store import Store
@@ -81,6 +87,26 @@ _LATE_STOP = Decimal("Infinity")               # 늦은 체결 로트의 손절 
 PREOPEN_WINDOW, PREOPEN_ENDED = "WINDOW", "ENDED"   # 장전 검사 단계: 창 안(조회) / 창이 끝난 뒤(미판정 보류, DB 전용)
 PREOPEN_BLOCK = "PREOPEN_UNVERIFIED"
 PREOPEN_CHASE = "CHASE_7PCT_PREOPEN"
+PREOPEN_LATE = "late_response"     # 장전 창 끝 이후 수신 (decision.preopen_reason 과 같은 코드)
+PREOPEN_UNSURE = "UNVERIFIED"      # 시도 표지 뒤 결과 기록이 없음: 보냈는지·무엇을 받았는지 모른다 → 그날 그 종목 보류
+
+
+def preopen_outcome(rows) -> tuple[str, object]:
+    """그날 그 종목의 PREOPEN* 행(id 순)으로 장전 상태를 정한다 (순수 함수, Codex rev4 A1).
+
+    마지막 PREOPEN_SENT 이후 PREOPEN 결과가 있으면 ("RESULT", 그 행), PREOPEN_NOT_SENT 가 있으면 미시도
+    ("UNTRIED", None), 둘 다 없으면 ("UNVERIFIED", None) — 다시 조회하지 않고 보류한다. 표지가 없으면 마지막 결과 행
+    (있으면 RESULT, 없으면 UNTRIED).
+    """
+    rows = list(rows)
+    sent = max((i for i, r in enumerate(rows) if r["source"] == PREOPEN_SENT_SOURCE), default=None)
+    tail = rows if sent is None else rows[sent + 1:]
+    results = [r for r in tail if r["source"] == PREOPEN_SOURCE]
+    if results:
+        return "RESULT", results[-1]
+    if sent is None or any(r["source"] == PREOPEN_NOT_SENT_SOURCE for r in tail):
+        return "UNTRIED", None
+    return PREOPEN_UNSURE, None
 # 주문 + 사이클 결정 값 (S=decision_price, K=stop_price, 계획 위험, 목표 수량).
 _ORDER_SQL = ("SELECT o.*, d.decision_price AS dec_price, d.stop_price AS dec_stop, d.planned_risk AS dec_risk, "
               "d.qty AS dec_qty FROM abu_orders o LEFT JOIN abu_decisions d ON d.id=o.decision_id ")
@@ -650,28 +676,36 @@ class Engine:
             return None
         return PREOPEN_WINDOW if now < end else PREOPEN_ENDED
 
-    @staticmethod
-    def _preopen_obs(db, session_day: str, ticker: str) -> tuple[int, QuoteEvidence] | None:
-        """그 세션일(ET 달력일)에 받은 그 종목의 마지막 장전 관측 (abu_quotes id, 근거). 없으면 None."""
+    def _preopen_obs(self, db, session_day: str, ticker: str):
+        """그 세션일(ET 달력일) 그 종목의 장전 상태: 미시도 None, 표지만 있고 결과 없음 PREOPEN_UNSURE,
+        결과 (abu_quotes id, 근거). 결과는 수신 기한(창 끝 이후 수신이면 무효 late_response)을 다시 적용한다."""
         d = date.fromisoformat(session_day)
         lo = datetime.combine(d, dtime(0), tzinfo=NEW_YORK).timestamp()
         hi = datetime.combine(d + timedelta(days=1), dtime(0), tzinfo=NEW_YORK).timestamp()
-        r = db.execute("SELECT * FROM abu_quotes WHERE source=? AND ticker=? AND received_at>=? AND received_at<? "
-                       "ORDER BY id DESC LIMIT 1", (PREOPEN_SOURCE, ticker, lo, hi)).fetchone()
-        if r is None:
+        rows = db.execute("SELECT * FROM abu_quotes WHERE source LIKE 'PREOPEN%' AND ticker=? AND received_at>=? "
+                          "AND received_at<? ORDER BY id", (ticker, lo, hi)).fetchall()
+        kind, r = preopen_outcome(rows)
+        if kind == "UNTRIED":
             return None
+        if kind == PREOPEN_UNSURE:
+            return PREOPEN_UNSURE
+        valid, reason = bool(r["valid"]), r["invalid_reason"]
+        sess = self._session(d)
+        end = (self._preopen_bounds(sess)[1] if sess is not None
+               else datetime.combine(d, PREOPEN_END, tzinfo=NEW_YORK).timestamp())
+        if valid and r["received_at"] >= end:
+            valid, reason = False, PREOPEN_LATE
         return r["id"], QuoteEvidence(r["ticker"], r["exchange"], r["requested_at"], r["received_at"], r["as_of"],
-                                      _dec(r["price"]), r["source"], bool(r["valid"]), r["invalid_reason"])
+                                      _dec(r["price"]), r["source"], valid, reason)
 
     @staticmethod
     def _preopen_pass(o, q: QuoteEvidence) -> bool:
         return q.valid and not chase_hit(Decimal(o["dec_price"]), q.price)
 
-    @classmethod
-    def _preopen_passed(cls, db, o) -> bool:
-        """장전 통과 = 그날 유효 장전 관측이 있고 P < S×1.07 (runtime 키 없이 abu_quotes 로 다시 계산)."""
-        obs = cls._preopen_obs(db, o["session_day"], o["ticker"])
-        return obs is not None and cls._preopen_pass(o, obs[1])
+    def _preopen_passed(self, db, o) -> bool:
+        """장전 통과 = 그날 유효 장전 결과가 있고 P < S×1.07 (runtime 키 없이 abu_quotes 로 다시 계산)."""
+        obs = self._preopen_obs(db, o["session_day"], o["ticker"])
+        return isinstance(obs, tuple) and self._preopen_pass(o, obs[1])
 
     def _preopen_check(self, now, clk, phase: str) -> None:
         """그날 PLANNED BUY 의 장전 판정. WINDOW: 미응답 종목 조회 (`_mkt()` 경유). ENDED: 미판정 계획 보류 (HTTP 없음)."""
@@ -687,9 +721,11 @@ class Engine:
         if not plans:
             return
         # 이미 받은 관측: 그 관측으로 판정 (기록 tx 뒤 판정이 실패했던 경우도 여기서 다시 맞춘다)
-        observed = [p for p in plans if seen[p["ticker"]] is not None]
+        observed = [p for p in plans if isinstance(seen[p["ticker"]], tuple)]
         if observed:
             self._preopen_apply(observed, seen, now)
+        # 시도 표지 뒤 결과 기록이 없음 (응답 기록 실패·전송 중 중단): 다시 조회하지 않고 그 종목 당일 보류
+        self._preopen_block([p for p in plans if seen[p["ticker"]] == PREOPEN_UNSURE], now)
         missing: dict = {}
         for p in plans:
             if seen[p["ticker"]] is None:
@@ -719,18 +755,33 @@ class Engine:
             if self.clock() >= end:
                 self.actions["preopen_window_end_stop"] += 1
                 break                                   # 창이 끝난 뒤에는 보내지 않는다
+            if not self._preopen_mark(ticker, ex, PREOPEN_SENT_SOURCE):
+                break                                   # 시도 표지를 남기지 못하면 보내지 않는다 (다음 tick 재시도)
             try:
                 q = market.preopen_quote(ticker, ex)
             except RateLimited:
                 self.actions["rate_limited"] += 1
+                self._preopen_mark(ticker, ex, PREOPEN_NOT_SENT_SOURCE)   # 결과 없음: 표지 무효화 (실패하면 보류)
                 break
             except BudgetExhausted:
                 self.actions["budget_skip"] += 1
+                self._preopen_mark(ticker, ex, PREOPEN_NOT_SENT_SOURCE)   # 보내지 않음: 표지 무효화 (실패하면 보류)
                 break
             valid = valid or q.valid
             self._preopen_record(q, [p for p in plans if p["ticker"] == ticker], now)
         if valid:
             self._auth_ok(self.clock())
+
+    def _preopen_mark(self, ticker: str, exchange: str, source: str) -> bool:
+        """장전 시도 표지(PREOPEN_SENT)·무효화(PREOPEN_NOT_SENT) 행을 짧은 트랜잭션으로 남긴다. 실패하면 False."""
+        t = self.clock()
+        try:
+            with self.store.tx() as db:
+                ledger.record_quote(db, QuoteEvidence(ticker, exchange, t, t, None, None, source, False, source))
+            return True
+        except Exception as exc:
+            self._note_error("preopen_mark", {"ticker": ticker, "source": source}, exc)
+            return False
 
     def _preopen_record(self, q: QuoteEvidence, plans: list, now) -> None:
         """장전 응답 1건을 남기고 그 종목의 계획마다 판정한다 (한 트랜잭션, 계획 단위 SAVEPOINT)."""
@@ -968,7 +1019,8 @@ class Engine:
                 ledger.end_buy(db, o["id"], "NOT_STARTED", "NO_VALID_QUOTE_30M", now)
                 self.actions["not_started"] += 1
                 return
-            if not self._preopen_passed(db, o):         # H2: 장전 통과 기록이 없으면 시작하지 않는다 (그 종목만)
+            # H2: 현재 tick 설정에 장전 검증 토큰이 없거나 장전 통과 기록이 없으면 시작하지 않는다 (그 종목만)
+            if PREOPEN_TOKEN not in s.verified_contracts or not self._preopen_passed(db, o):
                 ledger.end_buy(db, o["id"], "BLOCKED", PREOPEN_BLOCK, now)
                 self.actions["blocked"] += 1
                 return

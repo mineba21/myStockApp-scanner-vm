@@ -644,3 +644,18 @@ def test_pending_open_buy_cycle_excluded_from_r_incl_open(store):
     assert m["avg_r_incl_open"] == pytest.approx(1.0) and m["avg_r_closed"] is None
     assert m["avg_r_unpriced_excluded"] == 0
     assert "미확정 1" in text
+
+
+def test_preopen_marker_rows_excluded_from_stats(store):
+    """Codex rev4 A1: 시도 표지(PREOPEN_SENT)·무효화(PREOPEN_NOT_SENT) 행도 시세 통계·감시 공백에서 뺀다."""
+    with store.tx() as db:
+        lot(db)
+        quote(db, "AAA", ny_ts(2026, 11, 24, 9, 26), source="PREOPEN_SENT", valid=0)
+        quote(db, "AAA", ny_ts(2026, 11, 24, 9, 26), source="PREOPEN_NOT_SENT", valid=0)
+        _full_coverage(db)
+    with store.read() as db:
+        m = report.metrics(db, "B00", day=DAY)
+        assert m["quote_invalid_rate"] == 0.0
+        txt = report.daily_report(db, DAY)
+    assert "시세 무효율 0.00%" in txt
+    assert "누락·무효 0건" in txt

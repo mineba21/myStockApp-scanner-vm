@@ -24,7 +24,8 @@ STOP_ASSUMPTION = ("가상 손절은 손절가 이하 첫 유효 시세(급변 �
 LATE_MARK = "지연 생성: 현금·평가는 생성 시점 원장 기준"
 OPEN_ORDER_STATES = ("PLANNED", "WORKING", "CANCEL_REQUESTED", "UNKNOWN")
 PREOPEN_SOURCE = "PREOPEN"
-NOT_PREOPEN = "COALESCE(source,'') != 'PREOPEN'"     # 장전 1회 관측은 정규장 시세 통계에 넣지 않는다
+# 장전 행(관측 PREOPEN·시도 표지 PREOPEN_SENT·무효화 PREOPEN_NOT_SENT)은 정규장 시세 통계·감시 공백에 넣지 않는다
+NOT_PREOPEN = "COALESCE(source,'') NOT LIKE 'PREOPEN%'"
 PREOPEN_LIMIT = "프리마켓 고점 미확인(1회 관측)"
 HIGH_UNVERIFIED = "정규장 고가 미검증"
 INSUFFICIENT = "데이터 부족: 성과 확정 불가"

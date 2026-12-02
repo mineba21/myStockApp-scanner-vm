@@ -26,6 +26,8 @@ from trading.kiwoom_readonly import KiwoomConfig, KiwoomError, KiwoomReadOnlyCli
 
 QUOTE_SOURCE = "KIWOOM_USA20101"
 PREOPEN_SOURCE = "PREOPEN"            # 장전 관측 (abu_quotes.source). 엔진이 이 값으로 장전 판정을 다시 계산한다
+PREOPEN_SENT_SOURCE = "PREOPEN_SENT"          # 장전 조회 시도 표지 (HTTP 전에 남긴다, valid=0)
+PREOPEN_NOT_SENT_SOURCE = "PREOPEN_NOT_SENT"  # 표지를 남겼지만 보내지 않은 것이 확실함 (표지 무효화, valid=0)
 TOKEN_REASON = "auto_buy_us_tick"     # 토큰 발급 기록(S01 저널 auth_token_events 에도 쌓임)에서 SHADOW 발급을 구분
 # SHADOW 조회가 마지막으로 쓴 토큰 발급 세대 (프로세스 메모리, web.kiwoom_holdings 세대와 같은 범위).
 _LAST_TOKEN_GEN: int | None = None

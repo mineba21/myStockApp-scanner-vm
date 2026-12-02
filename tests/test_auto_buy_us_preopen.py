@@ -366,3 +366,203 @@ def test_kiwoom_preopen_quote_uses_preopen_rules():
     mismatch = _Rig(TUE_0926 + 10, {"usa20101": (200, orderbook("MSFT", "ND", "104.00", TUE_0926))})
     q3 = mismatch.market.preopen_quote("AAPL", "ND")
     assert q3.valid is False and q3.source == "PREOPEN" and q3.price is None
+
+
+# ── Codex rev4 A1: 장전 시도 표지 (응답 기록 실패 → 재조회 없이 그 종목 당일 보류) ─────────────────
+def _marks(env, ticker):
+    return [r["source"] for r in env.q("SELECT source FROM abu_quotes WHERE source LIKE 'PREOPEN%' AND ticker=? "
+                                       "ORDER BY id", ticker)]
+
+
+def _fail_record(monkeypatch, source):
+    """그 source 의 abu_quotes 기록을 실패시킨다 (state['on']=False 로 끈다)."""
+    from trading.auto_buy_us import ledger
+    real, state = ledger.record_quote, {"on": True}
+
+    def record(db, q):
+        if state["on"] and q.source == source:
+            raise RuntimeError(f"주입: {source} 기록 실패")
+        return real(db, q)
+
+    monkeypatch.setattr(ledger, "record_quote", record)
+    return state
+
+
+def _restart(env):
+    env.lock.close()
+    env.lock = WorkerLock(env.path, env.clock)
+    env.engine = env.new_engine("B")
+
+
+@pytest.mark.parametrize("restart", [False, True])
+def test_preopen_record_failure_blocks_without_requery(env, monkeypatch, restart):
+    env.plan_monday(("AAA",))
+    env.market.set_price("AAA", 103)
+    fail = _fail_record(monkeypatch, "PREOPEN")
+    env.tick(at(TUE, 9, 26))                                         # 응답은 받았지만 결과 기록 tx 실패
+    assert len(_preopen_calls(env, "AAA")) == 1
+    assert _marks(env, "AAA") == ["PREOPEN_SENT"]
+    fail["on"] = False
+    if restart:
+        _restart(env)                                                # 새 WorkerLock·새 Engine: abu_quotes 로 다시 계산
+    env.tick(at(TUE, 9, 27))
+    assert len(_preopen_calls(env, "AAA")) == 1                      # 다시 조회하지 않는다
+    assert {(o["state"], o["end_reason"]) for o in env.orders(ticker="AAA", side="BUY")} == {
+        ("BLOCKED", "PREOPEN_UNVERIFIED")}
+    env.tick(at(TUE, 9, 31))
+    assert len(_preopen_calls(env, "AAA")) == 1
+    assert {o["state"] for o in env.orders(ticker="AAA", side="BUY")} == {"BLOCKED"}
+
+
+def test_preopen_sent_mark_without_result_blocks_buy_step(env, monkeypatch):
+    """창 판정을 건너뛰어도 _buy_step 이 '표지만 있고 결과 없음'을 통과로 보지 않는다."""
+    env.plan_monday(("AAA",))
+    env.market.set_price("AAA", 103)
+    fail = _fail_record(monkeypatch, "PREOPEN")
+    env.tick(at(TUE, 9, 26))
+    fail["on"] = False
+    env.engine._preopen_check = lambda now, clk, phase: None
+    env.tick(at(TUE, 9, 31))
+    assert {(o["state"], o["end_reason"]) for o in env.orders(ticker="AAA", side="BUY")} == {
+        ("BLOCKED", "PREOPEN_UNVERIFIED")}
+
+
+def test_preopen_marker_write_failure_does_not_send(env, monkeypatch):
+    env.plan_monday(("AAA",))
+    env.market.set_price("AAA", 103)
+    fail = _fail_record(monkeypatch, "PREOPEN_SENT")
+    env.tick(at(TUE, 9, 26))
+    assert _preopen_calls(env, "AAA") == []                          # 표지를 남기지 못하면 보내지 않는다
+    assert _marks(env, "AAA") == []
+    assert {o["state"] for o in env.orders(ticker="AAA", side="BUY")} == {"PLANNED"}
+    fail["on"] = False
+    env.tick(at(TUE, 9, 26, 30))                                     # 아직 시도하지 않았으므로 창 안 재시도
+    assert len(_preopen_calls(env, "AAA")) == 1
+    assert _marks(env, "AAA") == ["PREOPEN_SENT", "PREOPEN"]
+    env.tick(at(TUE, 9, 31))
+    assert {o["state"] for o in env.orders(ticker="AAA", side="BUY")} == {"WORKING"}
+
+
+@pytest.mark.parametrize("why", ["budget", "429"])
+def test_preopen_not_sent_marks_and_allows_retry(env, why):
+    env.plan_monday(("AAA",))
+    env.market.set_price("AAA", 103)
+    if why == "budget":
+        tries = []
+
+        def hook(kind, ticker):
+            if kind == "preopen":
+                tries.append(ticker)
+                if len(tries) == 1:
+                    raise BudgetExhausted("usa20101: 시험 주입")
+        env.market.hook = hook
+    else:
+        env.market.preopen_rate_limited.add("AAA")
+    env.tick(at(TUE, 9, 26))
+    assert _marks(env, "AAA") == ["PREOPEN_SENT", "PREOPEN_NOT_SENT"]
+    assert {o["state"] for o in env.orders(ticker="AAA", side="BUY")} == {"PLANNED"}
+    env.market.preopen_rate_limited.clear()
+    env.tick(at(TUE, 9, 27, 30))
+    assert len(_preopen_calls(env, "AAA")) == 2
+    assert _marks(env, "AAA") == ["PREOPEN_SENT", "PREOPEN_NOT_SENT", "PREOPEN_SENT", "PREOPEN"]
+    env.tick(at(TUE, 9, 31))
+    assert {o["state"] for o in env.orders(ticker="AAA", side="BUY")} == {"WORKING"}
+
+
+def test_preopen_not_sent_write_failure_blocks(env, monkeypatch):
+    env.plan_monday(("AAA",))
+    env.market.set_price("AAA", 103)
+
+    def hook(kind, ticker):
+        if kind == "preopen":
+            raise BudgetExhausted("usa20101: 시험 주입")
+    env.market.hook = hook
+    fail = _fail_record(monkeypatch, "PREOPEN_NOT_SENT")
+    env.tick(at(TUE, 9, 26))
+    assert _marks(env, "AAA") == ["PREOPEN_SENT"]                    # 무효화 행을 남기지 못함 → 불확실
+    fail["on"] = False
+    env.market.hook = None
+    env.tick(at(TUE, 9, 26, 30))
+    assert len(_preopen_calls(env, "AAA")) == 1                      # 재조회하지 않고 보류
+    assert {(o["state"], o["end_reason"]) for o in env.orders(ticker="AAA", side="BUY")} == {
+        ("BLOCKED", "PREOPEN_UNVERIFIED")}
+
+
+def test_preopen_outcome_rule():
+    from trading.auto_buy_us.engine import preopen_outcome
+    rows = lambda *s: [{"source": x, "id": i} for i, x in enumerate(s)]
+    assert preopen_outcome([]) == ("UNTRIED", None)
+    assert preopen_outcome(rows("PREOPEN_SENT")) == ("UNVERIFIED", None)
+    assert preopen_outcome(rows("PREOPEN_SENT", "PREOPEN_NOT_SENT")) == ("UNTRIED", None)
+    assert preopen_outcome(rows("PREOPEN_SENT", "PREOPEN")) == ("RESULT", {"source": "PREOPEN", "id": 1})
+    assert preopen_outcome(rows("PREOPEN_SENT", "PREOPEN_NOT_SENT", "PREOPEN_SENT")) == ("UNVERIFIED", None)
+    assert preopen_outcome(rows("PREOPEN_SENT", "PREOPEN_NOT_SENT", "PREOPEN_SENT", "PREOPEN"))[0] == "RESULT"
+    assert preopen_outcome(rows("PREOPEN")) == ("RESULT", {"source": "PREOPEN", "id": 0})   # 표지 이전 기록
+
+
+# ── Codex rev4 A2: 장전 응답 수신 기한 ────────────────────────────────────────
+def test_preopen_late_response_blocks(env):
+    env.plan_monday(("AAA",))
+    env.market.set_price("AAA", 103)
+    env.market.hook = lambda kind, ticker: env.clock.advance(6) if kind == "preopen" else None
+    env.tick(at(TUE, 9, 29, 25))                                     # 09:29:25 요청, 09:29:31 수신 (as_of 09:29)
+    rows = _preopen_rows(env, "AAA")
+    assert [(r["valid"], r["invalid_reason"]) for r in rows] == [(0, "late_response")]
+    assert rows[0]["received_at"] == pytest.approx(at(TUE, 9, 29, 31))
+    assert {(o["state"], o["end_reason"]) for o in env.orders(ticker="AAA", side="BUY")} == {
+        ("BLOCKED", "PREOPEN_UNVERIFIED")}
+    env.market.hook = None
+    env.tick(at(TUE, 9, 31))
+    assert {o["state"] for o in env.orders(ticker="AAA", side="BUY")} == {"BLOCKED"}
+
+
+def test_preopen_late_stored_row_not_used_after_window(env):
+    """창이 끝난 뒤의 판정도 수신 시각 기한을 다시 적용한다 (저장된 유효 행이라도 늦게 받았으면 쓰지 않는다)."""
+    from trading.auto_buy_us import ledger
+    from trading.auto_buy_us.market import QuoteEvidence
+    env.plan_monday(("AAA",))
+    env.market.set_price("AAA", 103)
+    late = at(TUE, 9, 29, 40)                                        # 창 안 tick 없음 (조회 0)
+    with env.store.tx() as db:
+        db.execute("INSERT INTO abu_quotes(ticker,exchange,requested_at,received_at,as_of,price,source,valid) "
+                   "VALUES('AAA','NAS',?,?,?,'103','PREOPEN',1)", (late - 1, late, at(TUE, 9, 29)))
+    env.tick(at(TUE, 9, 29, 45))
+    assert {(o["state"], o["end_reason"]) for o in env.orders(ticker="AAA", side="BUY")} == {
+        ("BLOCKED", "PREOPEN_UNVERIFIED")}
+
+
+def test_preopen_reason_late_response():
+    from trading.auto_buy_us.decision import preopen_reason
+    from trading.auto_buy_us.settings import Settings
+    s = Settings(mode="SHADOW", mode_block=None, journal_path="", kill=False)
+    ok = dict(price=D("100"), as_of=at(TUE, 9, 29), received_at=at(TUE, 9, 29, 29), session_open_ts=at(TUE, 9, 30),
+              session_day=TUE, verified=frozenset({PRE}), settings=s)
+    assert preopen_reason(**ok) is None
+    assert preopen_reason(**{**ok, "received_at": at(TUE, 9, 29, 30)}) == "late_response"
+    assert preopen_reason(**{**ok, "received_at": at(TUE, 9, 29, 30), "session_open_ts": at(TUE, 9, 29)}) == \
+        "late_response"
+
+
+# ── Codex rev4 A3: 신규 매수 직전 현재 검증 토큰 ───────────────────────────────
+def test_preopen_token_removed_before_start_blocks(env):
+    env.plan_monday(("AAA",))
+    env.market.set_price("AAA", 103)
+    env.tick(at(TUE, 9, 26))
+    assert [r["valid"] for r in _preopen_rows(env, "AAA")] == [1]
+    _with(env, verified_contracts=frozenset({HIGH}))                 # 장전 통과 뒤 토큰 제거
+    env.tick(at(TUE, 9, 31))
+    assert {(o["state"], o["end_reason"]) for o in env.orders(ticker="AAA", side="BUY")} == {
+        ("BLOCKED", "PREOPEN_UNVERIFIED")}
+    assert env.q("SELECT * FROM abu_orders WHERE side='BUY' AND state IN ('WORKING','FILLED')") == []
+
+
+def test_high_check_uses_current_settings(env):
+    _with(env, verified_contracts=frozenset({PRE}))
+    env.plan_monday(("AAA",))
+    env.market.set_price("AAA", 103)
+    env.market.set_high("AAA", "107.50")
+    env.tick(at(TUE, 9, 26))
+    _with(env, verified_contracts=frozenset({PRE, HIGH}))            # 시작 tick 의 설정에 고가 토큰이 있다
+    env.tick(at(TUE, 9, 31))
+    assert {(o["state"], o["end_reason"]) for o in env.orders(ticker="AAA", side="BUY")} == {
+        ("SKIPPED_OPEN", "CHASE_7PCT")}

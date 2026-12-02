@@ -7,7 +7,8 @@ from decimal import ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP, Decimal
 from typing import Literal, Optional
 
 from trading.auto_buy_us import strategy
-from trading.auto_buy_us.settings import CHASE_PCT, LIMIT_PCT, PREMARKET_START, PREOPEN_TOKEN, RISK, STRATEGIES
+from trading.auto_buy_us.settings import (CHASE_PCT, LIMIT_PCT, PREMARKET_START, PREOPEN_END, PREOPEN_TOKEN, RISK,
+                                         STRATEGIES)
 from trading.auto_buy_us.sizing import SleeveState, sector_of, size_order, unit_cost
 from trading.auto_stop import quotes
 from trading.auto_stop.us_calendar import NEW_YORK, ny_date
@@ -112,11 +113,14 @@ def preopen_reason(price, as_of: Optional[float], received_at: float, session_op
     """장전 프리마켓 관측(rev4 1.3)으로 쓸 수 없으면 사유 코드, 쓸 수 있으면 None.
 
     정규장 검증(S01 `validate` 의 pre_open 거부)·마감 가드는 적용하지 않는다. 판정 순서:
-    토큰 → 가격 → 시세 시각 유무 → 당일 → 04:00 ET 이상 → 개장 전 → 시세 나이(수신 시각 기준) → 미래 시각.
+    토큰 → 수신 기한 → 가격 → 시세 시각 유무 → 당일 → 04:00 ET 이상 → 개장 전 → 시세 나이(수신 시각 기준) → 미래 시각.
+    수신 기한: 응답을 장전 창 끝 min(09:29:30 ET, 개장) 이후에 받았으면 시세 시각과 관계없이 late_response.
     시세 시각(dt+bid_tm)은 ET 로 해석된 값이다 (rev4 10장 3).
     """
     if PREOPEN_TOKEN not in verified:
         return "PREOPEN_UNVERIFIED_CONTRACT"
+    if received_at >= min(datetime.combine(session_day, PREOPEN_END, tzinfo=NEW_YORK).timestamp(), session_open_ts):
+        return "late_response"
     if not isinstance(price, Decimal) or not price.is_finite() or price <= 0:
         return "price_invalid"
     if as_of is None:

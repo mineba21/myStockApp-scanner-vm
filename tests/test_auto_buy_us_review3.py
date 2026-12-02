@@ -174,3 +174,71 @@ def test_post_commit_schema_failure_message_says_no_rollback(tmp_path, monkeypat
     monkeypatch.setattr(schema, "schema_status", lambda path: {"schema_ready": False, "schema_error": "x"})
     with pytest.raises(RuntimeError, match="롤백.*백업.*SCHEMA_NOT_READY"):
         schema.upgrade_journal(p, allow_create=True)
+
+
+# ── Codex rev4 A4: 실제 HTTP 전송 경계에서 금지 시간·쿨다운 재검사 ──────────────────────
+@pytest.mark.parametrize("what", ["peak", "cooldown"])
+def test_send_boundary_rechecks_peak_and_cooldown(monkeypatch, what):
+    from types import SimpleNamespace
+
+    import requests
+    from requests.adapters import HTTPAdapter
+
+    from tests.auto_buy_us_fakes import FakeClock, kst_ts
+    from trading.auto_buy_us.limiter import BudgetExhausted, CallBudget, ThrottledSession
+    clock = FakeClock(kst_ts(2026, 12, 1, 8, 59, 40))
+    s = SimpleNamespace(max_calls_per_tick=20, calls_per_sec=1.0, per_tr_per_sec=1.0, cooldown_429_sec=60)
+    b = CallBudget(s, clock=clock, sleep=clock.sleep)
+    b.start_tick()
+    sent = []
+
+    def fake_send(self, request, **kw):                 # 실제 전송 대역 (네트워크 없음)
+        sent.append(request.url)
+        r = requests.Response()
+        r.status_code, r._content, r.request = 200, b"{}", request
+        return r
+
+    monkeypatch.setattr(HTTPAdapter, "send", fake_send)
+    orig = b.acquire
+
+    def acquire(api_id, *, guard_sec=0.0):              # acquire 통과 뒤, 전송 전에 시간이 흐른다 (연결 수립 등)
+        orig(api_id, guard_sec=guard_sec)
+        if what == "peak":
+            clock.set(kst_ts(2026, 12, 1, 9, 0, 0))
+        else:
+            b.cooldown_until = clock() + 60
+
+    b.acquire = acquire
+    session = ThrottledSession(b)
+    with pytest.raises(BudgetExhausted):
+        session.request("POST", "https://api.kiwoom.com/x", headers={"api-id": "usa20101"}, json={}, timeout=5)
+    assert sent == []
+    assert b.drain_stats() == {("usa20101", "budget_skip"): 1}
+
+
+def test_send_boundary_passes_normal_send(monkeypatch):
+    import requests
+    from requests.adapters import HTTPAdapter
+
+    from tests.auto_buy_us_fakes import FakeClock, kst_ts
+    from trading.auto_buy_us.limiter import CallBudget, ThrottledSession
+    from types import SimpleNamespace
+    clock = FakeClock(kst_ts(2026, 12, 1, 11, 0))
+    s = SimpleNamespace(max_calls_per_tick=20, calls_per_sec=1.0, per_tr_per_sec=1.0, cooldown_429_sec=60)
+    b = CallBudget(s, clock=clock, sleep=clock.sleep)
+    b.start_tick()
+    seen = []
+
+    def fake_send(self, request, **kw):
+        seen.append(kw.get("timeout"))
+        r = requests.Response()
+        r.status_code, r._content, r.request = 200, b"{}", request
+        return r
+
+    monkeypatch.setattr(HTTPAdapter, "send", fake_send)
+    session = ThrottledSession(b)
+    session.request("POST", "https://api.kiwoom.com/x", headers={"api-id": "usa20101"}, json={}, timeout=5)
+    assert len(seen) == 1
+    assert b.drain_stats() == {("usa20101", "sent"): 1, ("usa20101", "ok"): 1}
+    retries = session.get_adapter("https://api.kiwoom.com").max_retries
+    assert retries.total == 0 and not retries.redirect
