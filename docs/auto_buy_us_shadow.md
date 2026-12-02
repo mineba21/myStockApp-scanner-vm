@@ -402,7 +402,7 @@ python -m scripts.auto_buy_us_journal_migrate --journal "$AUTO_BUY_US_RT_JOURNAL
 - 스케줄러·웹·store는 저널 스키마를 자동 생성하지 않는다. 준비되지 않으면 tick은 `SCHEMA_NOT_READY`로 건너뛴다.
 - 저널 경로가 S01 `SCANNER_ORDER_JOURNAL_PATH`와 같으면 OFF로 처리한다. 두 저널은 반드시 다른 파일이다.
 - Migration도 대상을 거부한다(종료 코드 2, `--check` 포함): 대상 경로가 `SCANNER_ORDER_JOURNAL_PATH`와 같거나, 기존 파일에 `abu_`로 시작하지 않는 사용자 테이블·인덱스·트리거·뷰가 있으면(`sqlite_*` 제외) 진행하지 않는다. `schema.upgrade_journal`도 같은 검사로 `ValueError`를 낸다.
-- 사전 점검 기준은 `schema.preflight_problems(path)` 한 곳이다(대상 거부 → 무결성 → `abu_` 외래키 → abu0002 비호환 순서). `--check`·실제 실행·`upgrade_journal` 직접 호출이 같은 함수를 써서 같은 사유 문구로 거부한다(종료 코드 2 / `ValueError`). 직접 호출도 심볼릭 링크 경로를 resolve 전에 판정한다.
+- 사전 점검 기준은 `schema.preflight_problems(path)` 한 곳이다(대상 거부 → 무결성 → `abu_` 외래키 → abu0002 비호환 순서. 이미 abu0002 로 표시된 저널은 비호환 대신 기대 v2 구조와 비교(`structure_diff`)해 필수 객체 누락·예상 밖 객체·정의 불일치가 있으면 백업·Migration 전에 거부하며, 자동 복구하지 않는다). `--check`·실제 실행·`upgrade_journal` 직접 호출이 같은 함수를 써서 같은 사유 문구로 거부한다(종료 코드 2 / `ValueError`). 직접 호출도 심볼릭 링크 경로를 resolve 전에 판정한다.
 - 무결성 (Codex P2, 2026-11-30):
   - `PRAGMA integrity_check`와 `PRAGMA foreign_key_check`를 둘 다 본다.
   - 기존 외래키 위반이 있으면 자동 수정하지 않고 종료 코드 2로 멈춘다. 이때 백업·변경은 없다.

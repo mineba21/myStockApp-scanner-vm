@@ -203,7 +203,8 @@ def secure_files(path: str) -> None:
 def preflight_problems(path: str) -> list[str]:
     """Migration 사전 점검 사유 목록 (빈 목록 = 진행 가능). ``--check`` 와 실제 실행이 같은 함수·같은 기준을 쓴다.
 
-    순서: 대상 거부(target_problem, 경로는 resolve 전 값) → [기존 파일이면] 무결성 → abu_ 외래키 → abu0002 비호환.
+    순서: 대상 거부(target_problem, 경로는 resolve 전 값) → [기존 파일이면] 무결성 → abu_ 외래키 → abu0002 비호환
+    (abu0002 가 아닌 저널) 또는 기대 v2 구조 불일치(abu0002 로 표시된 저널, structure_diff).
     대상 거부·무결성 실패는 그 뒤 검사가 의미 없으므로 거기서 멈춘다. 파일이 없으면 대상 거부만 본다.
     """
     problem = target_problem(path)
@@ -231,6 +232,13 @@ def preflight_problems(path: str) -> list[str]:
                 if reasons:
                     out.append(f"[{','.join(reasons)}] abu0002 와 호환되지 않는 미종료 상태가 있어 Migration 을 거부합니다 "
                                "(원인을 해소한 뒤 다시 실행).")
+            else:
+                # 이미 abu0002 로 표시된 저널: Alembic 은 할 일이 없으므로 기대 v2 구조와 다르면 여기서 거부한다
+                # (커밋 뒤 검증 실패로 미루지 않는다). 자동 복구·재생성은 하지 않는다.
+                diff = structure_diff(db, version=EXPECTED_SCHEMA_VERSION)
+                if diff:
+                    out.append(f"abu0002 로 표시된 저널의 구조가 기대(v2)와 다릅니다: {'; '.join(diff)}. "
+                               "자동 복구하지 않습니다. 수동 조사 전 Migration 하지 않습니다.")
         finally:
             db.close()
     except sqlite3.Error as exc:
