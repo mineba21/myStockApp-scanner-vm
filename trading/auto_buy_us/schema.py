@@ -200,29 +200,49 @@ def secure_files(path: str) -> None:
             os.chmod(p, FILE_MODE)
 
 
-def _preflight_existing(path: str) -> None:
-    """이미 있는 저널을 Alembic 전에 검사한다 (직접 호출해도 배포 스크립트와 같은 검사). 실패하면 ValueError."""
-    db = _ro_connect(path)
+def preflight_problems(path: str) -> list[str]:
+    """Migration 사전 점검 사유 목록 (빈 목록 = 진행 가능). ``--check`` 와 실제 실행이 같은 함수·같은 기준을 쓴다.
+
+    순서: 대상 거부(target_problem, 경로는 resolve 전 값) → [기존 파일이면] 무결성 → abu_ 외래키 → abu0002 비호환.
+    대상 거부·무결성 실패는 그 뒤 검사가 의미 없으므로 거기서 멈춘다. 파일이 없으면 대상 거부만 본다.
+    """
+    problem = target_problem(path)
+    if problem:
+        return [problem]
+    resolved = str(Path(path).expanduser().resolve())
+    if not os.path.isfile(resolved):
+        return []
+    out: list[str] = []
     try:
-        integrity = db.execute("PRAGMA integrity_check").fetchone()[0]
-        if integrity != "ok":
-            raise ValueError(f"저널 무결성 검사 실패: {integrity}")
-        fk = abu_foreign_key_violations(db)
-        if fk:
-            raise ValueError(f"abu_ 테이블 외래키 위반 {len(fk)}건 (예: {fk[:3]}). 수동 조사 전 Migration 하지 않습니다.")
-        names = {r[0] for r in db.execute("SELECT name FROM sqlite_master")}
-        version = None
-        if VERSION_TABLE in names:
-            version = [r[0] for r in db.execute(f"SELECT version_num FROM {VERSION_TABLE}")]
-        if version != ["abu0002"]:
-            reasons = v2_incompatibilities(db)
-            if reasons:
-                raise ValueError(f"[{','.join(reasons)}] abu0002 와 호환되지 않는 미종료 상태가 있어 Migration 을 거부합니다 "
-                                 "(원인을 해소한 뒤 다시 실행).")
+        db = _ro_connect(resolved)
+        try:
+            integrity = db.execute("PRAGMA integrity_check").fetchone()[0]
+            if integrity != "ok":
+                return [f"저널 무결성 검사 실패: {integrity}"]
+            fk = abu_foreign_key_violations(db)
+            if fk:
+                out.append(f"abu_ 테이블 외래키 위반 {len(fk)}건 (예: {fk[:3]}). 수동 조사 전 Migration 하지 않습니다.")
+            names = {r[0] for r in db.execute("SELECT name FROM sqlite_master")}
+            version = None
+            if VERSION_TABLE in names:
+                version = [r[0] for r in db.execute(f"SELECT version_num FROM {VERSION_TABLE}")]
+            if version != [EXPECTED_SCHEMA_VERSION]:
+                reasons = v2_incompatibilities(db)
+                if reasons:
+                    out.append(f"[{','.join(reasons)}] abu0002 와 호환되지 않는 미종료 상태가 있어 Migration 을 거부합니다 "
+                               "(원인을 해소한 뒤 다시 실행).")
+        finally:
+            db.close()
     except sqlite3.Error as exc:
-        raise ValueError(f"저널을 검사하지 못했습니다: {exc}") from exc
-    finally:
-        db.close()
+        return [f"저널을 검사하지 못했습니다: {exc}"]
+    return out
+
+
+def _preflight_existing(path: str) -> None:
+    """직접 호출(upgrade_journal)용: preflight_problems 가 비어 있지 않으면 ValueError (스크립트와 같은 사유 문구)."""
+    problems = preflight_problems(path)
+    if problems:
+        raise ValueError("; ".join(problems))
 
 
 class PostCommitVerifyFailed(RuntimeError):
@@ -237,14 +257,10 @@ def upgrade_journal(path: str, *, allow_create: bool = False, revision: str = "h
     from alembic import command
     from alembic.config import Config
 
+    _preflight_existing(path)                    # 배포 스크립트(--check 포함)와 같은 기준 (심볼릭 링크 판정은 resolve 전)
     path = str(Path(path).resolve())
-    problem = target_problem(path)
-    if problem:
-        raise ValueError(problem)
     if not os.path.isfile(path) and not allow_create:
         raise FileNotFoundError(f"자동매수 저널이 없습니다: {path} (새로 만들려면 --allow-create)")
-    if os.path.isfile(path):
-        _preflight_existing(path)
     cfg = Config()
     cfg.set_main_option("script_location", str(MIGRATIONS_DIR))
     cfg.attributes["journal_path"] = path

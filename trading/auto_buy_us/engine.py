@@ -492,7 +492,8 @@ class Engine:
         try:
             with self.store.tx() as db:
                 hv = HIGH_TOKEN in self.settings.verified_contracts
-                self.reporter(db, day, now, late=late, high_verified=hv)
+                cal = (self.settings.extra_closed_dates, self.settings.extra_early_close_dates)
+                self.reporter(db, day, now, late=late, high_verified=hv, calendar=cal)
                 Store.set_runtime(db, RT_LAST_REPORT, day)
         except Exception as exc:
             self._note_error("report", {"session_day": day}, exc, kind="REPORT_FAILED")

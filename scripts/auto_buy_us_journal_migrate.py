@@ -24,8 +24,8 @@ from pathlib import Path
 from scripts.auto_stop_journal_backup import backup
 from trading.auto_buy_us.journal_migrations.ddl_v2 import REBUILT, REMOVED_RUNTIME_KEYS
 from trading.auto_buy_us.schema import (EXPECTED_SCHEMA_VERSION, PostCommitVerifyFailed, VERSION_TABLE, expected_objects,
-                                        preservation_digest, schema_status, structure_diff, target_problem,
-                                        upgrade_journal, v2_incompatibilities)
+                                        preservation_digest, preflight_problems, schema_status, structure_diff,
+                                        upgrade_journal)
 
 
 class Abort(Exception):
@@ -80,11 +80,10 @@ def run(journal, backup_dir, *, allow_create=False, check=False, report_dir=None
     rep = {"journal": str(journal), "expected_schema_version": EXPECTED_SCHEMA_VERSION, "started_at": time.time()}
     if not journal:
         raise Abort(2, "AUTO_BUY_US_RT_JOURNAL_PATH 또는 --journal 이 필요합니다.")
-    problem = target_problem(journal)          # 심볼릭 링크 판정은 resolve 전 경로로
+    problems = preflight_problems(journal)     # --check 와 실제 실행이 같은 기준 (schema.upgrade_journal 도 같은 함수)
+    if problems:
+        raise Abort(2, "; ".join(problems))
     journal = str(Path(journal).resolve())
-    problem = problem or target_problem(journal)
-    if problem:
-        raise Abort(2, problem)
     exists = os.path.isfile(journal)
     rep["journal_exists"] = exists
     if not exists and not allow_create:
@@ -94,31 +93,12 @@ def run(journal, backup_dir, *, allow_create=False, check=False, report_dir=None
     if exists:
         pre = snapshot(journal)
         rep["before"] = {k: pre[k] for k in ("tables", "version", "integrity", "foreign_key_violations")}
-        if pre["integrity"] != "ok":
-            raise Abort(2, f"기존 저널 무결성 검사 실패: {pre['integrity']}")
-        if pre["foreign_key_violations"]:
-            # 기존 불일치는 자동 수정하지 않는다 (원본 그대로 두고 중단). 표본은 (테이블, rowid, 부모, fk 번호)만.
-            raise Abort(2, f"기존 저널 외래키 위반 {pre['foreign_key_violations']}건 "
-                           f"(예: {pre['foreign_key_sample'][:5]}). 수동 조사 전 Migration 하지 않습니다.")
-        if pre["version"] != [EXPECTED_SCHEMA_VERSION]:
-            db = _ro(journal)
-            try:
-                reasons = v2_incompatibilities(db)
-                pre["digest"] = preservation_digest(db)
-                pre["runtime"] = runtime_digest(db) if "abu_runtime" in pre["tables"] else None
-            finally:
-                db.close()
-            if reasons:
-                rep["v2_incompatibilities"] = reasons
-                raise Abort(2, f"[{','.join(reasons)}] abu0002 와 호환되지 않는 미종료 상태가 있습니다. 원인을 해소한 뒤 "
-                               "다시 실행하세요 (모드 OFF, 장 마감 처리 완료 후).")
-        else:
-            db = _ro(journal)
-            try:
-                pre["digest"] = preservation_digest(db)
-                pre["runtime"] = runtime_digest(db)
-            finally:
-                db.close()
+        db = _ro(journal)
+        try:
+            pre["digest"] = preservation_digest(db)
+            pre["runtime"] = runtime_digest(db) if "abu_runtime" in pre["tables"] else None
+        finally:
+            db.close()
     if check:
         rep["result"] = "CHECK_ONLY"
         return rep

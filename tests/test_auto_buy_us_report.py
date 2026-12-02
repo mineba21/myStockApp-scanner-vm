@@ -659,3 +659,55 @@ def test_preopen_marker_rows_excluded_from_stats(store):
         txt = report.daily_report(db, DAY)
     assert "시세 무효율 0.00%" in txt
     assert "누락·무효 0건" in txt
+
+
+# ── 거래 달력 통일 (Codex rev4 P2): 엔진과 같은 추가 휴장·조기폐장 달력 ─────────
+EARLY_CAL = (frozenset(), frozenset({DAY}))              # DAY 13:00 조기폐장
+
+
+def _early_close_coverage(db, ticker="AAA"):
+    t = ny_ts(2026, 11, 24, 9, 30)
+    while t <= ny_ts(2026, 11, 24, 13, 0):               # 13:00 이후 시세는 없다
+        quote(db, ticker, t)
+        t += 120
+
+
+def test_early_close_calendar_no_stop_watch_gap(store):
+    with store.tx() as db:
+        lot(db)
+        db.execute("UPDATE abu_positions SET last_valid_price='100', last_valid_at=?", (ny_ts(2026, 11, 24, 12, 59),))
+        _early_close_coverage(db)
+        rows = report.close_day(db, DAY, NOW, calendar=EARLY_CAL)
+    with store.read() as db:
+        assert report.stop_watch_gaps(db, DAY) != []     # 기본 달력은 16:00 마감으로 보아 공백
+        assert report.stop_watch_gaps(db, DAY, calendar=EARLY_CAL) == []
+        txt = report.daily_report(db, DAY, calendar=EARLY_CAL)
+    assert {r["strategy"]: r["status"] for r in rows}["B00"] == "COMPLETE"
+    assert "손절 감시 공백: 0건" in txt
+
+
+def test_session_reporter_passes_calendar(store):
+    with store.tx() as db:
+        lot(db)
+        db.execute("UPDATE abu_positions SET last_valid_price='100', last_valid_at=?", (ny_ts(2026, 11, 24, 12, 59),))
+        _early_close_coverage(db)
+        report.session_reporter(db, DAY, NOW, calendar=EARLY_CAL)
+    with store.read() as db:
+        assert {r["strategy"]: r["status"] for r in db.execute("SELECT strategy,status FROM abu_daily_perf")}["B00"] \
+            == "COMPLETE"
+        text = db.execute("SELECT details_json FROM abu_system_events WHERE kind='DAILY_REPORT'").fetchone()[0]
+    assert "손절 감시 공백: 0건" in text
+
+
+def test_extra_closed_day_not_counted_missed(store):
+    cal = (frozenset({"2026-11-25"}), frozenset())       # 11-26 추수감사절은 기본 휴장, 11-27 은 조기폐장 세션
+    with store.tx() as db:
+        perf(db, "B00", "2026-11-24", "15000")
+        perf(db, "B00", "2026-11-30", "15000")
+    with store.read() as db:
+        assert report.metrics(db, "B00")["mdd_missed_days"] == 2            # 25, 27
+        assert report.metrics(db, "B00", calendar=cal)["mdd_missed_days"] == 1   # 27 만
+        assert report._skipped_days(db, "2026-11-30") == ["2026-11-25", "2026-11-27"]
+        assert report._skipped_days(db, "2026-11-30", cal) == ["2026-11-27"]
+        assert report._prev_session("2026-11-26") == "2026-11-25"
+        assert report._prev_session("2026-11-26", cal) == "2026-11-24"

@@ -9,6 +9,7 @@ import pytest
 from tests.auto_buy_us_fakes import FakeClock, FakeKiwoomAdapter, FakeMarket, make_engine, ny_ts, orderbook
 from tests.test_auto_buy_us_engine import MON, TUE, Env, at
 from trading.auto_buy_us.limiter import BudgetExhausted, CallBudget
+from trading.auto_buy_us.market import AuthFailed
 from trading.auto_buy_us.worker import WorkerLock
 
 D = Decimal
@@ -566,3 +567,39 @@ def test_high_check_uses_current_settings(env):
     env.tick(at(TUE, 9, 31))
     assert {(o["state"], o["end_reason"]) for o in env.orders(ticker="AAA", side="BUY")} == {
         ("SKIPPED_OPEN", "CHASE_7PCT")}
+
+
+# ── Task A 검토 이월: 표지 뒤 예외·타임아웃은 다시 조회하지 않고 그 종목만 보류 ───────────────────
+@pytest.mark.parametrize("exc", [AuthFailed("시험: 인증 실패"), RuntimeError("시험: 예상 밖 오류")],
+                         ids=["auth_failed", "unexpected"])
+def test_preopen_exception_after_marker_blocks_without_requery(env, exc):
+    env.plan_monday(("AAA",))
+    env.market.set_price("AAA", 103)
+    state = {"raise": True}
+
+    def hook(kind, ticker):
+        if kind == "preopen" and state["raise"]:
+            raise exc
+    env.market.hook = hook
+    env.tick(at(TUE, 9, 26))
+    assert len(_preopen_calls(env, "AAA")) == 1
+    assert _marks(env, "AAA") == ["PREOPEN_SENT"]                    # 보낸 뒤 예외: 결과도 무효화도 없다
+    state["raise"] = False
+    env.tick(at(TUE, 9, 27))
+    assert len(_preopen_calls(env, "AAA")) == 1                      # 다시 조회하지 않는다
+    assert {(o["state"], o["end_reason"]) for o in env.orders(ticker="AAA", side="BUY")} == {
+        ("BLOCKED", "PREOPEN_UNVERIFIED")}
+
+
+def test_preopen_request_timeout_is_invalid_result_not_unsent(env, monkeypatch):
+    """요청을 보낸 뒤 requests.Timeout: 무효 PREOPEN 결과로 기록되고 그 종목은 보류된다 (NOT_SENT 아님)."""
+    env.plan_monday(("AAA",))
+    rig = _Rig(at(TUE, 9, 26), {"usa20101": "TIMEOUT"})
+    env.market.preopen_quote = lambda ticker, exchange: rig.market.preopen_quote(ticker, "ND")   # 실제 어댑터의 Timeout 처리
+    env.tick(at(TUE, 9, 26))
+    assert rig.fake.calls
+    assert _marks(env, "AAA") == ["PREOPEN_SENT", "PREOPEN"]
+    assert [r["valid"] for r in _preopen_rows(env, "AAA")] == [0]
+    assert "PREOPEN_NOT_SENT" not in _marks(env, "AAA")
+    assert {(o["state"], o["end_reason"]) for o in env.orders(ticker="AAA", side="BUY")} == {
+        ("BLOCKED", "PREOPEN_UNVERIFIED")}

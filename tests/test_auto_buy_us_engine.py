@@ -48,6 +48,7 @@ class Env:
         self.notes: list = []
         self.reports: list = []
         self.report_late: list = []
+        self.report_calendar: list = []
         self.report_fail: set = set()           # 이 날짜의 보고는 실패한다 (보고 재시도 시험)
         # 장전 검사 시험 보조 (rev4 H2): tick 이 거래일의 장전 창(09:25~09:29:30 ET)을 창 안 tick 없이 건너뛰면 먼저
         # 그날 09:26 tick 을 돈다 (FakeMarket 장전 관측 기본값 = 시세 대본). 장전 전용 시험은 False 로 끈다.
@@ -61,11 +62,12 @@ class Env:
                            self.factory, lock=lock or self.lock, notifier=lambda sev, text: self.notes.append((sev, text)) or True,
                            reporter=self._reporter, executor=executor)
 
-    def _reporter(self, db, day, now, *, late=False, high_verified=None):
+    def _reporter(self, db, day, now, *, late=False, high_verified=None, calendar=None):
         if day in self.report_fail:
             raise RuntimeError(f"보고 실패 주입 {day}")
         self.reports.append(day)
         self.report_late.append(late)
+        self.report_calendar.append(calendar)
 
     def use(self, executor, reprice=False):
         """기본 엔진을 이 executor 로 바꾼다 (같은 잠금·같은 작업자).
@@ -816,6 +818,17 @@ def test_missed_days_listed_not_regenerated(env):
     env.tick(at(FRI, 13, 4))
     assert env.reports == ["2026-11-23", "2026-11-27"]
     # 화·수 daily_perf 행은 없다 (엔진 테스트의 reporter 는 기록하지 않으므로 실제 report 모듈로도 확인: test_missed_days_listed_in_report)
+
+
+def test_engine_passes_its_calendar_to_reporter(env):
+    """보고서는 엔진과 같은 추가 휴장·조기폐장 달력을 받는다 (Codex rev4 P2)."""
+    env.auto_preopen = False
+    env.settings = dataclasses.replace(env.settings, extra_closed_dates=frozenset({"2026-11-25"}),
+                                       extra_early_close_dates=frozenset({"2026-11-24"}))
+    env.engine = env.new_engine("A", settings=env.settings)
+    env.plan_monday()
+    env.tick(at(MON, 17, 5))
+    assert env.report_calendar[-1] == (frozenset({"2026-11-25"}), frozenset({"2026-11-24"}))
 
 
 def test_late_single_report_when_next_session_open(env):
