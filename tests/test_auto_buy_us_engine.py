@@ -831,6 +831,23 @@ def test_engine_passes_its_calendar_to_reporter(env):
     assert env.report_calendar[-1] == (frozenset({"2026-11-25"}), frozenset({"2026-11-24"}))
 
 
+def test_real_reporter_uses_engine_early_close_calendar(env):
+    """실제 report.session_reporter: 임시 조기폐장일(13:00)에 13:00 이후 시세가 없어도 손절 감시 공백·INCOMPLETE 가 아니다."""
+    from trading.auto_buy_us import report
+    env.settings = dataclasses.replace(env.settings, extra_early_close_dates=frozenset({"2026-11-24"}))
+    env.engine = make_engine(env.store, env.settings, env.clock, env.market, env.budget, env.factory,
+                             lock=env.lock, notifier=lambda sev, text: True, reporter=report.session_reporter)
+    env.plan_monday(("AAA",))
+    env.market.set_price("AAA", 100)
+    env.run(TUE, (9, 31), (13, 6), step=1)                            # 13:00 마감 뒤 tick 에서 보고가 만들어진다
+    assert [r["state"] for r in env.q("SELECT state FROM abu_positions WHERE strategy='B00'")] == ["OPEN"]
+    perf = env.q("SELECT status, unpriced FROM abu_daily_perf WHERE strategy='B00' AND day='2026-11-24'")
+    text = env.q("SELECT details_json FROM abu_system_events WHERE kind='DAILY_REPORT' "
+                 "AND json_extract(details_json,'$.day')='2026-11-24'")[0]["details_json"]
+    assert "손절 감시 공백: 0건" in text
+    assert [(r["status"], r["unpriced"]) for r in perf] == [("COMPLETE", 0)]
+
+
 def test_late_single_report_when_next_session_open(env):
     """수요일 마감 뒤 금 10:00 첫 tick: 수요일 보고 하나만, 다음 세션 개장 뒤라 late."""
     env.auto_preopen = False
