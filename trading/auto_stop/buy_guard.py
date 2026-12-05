@@ -9,7 +9,8 @@ BEGIN IMMEDIATE 로 커밋하므로, 두 쪽 중 먼저 커밋한 쪽을 나중 
   1. LIVE 미해결 자동손절 주문 (매도 SENDING·SUBMITTED·PARTIAL_FILLED·UNKNOWN, 취소 CANCEL_*) — 이벤트·포지션 상태와 무관
   2. LIVE 청산 이벤트 OPEN·CARRY_OVER·NEEDS_REVIEW
   3. LIVE 포지션 EXITING
-  4. 닫히지 않은 재주문·매도 대기 기록(auto_stop_runtime 의 replace_waiting:/order_block:, status ≠ closed)
+  4. 닫히지 않은 재주문·매도 대기 기록(auto_stop_runtime 의 replace_waiting:/order_block:, status ≠ closed).
+     해제된 기록(JSON null)은 제외한다 (AutoStopStore.runtime_keys 와 같은 규칙). 해석할 수 없는 기록은 거부한다.
 SHADOW 행(가상 주문)은 실제 매수를 막지 않는다. 자동손절 스키마는 account1 미국 전용이다(CHECK 제약).
 
 스키마 판단 (fail closed):
@@ -122,6 +123,8 @@ _WAIT_SQL = (
     "JOIN main.auto_stop_exit_events e ON e.id = CAST(substr(r.key, instr(r.key, ':') + 1) AS INTEGER) "
     "JOIN main.auto_stop_positions p ON p.id = e.position_id "
     "WHERE (substr(r.key, 1, 16) = 'replace_waiting:' OR substr(r.key, 1, 12) = 'order_block:') "
+    # 해제된 기록은 JSON null 로 보존된다. AutoStopStore.runtime_keys() 와 같은 규칙으로 제외한다.
+    "AND r.value IS NOT NULL AND r.value != 'null' "
     "AND 'LIVE' IN (e.mode, p.mode) AND upper(trim(p.ticker)) = ? ORDER BY r.key")
 
 
@@ -153,9 +156,14 @@ def auto_stop_buy_block_db(db, *, account_profile: str, ticker: str, live_enable
         raise AutoStopJournalUnreadable(f"자동손절 상태 조회 실패: {exc}") from exc
     for key, value, eid, estate, pid, pstate in waits:
         try:
-            status = (json.loads(value) or {}).get("status") if value else None
-        except (TypeError, ValueError, AttributeError) as exc:
+            record = json.loads(value)
+        except (TypeError, ValueError) as exc:
             raise AutoStopJournalUnreadable(f"대기 기록 {key} 를 해석할 수 없습니다") from exc
+        if record is None:
+            continue                                    # 해제된 기록 (runtime_get 이 None 으로 읽는 값)
+        if not isinstance(record, dict):
+            raise AutoStopJournalUnreadable(f"대기 기록 {key} 형식이 객체가 아닙니다")
+        status = record.get("status")
         if status != "closed":
             return BuyBlock(f"auto_stop_wait_record:{key.split(':', 1)[0]}", account_profile, ticker,
                             event_id=eid, event_state=estate, position_id=pid, position_state=pstate,

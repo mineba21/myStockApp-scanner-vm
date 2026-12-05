@@ -36,7 +36,8 @@ account2 ETF 차액 재분배 흐름과는 코드·저널·설정 스위치가 �
 2. **전송** `POST /api/scanner-orders/buy/{id}/execute {confirmation_ticker}`
    - 사용자가 종목코드를 직접 입력해야 한다. 해당 시장의 전송 스위치가 꺼져 있으면 503.
    - `PREPARED → SENDING`을 조건부 UPDATE로 커밋한 뒤에만 진행한다(중복 클릭·다중 worker 방지).
-     이 선점은 `BEGIN IMMEDIATE` 쓰기 잠금 안에서 한다.
+     이 선점은 `BEGIN IMMEDIATE` 쓰기 잠금 안에서 하고, 미리보기 만료는 잠금을 얻은 뒤 다시 읽은 시각으로
+     판정한다(잠금 대기 중 만료된 미리보기는 보내지 않는다).
    - account1 미국: 같은 선점 트랜잭션에서 같은 종목의 자동손절 청산 진행 여부를 확인한다. 트리거부터 청산 완료·
      미확정 해소까지(LIVE 미해결 주문·취소, 이벤트 OPEN/CARRY_OVER/NEEDS_REVIEW, 포지션 EXITING, 열린 재주문 대기
      기록) 진행 중이면 `BLOCKED`로 바꾸고 409로 사유·청산 이벤트 ID·상태를 돌려준다(브로커 호출 0회). 자동손절

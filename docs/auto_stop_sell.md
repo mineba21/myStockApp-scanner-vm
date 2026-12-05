@@ -506,15 +506,16 @@ RECOVERING ──(오류)──> FAULT          RECOVERING ──(같은·더 �
      - 미해결 자동손절 주문: `SENDING`·`SUBMITTED`·`PARTIAL_FILLED`·`UNKNOWN`·`CANCEL_SENDING`·`CANCEL_PENDING`·`CANCEL_UNKNOWN` — 이벤트·포지션이 완료(DONE·SOLD)여도 차단
      - 청산 이벤트 `OPEN`·`CARRY_OVER`·`NEEDS_REVIEW` (트리거 후 주문 전, 재주문 대기, 이월, 사람 확인 대기 포함)
      - 포지션 `EXITING`
-     - 닫히지 않은 대기 기록 `auto_stop_runtime` 의 `replace_waiting:{event}`·`order_block:{event}` (`status` ≠ `closed`) — 청산 완료 후에도 남아 있으면 차단
+     - 닫히지 않은 대기 기록 `auto_stop_runtime` 의 `replace_waiting:{event}`·`order_block:{event}` (`status` ≠ `closed`) — 청산 완료 후에도 남아 있으면 차단. 해제된 기록(값이 JSON `null`)은 `AutoStopStore.runtime_keys()` 와 같은 규칙으로 제외한다. 해석할 수 없거나 객체가 아닌 기록은 거부한다 (2026-12-05 PR #17 리뷰 P2).
      - 판정에 쓰는 mode 는 주문·이벤트·포지션 중 하나라도 LIVE 이면 LIVE 로 본다 (불일치 시 막는 쪽).
   5. Fail closed:
      - 필수 표(`auto_stop_positions`·`auto_stop_exit_events`·`auto_stop_orders`·`auto_stop_runtime`)가 일부만 있거나, 표가 아닌 객체이거나, TEMP 에만 이름이 있거나, 조회가 실패하면 거부한다 (`auto_stop_journal_unreadable`).
      - 표가 **모두** 없고 `auto_stop_` 객체도 없으면 Migration 이전 저널이다. `AUTO_STOP_US_MODE` 가 LIVE 가 아닐 때만 허용하고, LIVE 이면 거부한다.
      - 저널 잠금 대기 초과(`DB_TIMEOUT_SECONDS`, 기본 15초)·I/O 오류는 선점 전 실패로 보고 주문하지 않는다 (미리보기 PREPARED 유지, 409).
+  5-1. 미리보기 만료 판정은 쓰기 잠금을 얻고 자동손절 확인을 마친 뒤 **다시 읽은 시각**으로 한다. 잠금 전에 읽은 시각을 쓰면 잠금 대기 중 만료된 미리보기가 전송될 수 있다 (2026-12-05 PR #17 리뷰 P1, 기존 코드에도 있던 판정 방식).
   6. 미리보기(`prepare`)도 같은 판정을 읽기 스냅샷으로 먼저 해 화면에 사유를 보여 준다. 최종 판단은 항상 `execute()` 선점 트랜잭션이다.
   7. 표시: API 는 409 와 함께 사유·계좌·종목·청산 이벤트 ID·상태를 담은 문구를 돌려주고, 주문 상태 조회·최근 목록의 `details.auto_stop_block` 에 같은 정보가 남는다. 서버 로그에 `Scanner 매수 차단(자동손절)` WARN 을 남긴다.
-- 검증 (`tests/test_scanner_auto_stop_exclusion.py`, 모의 브로커·임시 저널): 양방향 선점 순서 강제, 자동손절 SENDING 커밋 후 브로커 응답 대기 중 Scanner 실행, 스레드 동시 시작 120회·별도 프로세스 동시 시작 40회(차단된 쪽 브로커 호출 0회), 상태별 차단(트리거 후 주문 전·부분체결·취소 진행·재주문 대기·CARRY_OVER·NEEDS_REVIEW·EXITING·완료 후 미확정 주문·완료 후 열린 대기 기록), 정상 청산 완료 후 매수 허용, SHADOW 전용·다른 계좌·다른 종목 무영향, Migration 이전·LIVE 표 없음·일부 표 없음·조회 오류·VIEW·잠금 오류, 재시작 후 유지, API 409·로그.
+- 검증 (`tests/test_scanner_auto_stop_exclusion.py`, 모의 브로커·임시 저널): 양방향 선점 순서 강제, 자동손절 SENDING 커밋 후 브로커 응답 대기 중 Scanner 실행, 스레드 동시 시작 120회·별도 프로세스 동시 시작 40회(차단된 쪽 브로커 호출 0회), 상태별 차단(트리거 후 주문 전·부분체결·취소 진행·재주문 대기·CARRY_OVER·NEEDS_REVIEW·EXITING·완료 후 미확정 주문·완료 후 열린 대기 기록), 정상 청산 완료 후 매수 허용, 대기 기록 생성→해제→전량 체결 후 재매수 허용, 잠금 대기 중 만료된 미리보기 미전송, SHADOW 전용·다른 계좌·다른 종목 무영향, Migration 이전·LIVE 표 없음·일부 표 없음·조회 오류·VIEW·잠금 오류, 재시작 후 유지, API 409·로그.
 - 남은 범위: 위 검증은 모의 재생이다. 실제 키움 주문·체결과의 결합, 다중 호스트(저널 파일 공유)는 확인하지 않았다. LIVE 활성화는 독립 검증과 SHADOW 확인 후 운영자가 별도로 결정한다 (이 변경은 LIVE 를 켜지 않는다).
 - 비대상 (사용자 결정 범위 밖): 트리거 전 `ACTIVE` 포지션, 이벤트 없이 `NEEDS_REVIEW` 인 포지션(등록 시점 손절가 이하 등)은 매수를 막지 않는다. 추가 매수분은 관리하지 않는다는 기존 정책과 같다.
 - 두 시스템의 확인을 각각의 쓰기 트랜잭션 안에 두면 선점 시점의 상호 배제는 보장되지만, SQLite 트랜잭션과 증권사 API 를 원자적으로 묶을 수는 없다 (아래 "보장 범위").

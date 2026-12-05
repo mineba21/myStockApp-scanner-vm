@@ -528,3 +528,76 @@ def test_api_returns_409_with_block_details_and_logs(x, monkeypatch, caplog):
     assert view["state"] == "BLOCKED" and view["details"]["auto_stop_block"]["event_id"] == ev["id"]
     log = " ".join(r.getMessage() for r in caplog.records)
     assert f"event_id={ev['id']}" in log and "account=account1" in log and "ticker=T" in log
+
+
+# ── 5. 리뷰 반영 (PR #17 1차 리뷰) ─────────────────────────────
+def test_preview_expiring_while_waiting_for_journal_lock_is_never_sent(x):
+    """P1: 잠금 대기 중 미리보기 유효기간이 지나면, 잠금을 얻은 뒤의 시각으로 판단해 전송하지 않는다."""
+    svc, brokers = scanner_for(x.h.st.journal_path)
+    svc.preview_ttl = 120
+    oid = svc.prepare(us(), 1, 101.5)["id"]
+    capacity_before = len(brokers["US"].capacity_calls)    # 미리보기 때의 수량 조회
+    holder = sqlite3.connect(x.h.st.journal_path, isolation_level=None)
+    holder.execute("BEGIN IMMEDIATE")
+    result = {}
+
+    def run():
+        try:
+            result["row"] = svc.execute(oid, "T")
+        except ScannerBuyBlocked as exc:
+            result["blocked"] = str(exc)
+
+    t = threading.Thread(target=run)
+    t.start()
+    time.sleep(0.5)                                       # execute 가 시각을 읽고 잠금을 기다리는 중
+    svc.clock.now += 121                                  # 대기 중 미리보기 만료
+    holder.execute("ROLLBACK")
+    holder.close()
+    t.join(30)
+    assert brokers["US"].buys == [] and len(brokers["US"].capacity_calls) == capacity_before
+    assert "만료" in result.get("blocked", "") and svc.status(oid)["state"] == "PREPARED"
+
+
+def test_released_wait_record_does_not_block_after_completed_exit(x):
+    """P2: 대기 기록 생성 → 해제(JSON null) → 전량 체결 → 같은 종목 재매수 허용."""
+    pid = x.h.add()
+    x.mp.setenv("ACCOUNT1_ORDER_ENABLED", "false")
+    trigger(x.h)                                          # 매도 보류 → order_block 대기 기록
+    ev = x.h.event(pid)
+    key = f"order_block:{ev['id']}"
+    assert (x.h.store.runtime_get(key) or {}).get("reason")
+    x.mp.setenv("ACCOUNT1_ORDER_ENABLED", "true")
+    x.h.tick()                                            # 전송 허용 → 대기 기록 해제
+    assert len(x.h.broker.sells) == 1
+    db = sqlite3.connect(x.h.st.journal_path)
+    raw = db.execute("SELECT value FROM auto_stop_runtime WHERE key=?", (key,)).fetchone()
+    db.close()
+    assert raw is not None and raw[0] == "null"           # 저장소는 해제된 기록을 JSON null 로 보존
+    x.h.broker.fill("1000", 10)
+    x.h.tick()
+    assert x.h.pos(pid)["state"] == "SOLD" and x.h.event(pid)["state"] == "DONE"
+    assert_execute_allowed(x, prep(x))
+
+
+@pytest.mark.parametrize("value", ['{"status": "waiting"}', '{"since": 1}', '{"status": "result_unknown"}'])
+def test_open_wait_record_still_blocks_after_completed_exit(x, value):
+    pid = x.h.add()
+    trigger(x.h)
+    x.h.broker.fill("1000", 10)
+    x.h.tick()
+    ev = x.h.event(pid)
+    sql(x.h.st.journal_path, "INSERT OR REPLACE INTO auto_stop_runtime(key,value,updated_at) VALUES(?,?,1)",
+        (f"order_block:{ev['id']}", value))
+    assert_execute_blocked(x, _prepare_bypassing_precheck(x), contains="order_block")
+
+
+@pytest.mark.parametrize("value", ["{not json", "[1, 2]", '"text"'])
+def test_unparseable_wait_record_fails_closed(x, value):
+    pid = x.h.add()
+    trigger(x.h)
+    x.h.broker.fill("1000", 10)
+    x.h.tick()
+    ev = x.h.event(pid)
+    sql(x.h.st.journal_path, "INSERT OR REPLACE INTO auto_stop_runtime(key,value,updated_at) VALUES(?,?,1)",
+        (f"replace_waiting:{ev['id']}", value))
+    assert_execute_blocked(x, _prepare_bypassing_precheck(x), contains="auto_stop_journal_unreadable")

@@ -553,6 +553,9 @@ class ScannerBuyOrders:
             # 쪽을 나중 쪽이 보고 거부한다. 브로커 호출은 이 트랜잭션 밖(커밋 뒤)에서만 한다.
             with self._tx() as db:
                 block = self._auto_stop_block(db, row["account_profile"], row["market"], row["ticker"])
+                # 잠금 대기·자동손절 확인 동안 흐른 시간을 반영한다: 만료 판정은 쓰기 잠금을 얻은 뒤 다시 읽은 시각으로
+                # 한다 (잠금 전에 읽은 now 를 쓰면 대기 중 만료된 미리보기가 전송될 수 있다).
+                now = self.clock()
                 if block:
                     current = db.execute("SELECT details FROM scanner_buy_orders WHERE id=? AND state='PREPARED'",
                                          (order_id,)).fetchone()
