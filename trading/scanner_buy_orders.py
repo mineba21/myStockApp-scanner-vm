@@ -8,10 +8,14 @@ docs/scanner_buy_orders.md를 따른다.
 - 전송 전 SENDING을 커밋한다. 응답 유실은 UNKNOWN으로 남기고 재전송하지 않는다.
 - 같은 계좌·종목에 SENDING/UNKNOWN 주문이 있으면 새 주문을 받지 않는다(유일 인덱스).
 - 접수(SUBMITTED)는 체결이 아니다. 체결 여부는 주문내역 대조로 따로 확인한다.
+- account1 미국: 같은 종목의 자동손절 청산이 진행 중이면(트리거~청산 완료·미확정 해소) 매수하지 않는다.
+  최종 선점(PREPARED→SENDING)은 BEGIN IMMEDIATE 쓰기 잠금 안에서 자동손절 상태 확인과 함께 커밋한다
+  (trading/auto_stop/buy_guard.py, docs/auto_stop_sell.md "반대 방향 경쟁").
 """
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
 import time
 import uuid
@@ -20,6 +24,11 @@ from datetime import datetime
 from decimal import Decimal, InvalidOperation, ROUND_DOWN, ROUND_HALF_UP
 from zoneinfo import ZoneInfo
 
+from trading.auto_stop.buy_guard import (
+    AutoStopJournalUnreadable,
+    auto_stop_buy_block_db,
+    unreadable_block,
+)
 from trading.kiwoom_allocation_live_broker import KiwoomAllocationLiveBroker
 from trading.kiwoom_domestic_execution_evidence import DomesticExecutionEvidence
 from trading.kiwoom_domestic_execution_evidence import order_number as kr_order_number
@@ -42,6 +51,16 @@ LOW_LIMIT_WARN_PCT = Decimal("10")
 STALE_QUOTE_WARN_SECONDS = 120
 # 실행 중인 요청과 겹치지 않도록 SENDING은 이 시간이 지난 뒤에만 수동 정리할 수 있다.
 SENDING_RESOLVE_AFTER_SECONDS = 120
+# 저널 잠금 대기 상한(초). 넘으면 주문을 보내지 않고 거부한다.
+DB_TIMEOUT_SECONDS = 15
+
+logger = logging.getLogger(__name__)
+
+
+def _auto_stop_live_from_env() -> bool:
+    """자동손절 LIVE 활성 여부 (AUTO_STOP_US_MODE, 호출 시점에 다시 읽는다)."""
+    from trading.auto_stop.settings import Settings
+    return Settings.from_env().mode == "LIVE"
 
 
 class ScannerBuyBlocked(Exception):
@@ -269,12 +288,16 @@ class Account4LiveBroker:
 
 class ScannerBuyOrders:
     def __init__(self, path, broker_factory, *, clock=time.time,
-                 preview_ttl=PREVIEW_TTL_SECONDS):
-        """``broker_factory(market)``는 그 시장의 대상 계좌 어댑터를 돌려준다."""
+                 preview_ttl=PREVIEW_TTL_SECONDS, auto_stop_live=_auto_stop_live_from_env):
+        """``broker_factory(market)``는 그 시장의 대상 계좌 어댑터를 돌려준다.
+
+        ``auto_stop_live()``는 자동손절 LIVE 활성 여부다. 자동손절 표가 없는 저널을 Migration 이전으로 허용할지
+        판단할 때만 쓴다(LIVE 면 표 없음 = 거부)."""
         self.path = str(path)
         self.broker_factory = broker_factory
         self.clock = clock
         self.preview_ttl = preview_ttl
+        self.auto_stop_live = auto_stop_live
         with self.db() as db:
             db.execute('''CREATE TABLE IF NOT EXISTS scanner_buy_orders (
                 id TEXT PRIMARY KEY,
@@ -302,7 +325,7 @@ class ScannerBuyOrders:
 
     @contextmanager
     def db(self):
-        db = sqlite3.connect(self.path, timeout=15)
+        db = sqlite3.connect(self.path, timeout=DB_TIMEOUT_SECONDS)
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA synchronous=FULL")
         try:
@@ -313,6 +336,46 @@ class ScannerBuyOrders:
             raise
         finally:
             db.close()
+
+    @contextmanager
+    def _tx(self, begin="BEGIN IMMEDIATE"):
+        """명시적 트랜잭션. 최종 선점은 BEGIN IMMEDIATE(쓰기 잠금을 먼저 얻고 확인·갱신을 함께 커밋)로 연다.
+        자동손절 저장소(AutoStopStore.tx)와 같은 저널·같은 잠금 방식이다. 브로커 호출은 이 안에서 하지 않는다."""
+        db = sqlite3.connect(self.path, timeout=DB_TIMEOUT_SECONDS, isolation_level=None)
+        db.row_factory = sqlite3.Row
+        try:
+            db.execute("PRAGMA synchronous=FULL")
+            db.execute(begin)
+        except BaseException:
+            db.close()
+            raise
+        try:
+            yield db
+            db.execute("COMMIT")
+        except BaseException:
+            if db.in_transaction:
+                db.execute("ROLLBACK")
+            raise
+        finally:
+            db.close()
+
+    def _auto_stop_block(self, db, account_profile, market, ticker):
+        """같은 트랜잭션의 db 로 자동손절 청산 진행 여부를 확인한다. account1 미국만 해당(그 밖은 저널을 읽지 않음)."""
+        if market != "US" or account_profile != MARKETS["US"]["account_profile"]:
+            return None
+        try:
+            return auto_stop_buy_block_db(db, account_profile=account_profile, ticker=ticker,
+                                          live_enabled=self.auto_stop_live())
+        except AutoStopJournalUnreadable as exc:
+            return unreadable_block(account_profile, ticker, exc)
+
+    @staticmethod
+    def _log_block(stage, block, order_id=None):
+        logger.warning(
+            "Scanner 매수 차단(자동손절) stage=%s account=%s ticker=%s reason=%s event_id=%s event_state=%s "
+            "position_id=%s position_state=%s auto_stop_order_id=%s auto_stop_order_state=%s scanner_order=%s detail=%s",
+            stage, block.account_profile, block.ticker, block.reason, block.event_id, block.event_state,
+            block.position_id, block.position_state, block.order_id, block.order_state, order_id, block.detail)
 
     def status(self, order_id):
         with self.db() as db:
@@ -396,6 +459,15 @@ class ScannerBuyOrders:
             raise ScannerBuyBlocked(
                 f"{ticker}에 접수 여부가 확인되지 않은 주문({busy['state']})이 있습니다. 키움에서 확인 후 정리하세요."
             )
+        # 사전 안내용 확인(읽기 스냅샷). 최종 판단은 execute()의 선점 트랜잭션에서 다시 한다.
+        try:
+            with self._tx("BEGIN") as db:
+                block = self._auto_stop_block(db, account, market, ticker)
+        except sqlite3.OperationalError as exc:
+            raise ScannerBuyBlocked("주문 저널을 확인하지 못해 미리보기를 만들지 않았습니다. 잠시 후 다시 시도하세요.") from exc
+        if block:
+            self._log_block("prepare", block)
+            raise ScannerBuyBlocked(block.message())
 
         broker = self.broker_factory(market)
         quote = broker.quote(ticker)
@@ -474,17 +546,43 @@ class ScannerBuyOrders:
         if str(confirmation_ticker or "").strip().upper() != row["ticker"]:
             raise ScannerBuyBlocked("확인용 종목코드가 일치하지 않습니다.")
         now = self.clock()
+        block = None
         try:
-            with self.db() as db:
-                claimed = db.execute(
-                    "UPDATE scanner_buy_orders SET state='SENDING', updated_at=?"
-                    " WHERE id=? AND state='PREPARED' AND expires_at >= ?",
-                    (now, order_id, now),
-                ).rowcount == 1
+            # 최종 선점: 쓰기 잠금(BEGIN IMMEDIATE)을 먼저 얻고, 자동손절 청산 상태 확인과 PREPARED→SENDING 을
+            # 한 트랜잭션으로 커밋한다. 자동손절 선점·트리거도 같은 저널에서 같은 잠금으로 커밋하므로 먼저 커밋한
+            # 쪽을 나중 쪽이 보고 거부한다. 브로커 호출은 이 트랜잭션 밖(커밋 뒤)에서만 한다.
+            with self._tx() as db:
+                block = self._auto_stop_block(db, row["account_profile"], row["market"], row["ticker"])
+                if block:
+                    current = db.execute("SELECT details FROM scanner_buy_orders WHERE id=? AND state='PREPARED'",
+                                         (order_id,)).fetchone()
+                    if current is not None:
+                        details = json.loads(current["details"] or "{}")
+                        details.update(error="자동손절 청산 진행 중 매수 차단", auto_stop_block=block.as_dict())
+                        db.execute("UPDATE scanner_buy_orders SET state='BLOCKED', updated_at=?, details=?"
+                                   " WHERE id=? AND state='PREPARED'",
+                                   (now, json.dumps(details, ensure_ascii=False), order_id))
+                    claimed = False
+                else:
+                    claimed = db.execute(
+                        "UPDATE scanner_buy_orders SET state='SENDING', updated_at=?"
+                        " WHERE id=? AND state='PREPARED' AND expires_at >= ?",
+                        (now, order_id, now),
+                    ).rowcount == 1
         except sqlite3.IntegrityError as exc:
             raise ScannerBuyBlocked(
                 f"{row['ticker']}에 확인되지 않은 주문이 있어 전송하지 않았습니다."
             ) from exc
+        except sqlite3.OperationalError as exc:
+            # 잠금 대기 초과·저널 I/O 오류: 선점을 커밋하지 못했으므로 주문을 보내지 않았다.
+            logger.warning("Scanner 매수 선점 실패(저널) account=%s ticker=%s scanner_order=%s error=%s",
+                           row["account_profile"], row["ticker"], order_id, type(exc).__name__)
+            raise ScannerBuyBlocked(
+                "주문 저널이 잠겨 있거나 읽을 수 없어 주문을 보내지 않았습니다. 잠시 후 미리보기부터 다시 하세요."
+            ) from exc
+        if block:
+            self._log_block("execute", block, order_id)
+            raise ScannerBuyBlocked(block.message())
         if not claimed:
             raise ScannerBuyBlocked("미리보기가 만료되었거나 이미 사용되었습니다. 다시 미리보기하세요.")
 
