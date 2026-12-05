@@ -33,6 +33,7 @@
 | `trading/auto_stop/quote_health.py` | 시세 오류 분류(SYSTEM/SYMBOL/UNKNOWN), 민감정보 제거, 종목별 장애 상태 머신, 감시 슬롯 (순수 함수) |
 | `trading/auto_stop/store.py` | `SCANNER_ORDER_JOURNAL_PATH` SQLite 접근(DDL 없음, `mode=rw`), 조건부 전이, 선점, fill ledger, lease, 알림 outbox |
 | `trading/auto_stop/schema.py` | 런타임 스키마 검증(읽기 전용), 저널 전용 Migration 진입점 |
+| `trading/auto_stop/buy_guard.py` | 청산 기간 신규 매수 차단 판정(읽기 전용, 호출자 트랜잭션 사용). Scanner 매수 최종 선점이 사용 |
 | `trading/auto_stop/journal_migrations/` | 저널 전용 Alembic 환경 (`as0001`, 버전 표 `auto_stop_alembic_version`) |
 | `scripts/auto_stop_journal_migrate.py` | 배포 작업: 백업·사전 점검·upgrade·사후 검증 |
 | `trading/auto_stop/engine.py` | 상태 머신(tick) |
@@ -170,6 +171,7 @@ UNKNOWN/CANCEL_UNKNOWN ─(주문번호 없음)→ 사람이 주문번호를 입
   - 누적값이 감소하면 이상으로 보고 NEEDS_REVIEW로 바꾼다.
 - 다른 주문과 충돌 방지
   - 같은 SQLite의 `scanner_buy_orders`에 account1 같은 종목의 미확정·미체결 매수가 있으면 LIVE 매도를 보류한다.
+  - 반대 방향: 같은 account1 종목의 LIVE 청산이 진행 중(트리거~청산 완료·미확정 해소)이면 Scanner 매수를 거부한다 (아래 "반대 방향 경쟁").
   - 같은 종목에 우리 것이 아닌 미체결 주문(수동 주문 포함)이 주문내역에 있으면 NEEDS_REVIEW로 바꾼다.
 - 단일 uvicorn 프로세스를 가정한다. 다중 프로세스에서도 lease와 유니크 인덱스로 이중 전송을 막는다.
 
@@ -493,15 +495,29 @@ RECOVERING ──(오류)──> FAULT          RECOVERING ──(같은·더 �
 
   - `resolve_unknown()` 감사 기록에 이벤트 상태·실제 잔여·`replacement_needed`(취소 확정인데 잔여가 남음)를 함께 남긴다.
 
-**반대 방향 경쟁 (Scanner 매수 선점 → 자동손절 매도) — 교차 시스템 LIVE 차단 조건 (미해결)**
-- 현재 상태: Scanner 매수의 `prepare()` 는 Scanner 미확정만 보고, `execute()` 의 선점 갱신(PREPARED→SENDING)은 아무 교차 확인 없이 진행한다. 자동손절 LIVE 매도·취소가 진행 중인 같은 종목에 Scanner 매수가 나갈 수 있다. 이 PR 은 자동손절 쪽(정방향)만 막으며 Scanner 매수 코드는 바꾸지 않는다.
-- 필요한 수정 (별도 작업 제안, 자동매수 PR #14 와 병합하지 않음):
-  1. Scanner 매수의 PREPARED→SENDING 선점 갱신과 **같은 쓰기 트랜잭션 안에서** 역방향 확인을 한다.
-  2. 범위: 같은 `account_profile='account1'`·같은 ticker (대소문자 정규화 기준).
-  3. 차단할 자동손절 상태: 미해결 매도 주문 `SENDING`·`SUBMITTED`·`UNKNOWN`·부분체결, 취소 진행 `CANCEL_SENDING`·`CANCEL_SUBMITTED`·`CANCEL_UNKNOWN`, 열린 청산 이벤트가 재주문 대기인 경우. 자동손절 표·객체를 읽을 수 없으면 Scanner 매수 선점도 거부(fail closed)한다.
-  4. 양방향 동시 선점 방지: 두 시스템이 같은 SQLite 저널에서 `BEGIN IMMEDIATE` 쓰기 잠금 안에서 서로의 미확정을 확인하고 자기 선점을 커밋하므로, 한쪽이 커밋하면 다른 쪽은 그 행을 보고 거부한다. 두 확인 중 하나라도 잠금 밖에서 하면 이 보장이 깨진다.
-  5. 테스트: 양방향 각 상태별 차단, 동시 선점 경쟁, 객체 부재·VIEW·TEMP·조회 실패의 fail closed.
-- **이 역방향 확인이 구현·검증되기 전에는 account1 자동손절 LIVE 를 켜지 않는다.** 그전까지 LIVE 는 다른 게이트(미검증 API 계약, 기본 `AUTO_STOP_US_MODE=OFF`)로도 차단되어 있다.
+**반대 방향 경쟁 (자동손절 청산 진행 → Scanner 매수) — 교차 시스템 선점 (2026-12-05 구현, B안)**
+- 이전 상태 (배포 커밋 `71a14a3` 기준): Scanner 매수 `execute()` 의 선점 갱신(PREPARED→SENDING)이 교차 확인 없이 진행했다. 2026-12-05 Codex 격리 재생에서 "자동손절 매도 먼저 접수 후 Scanner 실행"과 "자동손절 SENDING 커밋 후 브로커 응답 대기 중 Scanner 실행"이 매수·매도를 모두 전송해 FAIL 이었다.
+- 사용자 결정 (B안): 살아 있는 매도 주문뿐 아니라 **손절 트리거 발생부터 청산 완료 및 미확정 상태 해소까지** 같은 account1·종목의 Scanner 매수를 막는다.
+- 구현 (`trading/auto_stop/buy_guard.py` `auto_stop_buy_block_db`, `trading/scanner_buy_orders.py` `ScannerBuyOrders.execute`):
+  1. Scanner 최종 선점은 `BEGIN IMMEDIATE` 로 쓰기 잠금을 먼저 얻고, 같은 연결·같은 트랜잭션에서 자동손절 상태를 확인한 뒤 PREPARED→SENDING 을 커밋한다. 차단이면 같은 트랜잭션에서 미리보기를 `BLOCKED` 로 바꾸고 `details.auto_stop_block`(사유·계좌·종목·청산 이벤트 ID·이벤트/포지션/주문 상태)을 남긴다. 브로커 호출(주문가능수량 재확인·매수)은 모두 커밋 뒤, 트랜잭션 밖에서 한다.
+  2. 같은 저널·같은 잠금: 두 시스템 모두 `SCANNER_ORDER_JOURNAL_PATH` 하나를 쓰고, 자동손절의 트리거(`create_event`: ACTIVE→EXITING + 이벤트 OPEN)·주문 선점(`claim_sell`)·취소 선점(`claim_cancel`)도 `AutoStopStore.tx()` 의 `BEGIN IMMEDIATE` 로 커밋한다. 먼저 커밋한 쪽을 나중 쪽이 보고 거부한다.
+  3. 범위: `account_profile='account1'`·미국·같은 ticker(공백 제거·대문자 비교). account4·국내·다른 종목은 자동손절 저널을 읽지 않거나 해당 행이 없어 영향이 없다.
+  4. 차단 상태 (LIVE 만, 아래 중 하나라도 있으면 차단. SHADOW 행은 제외):
+     - 미해결 자동손절 주문: `SENDING`·`SUBMITTED`·`PARTIAL_FILLED`·`UNKNOWN`·`CANCEL_SENDING`·`CANCEL_PENDING`·`CANCEL_UNKNOWN` — 이벤트·포지션이 완료(DONE·SOLD)여도 차단
+     - 청산 이벤트 `OPEN`·`CARRY_OVER`·`NEEDS_REVIEW` (트리거 후 주문 전, 재주문 대기, 이월, 사람 확인 대기 포함)
+     - 포지션 `EXITING`
+     - 닫히지 않은 대기 기록 `auto_stop_runtime` 의 `replace_waiting:{event}`·`order_block:{event}` (`status` ≠ `closed`) — 청산 완료 후에도 남아 있으면 차단. 해제된 기록(값이 JSON `null`)은 `AutoStopStore.runtime_keys()` 와 같은 규칙으로 제외한다. 해석할 수 없거나 객체가 아닌 기록은 거부한다 (2026-12-05 PR #17 리뷰 P2).
+     - 판정에 쓰는 mode 는 주문·이벤트·포지션 중 하나라도 LIVE 이면 LIVE 로 본다 (불일치 시 막는 쪽).
+  5. Fail closed:
+     - 필수 표(`auto_stop_positions`·`auto_stop_exit_events`·`auto_stop_orders`·`auto_stop_runtime`)가 일부만 있거나, 표가 아닌 객체이거나, TEMP 에만 이름이 있거나, 조회가 실패하면 거부한다 (`auto_stop_journal_unreadable`).
+     - 표가 **모두** 없고 `auto_stop_` 객체도 없으면 Migration 이전 저널이다. `AUTO_STOP_US_MODE` 가 LIVE 가 아닐 때만 허용하고, LIVE 이면 거부한다.
+     - 저널 잠금 대기 초과(`DB_TIMEOUT_SECONDS`, 기본 15초)·I/O 오류는 선점 전 실패로 보고 주문하지 않는다 (미리보기 PREPARED 유지, 409).
+  5-1. 미리보기 만료 판정은 쓰기 잠금을 얻고 자동손절 확인을 마친 뒤 **다시 읽은 시각**으로 한다. 잠금 전에 읽은 시각을 쓰면 잠금 대기 중 만료된 미리보기가 전송될 수 있다 (2026-12-05 PR #17 리뷰 P1, 기존 코드에도 있던 판정 방식).
+  6. 미리보기(`prepare`)도 같은 판정을 읽기 스냅샷으로 먼저 해 화면에 사유를 보여 준다. 최종 판단은 항상 `execute()` 선점 트랜잭션이다.
+  7. 표시: API 는 409 와 함께 사유·계좌·종목·청산 이벤트 ID·상태를 담은 문구를 돌려주고, 주문 상태 조회·최근 목록의 `details.auto_stop_block` 에 같은 정보가 남는다. 서버 로그에 `Scanner 매수 차단(자동손절)` WARN 을 남긴다.
+- 검증 (`tests/test_scanner_auto_stop_exclusion.py`, 모의 브로커·임시 저널): 양방향 선점 순서 강제, 자동손절 SENDING 커밋 후 브로커 응답 대기 중 Scanner 실행, 스레드 동시 시작 120회·별도 프로세스 동시 시작 40회(차단된 쪽 브로커 호출 0회), 상태별 차단(트리거 후 주문 전·부분체결·취소 진행·재주문 대기·CARRY_OVER·NEEDS_REVIEW·EXITING·완료 후 미확정 주문·완료 후 열린 대기 기록), 정상 청산 완료 후 매수 허용, 대기 기록 생성→해제→전량 체결 후 재매수 허용, 잠금 대기 중 만료된 미리보기 미전송, SHADOW 전용·다른 계좌·다른 종목 무영향, Migration 이전·LIVE 표 없음·일부 표 없음·조회 오류·VIEW·잠금 오류, 재시작 후 유지, API 409·로그.
+- 남은 범위: 위 검증은 모의 재생이다. 실제 키움 주문·체결과의 결합, 다중 호스트(저널 파일 공유)는 확인하지 않았다. LIVE 활성화는 독립 검증과 SHADOW 확인 후 운영자가 별도로 결정한다 (이 변경은 LIVE 를 켜지 않는다).
+- 비대상 (사용자 결정 범위 밖): 트리거 전 `ACTIVE` 포지션, 이벤트 없이 `NEEDS_REVIEW` 인 포지션(등록 시점 손절가 이하 등)은 매수를 막지 않는다. 추가 매수분은 관리하지 않는다는 기존 정책과 같다.
 - 두 시스템의 확인을 각각의 쓰기 트랜잭션 안에 두면 선점 시점의 상호 배제는 보장되지만, SQLite 트랜잭션과 증권사 API 를 원자적으로 묶을 수는 없다 (아래 "보장 범위").
 
 **선점과 외부 전송의 보장 범위 (원자성의 한계)**
