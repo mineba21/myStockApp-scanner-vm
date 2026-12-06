@@ -26,6 +26,7 @@ from trading.kiwoom_domestic_execution_evidence import order_number as kr_order_
 from trading.kiwoom_execution_evidence import ExecutionEvidence
 from trading.kiwoom_orders import KiwoomOrderClient, OrderRejected
 from trading.kiwoom_readonly import REAL_BASE_URL, KiwoomError, KiwoomReadOnlyClient
+from trading.order_permissions import OrderPermissionDenied, require_scanner_buy
 
 NEW_YORK = ZoneInfo("America/New_York")
 US_EXCHANGES = ("ND", "NY", "NA")
@@ -178,6 +179,9 @@ class Account1LiveBroker:
         return self.evidence.buy_capacity(ticker, exchange, str(price), reserve_bps=self.reserve_bps)
 
     def buy(self, ticker, exchange, quantity, price):
+        # 실제 전송 직전 권한 재확인: UI·API 검사와 별개로 서버 전송 경로 자체가 Scanner 미국 매수 스위치를 요구한다.
+        # S01 자동손절 LIVE 용 스위치(KIWOOM_TRADING_ENABLED·ACCOUNT1_ORDER_ENABLED)만으로는 열리지 않는다.
+        require_scanner_buy("US", "자유투자(account1)")
         return self.orders.buy_us_limit(
             self.token, exchange=exchange, ticker=ticker,
             quantity=int(quantity), price=float(price),
@@ -514,6 +518,11 @@ class ScannerBuyOrders:
             raise ScannerBuyBlocked("이 주문 요청은 이미 수동 정리되어 전송하지 않았습니다.")
         try:
             result = broker.buy(row["ticker"], row["exchange"], row["quantity"], price)
+        except OrderPermissionDenied as exc:
+            # 증권사 호출 전에 거부됨: 전송하지 않았음이 확실하다 (UNKNOWN 아님).
+            self._set_state(order_id, "BLOCKED", expected="SENDING",
+                            details={"error": "전송 직전 주문 권한 꺼짐", "permission": str(exc)})
+            raise ScannerBuyBlocked(f"{exc} 주문을 보내지 않았습니다.") from exc
         except OrderRejected as exc:
             self._set_state(order_id, "REJECTED", expected="SENDING", details={"error": str(exc)})
             return self.status(order_id)
