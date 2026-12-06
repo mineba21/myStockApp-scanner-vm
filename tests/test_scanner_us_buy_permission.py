@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import pytest
 from fastapi import HTTPException
 
+from tests.auto_stop_fakes import migrated_journal
 from tests.test_scanner_buy_orders import Clock, FakeBroker, FakeDb, candidate, kr_scan_row, scan_row
 from trading.kiwoom_readonly import KiwoomConfig
 from trading.order_permissions import (OrderPermissionDenied, SCANNER_US_BUY_FLAG, scanner_buy_block_reason,
@@ -19,13 +20,18 @@ S01_LIVE_ENV = {"KIWOOM_WEB_ENABLED": "true", "KIWOOM_TRADING_ENABLED": "true", 
                 "AUTO_STOP_US_MODE": "LIVE"}
 
 
+def _journal(tmp_path, name="journal.sqlite3"):
+    """운영 LIVE 와 같은 저널: 자동손절 저널 Migration 적용 (자동손절 LIVE 인데 표가 없으면 매수는 fail closed)."""
+    return migrated_journal(tmp_path / name)
+
+
 @pytest.fixture
 def s01_live(tmp_path, monkeypatch):
     for k, v in S01_LIVE_ENV.items():
         monkeypatch.setenv(k, v)
     monkeypatch.delenv(SCANNER_US_BUY_FLAG, raising=False)
     monkeypatch.setenv("ACCOUNT4_ORDER_ENABLED", "false")
-    monkeypatch.setenv("SCANNER_ORDER_JOURNAL_PATH", str(tmp_path / "journal.sqlite3"))
+    monkeypatch.setenv("SCANNER_ORDER_JOURNAL_PATH", _journal(tmp_path))
     brokers = {"US": FakeBroker(), "KR": FakeBroker(price="70000", exchange="KRX")}
     monkeypatch.setattr(api, "_broker", lambda market: brokers[market])
     return brokers
@@ -140,7 +146,7 @@ def test_service_direct_execute_marks_blocked_not_unknown(s01_live, tmp_path):
     """라우트를 거치지 않고 서비스를 직접 호출해도 증권사로 나가지 않고, 미전송이 확실하므로 BLOCKED 로 남는다."""
     orders = _Orders()
     broker = _real_us_broker(orders)
-    service = ScannerBuyOrders(tmp_path / "direct.sqlite3", lambda market: broker, clock=Clock())
+    service = ScannerBuyOrders(_journal(tmp_path, "direct.sqlite3"), lambda market: broker, clock=Clock())
     order = service.prepare(candidate(), 1, 100)
     with pytest.raises(ScannerBuyBlocked, match="보내지 않았습니다"):
         service.execute(order["id"], "NVDA")
@@ -154,7 +160,7 @@ def test_service_direct_execute_marks_blocked_not_unknown(s01_live, tmp_path):
 def test_service_direct_execute_sends_with_dedicated_switch(s01_live, monkeypatch, tmp_path):
     monkeypatch.setenv(SCANNER_US_BUY_FLAG, "true")
     orders = _Orders()
-    service = ScannerBuyOrders(tmp_path / "direct.sqlite3", lambda market: _real_us_broker(orders), clock=Clock())
+    service = ScannerBuyOrders(_journal(tmp_path, "direct.sqlite3"), lambda market: _real_us_broker(orders), clock=Clock())
     order = service.prepare(candidate(), 1, 100)
     assert service.execute(order["id"], "NVDA")["state"] == "SUBMITTED"
     assert len(orders.calls) == 1 and orders.calls[0]["quantity"] == 1
@@ -171,7 +177,7 @@ def test_switch_turned_off_between_check_and_send_blocks(s01_live, monkeypatch, 
         monkeypatch.setenv(SCANNER_US_BUY_FLAG, "false")
         return real_capacity(*a)
     broker.buy_capacity = capacity
-    service = ScannerBuyOrders(tmp_path / "race.sqlite3", lambda market: broker, clock=Clock())
+    service = ScannerBuyOrders(_journal(tmp_path, "race.sqlite3"), lambda market: broker, clock=Clock())
     order = service.prepare(candidate(), 1, 100)
     with pytest.raises(ScannerBuyBlocked):
         service.execute(order["id"], "NVDA")
