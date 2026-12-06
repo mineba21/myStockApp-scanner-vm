@@ -1039,6 +1039,43 @@ SHADOW 보고에는 `shadow` 항목이 붙는다.
 6. 문제가 있으면 즉시 `전체 긴급 중지`, 키움 앱에서 주문 취소.
 7. 결과를 이 문서에 기록하고 `UST20001_SELL`을 추가한다. 부분체결 취소(`UST20003_PARTIAL_CANCEL`)와 마감 후 처리(`POST_CLOSE_EXPIRY`)는 같은 방식으로 별도 승인 후 확인한다.
 
+### 1주 실매도 검증 스크립트 (2026-12-06 사용자 결정, 방식 b)
+
+위의 자연 트리거 방식 대신 쓰는 **일회성 1주 매도 스크립트**다: `scripts/auto_stop_ust20001_verify.py` (로직 `trading/auto_stop/sell_verify.py`). 실제 실행과 검증 플래그 추가는 **각각 별도 사용자 승인** 후에만 한다. 검증만을 위해 아무 종목이나 팔지 않는다. 대상 종목은 사용자가 정한다.
+
+- **같은 전송 경로**: `runner.live_reader(allow_orders=True)` → `LiveStopSellBroker.sell` → `KiwoomOrderClient.sell_us_limit` (`ust20001`, `trde_tp=00` 지정가). 지정가는 엔진과 같이 계산한다: `reference_price` 결과에 `AUTO_STOP_US_SLIP_BPS`를 적용하고 센트 단위로 내린다.
+- **고정 조건**: account1 실계좌, 미국 지정가 매도, 수량 1주. 취소·정정·재주문 API는 부르지 않는다.
+- **대상 제외**:
+  - CINF·EVRG (코드에 고정).
+  - 자동 손절 포지션이 ACTIVE·EXITING·NEEDS_REVIEW인 종목. SHADOW 포지션도 잔고 대조가 깨지므로 제외한다.
+  - 자동 손절 미확정 주문이 있는 종목.
+  - Scanner 미확정·미체결 매수가 있는 종목. Scanner 저널을 읽지 못해도 거부한다.
+- **전송 직전 확인** (`preflight`, `execute`에서 다시 실행):
+  - 정규장이고 cutoff 이전.
+  - 잔고 조회가 `complete=True`이고 행이 하나이며, 보유수량 ≥ 1, 매도가능수량 ≥ 1, 매도가능수량 ≤ 보유수량.
+  - 당일·전일 주문내역에 OPEN·PARTIAL·UNKNOWN·MODIFIED 주문이 없음.
+  - 거래소 확정 시세와 재조회 시세가 모두 `validate_detail`을 통과하고 서로 일치함.
+  - 기준가 ≥ $1, 주문 금액 상한 이하.
+- **승인**: 문자열 `SELL:<종목>:1@<가격>:account1`이 정확히 일치해야 한다. 승인 가격은 다음 두 조건을 만족해야 하며, 어긋나면 preflight를 다시 실행해 새로 승인받는다.
+  - 전송 직전 기준가 이하. 기준가보다 높으면 체결 검증이 되지 않는다.
+  - 전송 직전에 계산한 지정가와 차이가 1% 이내.
+- **영속 저널**: 운영 저널 옆의 별도 SQLite 파일 `auto_stop_ust20001_verify.sqlite3`(권한 600)을 쓴다.
+  - 운영 자동 손절 저널과 같은 파일이면 거부한다. 운영 저널에는 읽기만 한다.
+  - 쓰기 트랜잭션(`BEGIN IMMEDIATE`) 안에서 차단 조건을 다시 확인한 뒤 `SENDING`을 커밋하고, 그 직후 한 번 전송한다.
+  - 상태: `SENDING` → `SUBMITTED` | `UNKNOWN` | `REJECTED` | `NOT_SENT` → (대조) `FILLED` → `VERIFIED` | `CANCELLED` | `REVIEW`.
+  - 새 시도는 기존 기록이 모두 `REJECTED`·`NOT_SENT`·`CANCELLED`(증권사에 살아 있는 주문이 없음이 확정된 상태)일 때만, 새 승인으로 최대 3회까지 허용한다.
+  - `VERIFIED` 이후에는 재실행을 영구히 거부한다.
+- **결과 불명**: `OrderUnknown`, 예외, 주문번호 누락은 `UNKNOWN`으로 기록하고 재시도하지 않는다. `reconcile`은 주문내역 후보만 기록하고 자동으로 채택하지 않는다. 사람이 증권사 앱으로 확인한다.
+- **대조** (`reconcile`, 읽기 전용, 반복 실행 가능):
+  - `ExecutionEvidence.lookup`으로 주문번호·종목·방향·수량·가격·시각을 고유하게 대조한다.
+  - FILLED 1/1이고 잔고가 사전 보유수량 − 1이면 `VERIFIED`.
+  - 잔고가 맞지 않으면 `FILLED`로 남겨 다시 대조한다.
+  - 미체결이면 상태를 유지하고 수동으로 대응한다. 스크립트는 취소하지 않는다.
+  - 결과마다 증거 JSON `auto_stop_ust20001_verify_attempt<N>.json`(권한 600, 토큰·계좌번호 없음)을 저장한다.
+- **스위치**: `KIWOOM_WEB_ENABLED`, `KIWOOM_TRADING_ENABLED`, `ACCOUNT1_ORDER_ENABLED`가 켜져 있어야 한다. 다른 주문 경로와 같은 기준이다. `AUTO_STOP_US_MODE`와 검증 플래그는 보지도 바꾸지도 않는다. 이 스위치들이 다른 주문 경로도 함께 연다는 점은 runbook `C-3` 표로 확인한다.
+- **CLI 동작**: 제외 종목, 승인 문자열 불일치, 미종결·완료 기록처럼 미리 거부할 수 있는 조건은 토큰을 발급하거나 브로커를 만들기 전에 거부한다.
+- **완료 후**: `VERIFIED` 증거를 사람이 확인한 뒤, 별도 승인으로 운영자가 `AUTO_STOP_US_VERIFIED_CONTRACTS`에 `UST20001_SELL`을 추가한다.
+
 ## 백테스트와 실거래 차이
 
 - 백테스트 S01은 일봉 저가가 손절가 이하이면 손절가에 체결된다고 가정한다(갭이면 시가, slippage 10bp).
