@@ -1,0 +1,237 @@
+# S01 자동손절 초기 LIVE 준비 Runbook (Codex 운영 VM 실행용)
+
+2026-12-06 작성. 운영 VM 작업은 Codex가 이 문서대로 실행하고, ⛔ 승인 지점마다 결과를 보고한 뒤 사용자 명시 승인을 받는다.
+`AGENTS.md`, `CLAUDE.md`, `docs/auto_stop_sell.md`, `docs/vm_shadow_runbook.md`를 먼저 읽는다.
+
+## 0. 범위와 우선순위
+
+1. Scanner 저널 불일치(CINF → DVA·ELV) 표준 refresh로 정리 (A)
+2. PR #17 병합과 SHADOW 배포·운영 검증 (B)
+3. LIVE 전 운영 확인: 알림 전달, 외부 heartbeat, 주문 권한 영향, 조회 전용 계약 (C)
+4. 긴급 대응 절차 확보 (D)
+
+이 문서 범위 밖 (각각 별도 승인): 실주문·실취소, `AUTO_STOP_US_MODE=LIVE`, `AUTO_STOP_US_VERIFIED_CONTRACTS` 변경,
+UST20001 1주 실매도 검증 실행, `AUTO_STOP_US_REPLACE_ENABLED=true`. 자동매수(AUTO BUY) 브랜치는 건드리지 않는다.
+
+### 승인 지점
+
+| ID | 단계 | 승인 전에 보고할 것 |
+|---|---|---|
+| ⛔ G1 | A-4 CINF refresh | A-1 백업 파일명, A-2 스냅샷, A-3 매핑 결과(원본 상태·`cncl_qty`·정규화 결과) |
+| ⛔ G2 | A-4 DVA refresh | DVA A-3 결과 |
+| ⛔ G3 | A-4 ELV refresh | ELV A-3 결과 |
+| ⛔ G4 | B-3 PR #17 병합 | B-1 PR·main 상태, CINF `scanner_in_flight=False` |
+| ⛔ G5 | B-4 운영 재시작 | 대상 커밋, pytest 결과, Alembic current, 백업 파일명, 진행 중 스캔 없음 |
+| ⛔ G6 | C-1 알림 시험 메시지 전송 | 보낼 문구 |
+| ⛔ G7 | C-4 계약 기록 커밋·push | 문서 diff (env는 바꾸지 않음) |
+
+### 공통 금지
+
+- 저널 직접 SQL UPDATE·DELETE, 백업으로 복원·덮어쓰기, 시간 경과만으로 잠금 해제, `resolve`(수동 정리)로 이 3건 처리.
+- 기존 포지션·관리 수량·손절가 변경, 종목 등록·해제·LIVE 전환.
+- `.env` 값 출력. 다음 키만 이름=값으로 읽는다: `AUTO_STOP_US_*`, `KIWOOM_WEB_ENABLED`, `KIWOOM_TRADING_ENABLED`, `ACCOUNT1_ORDER_ENABLED`, `ACCOUNT4_ORDER_ENABLED`, `ALLOCATION_EXECUTION_MODE`, `SCANNER_ORDER_JOURNAL_PATH`.
+- 계좌번호·토큰·원 응답 전문 출력. 주문번호는 끝 3자리만 보고한다.
+- 강제 push, `git reset --hard`, 작업 트리 덮어쓰기.
+
+### 즉시 중단하고 보고할 조건
+
+- 작업 트리가 깨끗하지 않거나, 배포 커밋이 예상과 다르거나, 진행 중 스캔이 있음.
+- 백업 무결성 `ok`가 아님.
+- A-3 결과가 진행 조건과 하나라도 다름 (조회 실패 포함).
+- refresh가 409·503을 돌려줌 (재시도하지 않는다).
+- `alembic current`가 바뀜, pytest 실패, 재시작 후 health가 기대와 다름.
+- `AUTO_STOP_US_MODE`가 SHADOW가 아니거나 `AUTO_STOP_US_REPLACE_ENABLED`가 true.
+
+아래 `$J`는 `SCANNER_ORDER_JOURNAL_PATH`, `$KEY`는 `SITES_API_KEY`다. 명령은 앱 폴더에서 env를 서브셸로 읽어 실행한다:
+`KEY=$(grep '^SITES_API_KEY=' .env | cut -d= -f2-)` (출력 금지).
+
+## A. Scanner 저널 불일치 정리
+
+### 경로 확인 결과 (코드 기준 main `71a14a3`, PR #17에서도 같음)
+
+- 표준 갱신 경로: `POST /api/scanner-orders/buy/{id}/refresh` (화면 `체결 확인` 버튼과 같다).
+  - `ScannerBuyOrders.refresh()` → `Account1LiveBroker.lookup()` → `ExecutionEvidence.lookup()` → `ust21150` 조회만 한다.
+  - 주문(`ust20000/20001`)·취소(`ust20003`) 호출이 없다. `KiwoomOrderClient`는 객체만 만들고 호출하지 않는다.
+  - `state=SUBMITTED`인 행만 대상이고 `state`는 바꾸지 않는다. `broker_state`와 `details`(체결·잔여 수량, 확인 시각)만 조건부 UPDATE로 갱신한다 (`WHERE id=? AND state='SUBMITTED'`). 기존 `details`는 병합 보존한다.
+  - 고유 대조: 주문번호(그 날짜에 정확히 1건), 종목, 방향(BUY), 수량, 지정가, 주문 시각(`sent_at-1초 ~ +120초`, KST 주문일과 전일). 하나라도 다르면 409로 끝나고 아무것도 쓰지 않는다.
+  - 그 날짜 주문내역에 USD가 아니거나 방향·수량이 이상한 행, 중복 주문번호가 하나라도 있으면 조회 실패로 끝난다 (쓰기 없음).
+  - 필요한 스위치: `KIWOOM_WEB_ENABLED=true`, `SCANNER_ORDER_JOURNAL_PATH`. 주문 스위치는 필요 없다.
+- 무효주문 매핑 (`ExecutionEvidence.normalize`, 자동손절 LIVE 대조도 같은 함수):
+
+  | 증권사 원본 | 조건 | 내부 `broker_state` |
+  |---|---|---|
+  | `무효주문` | `cncl_qty = ord_qty` 이고 `ord_remnq = 0` | `CANCELLED` (모의 계좌 취소 원주문 표기) |
+  | `무효주문` | 그 밖 (`cncl_qty = 0` 등) | `REJECTED` |
+  | `체결완료` | `cntr_qty = ord_qty`, `ord_remnq = 0` | `FILLED` |
+  | `접수` | `cntr_qty + ord_remnq = ord_qty`, 잔여 > 0 | `OPEN` / `PARTIAL` |
+  | 그 밖 | | `UNKNOWN` (미확정 유지) |
+
+  - 자동손절의 Scanner 미확정 판정(`SCANNER_IN_FLIGHT_SQL`)은 `broker_state ∈ {FILLED, CANCELLED, REJECTED}`이면 미확정에서 뺀다.
+  - CINF·ELV(체결 0, 잔여 0)는 두 분기 모두 "증권사에 살아 있는 주문 없음 + 체결 0"이므로 차단 해제 판단은 같다. 다만 `REJECTED`라는 이름은 '장 마감 소멸'과 '거부'를 구분하지 않는다. 그래서 A-3에서 `cncl_qty`와 정규화 결과를 먼저 확인한다.
+- 장기 미갱신 원인: Scanner 주문 체결 확인은 화면 버튼·API 호출 때만 일어나고 스케줄러·자동손절 엔진이 갱신하지 않는다. CINF·ELV는 미체결(OPEN) 때 한 번 확인된 뒤 다시 확인되지 않았고 DVA는 확인된 적이 없다 (`broker_state` 없음).
+
+### A-1. 백업 (변경 없음)
+
+```bash
+( set -a; . ./.env; set +a; .venv/bin/python -m scripts.auto_stop_journal_backup --dest /var/backups/mystockapp --keep 30 )
+```
+파일명과 무결성 `ok`만 보고한다.
+
+### A-2. 스냅샷 (읽기 전용, 갱신 전후 모두 실행)
+
+```bash
+( set -a; . ./.env; set +a; .venv/bin/python - <<'PY'
+import os, sqlite3, json
+from trading.auto_stop.store import SCANNER_IN_FLIGHT_SQL
+J = os.environ["SCANNER_ORDER_JOURNAL_PATH"]
+db = sqlite3.connect(f"file:{J}?mode=ro", uri=True); db.row_factory = sqlite3.Row
+print("rows", db.execute("SELECT COUNT(*) FROM scanner_buy_orders").fetchone()[0])
+for r in db.execute("SELECT * FROM scanner_buy_orders WHERE account_profile='account1' AND ticker IN ('CINF','DVA','ELV') ORDER BY created_at"):
+    d = json.loads(r["details"] or "{}")
+    print({k: r[k] for k in ("id","ticker","exchange","quantity","price","state","broker_state","created_at","sent_at")},
+          "ord_no=*" + str(r["order_number"] or "")[-3:],
+          {k: d.get(k) for k in ("filled_quantity","remaining_quantity","checked_at")})
+for t in ("CINF","DVA","ELV"):
+    print(t, "scanner_in_flight", bool(db.execute(SCANNER_IN_FLIGHT_SQL, (t,)).fetchone()))
+for r in db.execute("SELECT id,mode,ticker,state,stop_price,initial_managed_qty,remaining_managed_qty FROM auto_stop_positions WHERE state IN ('ACTIVE','EXITING','NEEDS_REVIEW')"):
+    print("pos", dict(r))
+PY
+)
+curl -s -H "Authorization: Bearer $KEY" 127.0.0.1:8000/api/auto-stop/health | jq '{mode, unresolved_orders, needs_review, live_order_block_reason, missing_live_contracts, live_qty_cap}'
+```
+
+### A-3. 매핑 사전 확인 (읽기 전용, 저널 쓰기 없음)
+
+refresh가 쓸 값을 같은 함수(`ExecutionEvidence.lookup`)로 미리 본다. 토큰을 새로 발급하므로 **미국 정규장 밖**에서 실행한다.
+
+```bash
+( set -a; . ./.env; set +a; OID='<A-2의 해당 id>' .venv/bin/python - <<'PY'
+import os, sqlite3
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
+from scripts.auto_stop_readonly_probe import _client
+from trading.kiwoom_execution_evidence import ExecutionEvidence, order_number
+J = os.environ["SCANNER_ORDER_JOURNAL_PATH"]
+db = sqlite3.connect(f"file:{J}?mode=ro", uri=True); db.row_factory = sqlite3.Row
+r = dict(db.execute("SELECT * FROM scanner_buy_orders WHERE id=?", (os.environ["OID"],)).fetchone())
+client, token = _client("account1")
+ev = ExecutionEvidence(client, token, account="account1")
+intent = {"id": r["id"], "order_number": r["order_number"], "ticker": r["ticker"], "side": "BUY",
+          "quantity": r["quantity"], "price": r["price"], "created_at": r["created_at"], "sent_at": r["sent_at"]}
+m = ev.lookup(intent)
+print("lookup", None if m is None else {k: m[k] for k in ("ticker","side","quantity","price","state","filled_quantity","remaining_quantity","order_date")})
+num = order_number(r["order_number"]); sent = r["sent_at"] or r["created_at"]
+for off in (0, 1):
+    day = (datetime.fromtimestamp(sent, ZoneInfo("Asia/Seoul")) - timedelta(days=off)).strftime("%Y%m%d")
+    raw = [x for x in ev.rows("ust21150", {"ord_dt": day, "query_tp": "1", "slby_tp": "0", "stex_tp": "", "stk_cd": "",
+                                         "oppo_trde_tp": "%", "fr_ord_no": ""}) if order_number(x.get("ord_no")) == num]
+    for x in raw:
+        print(day, {k: x.get(k) for k in ("stk_cd","slby_tp_nm","crnc_code","ord_qty","cntr_qty","ord_remnq","cncl_qty","mdfy_qty","ord_uv","ord_time","ord_stat_nm")})
+PY
+)
+```
+
+진행 조건 (모두 충족해야 A-4로 간다)
+- `lookup`이 `None`이 아니고 종목·BUY·수량·지정가가 저널과 같다. 원본 행이 정확히 1건이다.
+- CINF·ELV: `state ∈ {REJECTED, CANCELLED}`, `filled_quantity=0`, `remaining_quantity=0`, 원본 `ord_stat_nm=무효주문`. `cncl_qty`를 기록한다.
+- DVA: `state=FILLED`, `filled_quantity=quantity`(10), `remaining_quantity=0`, 원본 `체결완료`.
+- 하나라도 다르면 멈추고 보고한다 (`None`, `UNKNOWN`, `OPEN`, 수량 불일치, 조회 실패). refresh를 실행하지 않는다.
+
+### A-4. ⛔ G1·G2·G3 refresh (종목마다 따로 승인)
+
+```bash
+curl -s -X POST -H "Authorization: Bearer $KEY" 127.0.0.1:8000/api/scanner-orders/buy/<id>/refresh | jq '{id, ticker, state, broker_state, filled: .details.filled_quantity, remaining: .details.remaining_quantity, checked_at: .details.checked_at}'
+```
+
+### A-5. 갱신 후 확인
+
+- A-2를 다시 실행한다. 기대값:
+  - 해당 행 `state=SUBMITTED`(불변), `broker_state`가 A-3 결과와 같음, 체결·잔여 수량 일치, `checked_at` 갱신, `scanner_in_flight=False`.
+  - 전체 행 수, 다른 행, `auto_stop_positions`(수량·손절가), health `unresolved_orders`·`needs_review`는 불변.
+- 갱신 전후 표(상태·`broker_state`·체결·잔여·`scanner_in_flight`)로 보고한다.
+
+## B. PR #17 병합과 SHADOW 배포
+
+- 대상: PR #17 head `db07babe0c22122e758bdb6e38c5d941c4e0e848` (base main `71a14a3`). 변경 파일에 `alembic/`, `database/`, `trading/auto_stop/journal_migrations/`가 없으므로 운영 DB·저널 Migration은 필요 없다. 배포는 코드 갱신과 재시작이다.
+- 2026-12-06 로컬 격리 테스트: PR head에서 1971개 통과.
+
+1. B-1 상태 확인: `gh pr view 17 --json headRefOid,mergeable,state,baseRefName`, `git ls-remote origin main`. head SHA가 위와 같고 `MERGEABLE`, main이 `71a14a3`(또는 이 runbook PR 병합 커밋처럼 문서만 바뀐 커밋)인지 확인한다. 코드가 바뀐 커밋이 main에 더 있으면 멈추고 보고한다.
+2. B-2: A-5에서 CINF `scanner_in_flight=False`. 아니면 병합하지 않고 원인·해결책을 보고한다 (기존 승인 거부를 우회하지 않는다).
+3. ⛔ G4 병합: 기존 승인 절차대로 병합한다 (Squash/merge 방식은 기존 PR 관례를 따른다).
+4. ⛔ G5 VM 배포 (미국 정규장 밖):
+   - `git status -sb` 깨끗함, `git fetch origin && git log --oneline HEAD..origin/main`으로 받을 커밋 확인.
+   - `git diff --stat HEAD origin/main -- alembic alembic.ini database trading/auto_stop/journal_migrations` 가 비어 있음.
+   - `/api/scan/status` 진행 중 스캔 없음. A-1 백업 다시 실행.
+   - `git pull --ff-only origin main`, `.venv/bin/python -m pytest -q` 통과, `.venv/bin/alembic current` 불변.
+   - 서비스 재시작 (`docs/vm_shadow_runbook.md` 1단계에서 확인한 서비스 이름).
+5. B-5 배포 후 확인:
+   - `git log -1` = 병합 커밋 SHA. `journalctl -u <서비스> -n 50`에 오류 없음. `/api/health` ok.
+   - `/api/auto-stop/health`: `mode=SHADOW`, `shadow_fill_model=NEXT_QUOTE`, `shadow_replace_enabled=true`(현재 운영값 유지), `replace_enabled=false`, `schema_ready=true`, `schema_version=as0001`, `kill_switch=null`.
+   - `.env`의 위 허용 키 값이 배포 전과 같음 (변경 없음).
+   - 포지션 수·관리 수량·손절가·저널 행 수가 배포 전과 같음 (A-2).
+   - Scanner: `/api/scan/status` 정상, `/api/results` 응답, KR·US 다음 예약 스캔 시각.
+   - 다음 미국 정규장: "감시 시작" 알림 수신, `heartbeat_age_sec < 60`, 장 마감 후 일일 보고 (`docs/vm_shadow_runbook.md` 8단계).
+
+## C. LIVE 전 운영 확인 (주문 없음)
+
+### C-1. ⛔ G6 알림 전달 시험
+
+손절 실패·감시 장애 알림이 실제로 오는지 확인한다. 자동손절과 같은 전송 함수로 시험 문구만 보낸다 (주문·저널 변경 없음).
+```bash
+( set -a; . ./.env; set +a; .venv/bin/python -c "from trading.auto_stop.runner import notifier; print(notifier('URGENT', '[자동손절 알림 시험] LIVE 전 알림 경로 확인 — 조치 불필요'))" )
+```
+- `True`가 나오고 사용자가 Slack·Telegram 수신을 확인한다.
+- 최근 실제 알림 전달 상태도 확인한다 (읽기 전용): `SELECT severity, state, COUNT(*) FROM auto_stop_alerts WHERE created_at > strftime('%s','now','-7 days') GROUP BY 1,2` (mode=ro). `FAILED` 또는 `attempts>=5`인 PENDING이 있으면 원인을 보고한다.
+
+### C-2. 외부 heartbeat 동작 확인
+
+- `crontab -l`에 `docs/auto_stop_sell.md` "외부 heartbeat"의 줄이 있는지, `~/.config/mystockapp/heartbeat.env` 권한이 600인지 확인한다 (값은 출력하지 않음).
+- 없으면 설치를 안내만 한다 (ping URL은 사용자가 만든다).
+- 판정식이 현재 health에서 참인지 직접 확인: 위 cron 줄의 `jq -e ...` 부분만 실행해 종료 코드 0.
+- 사용자가 모니터 서비스에서 최근 ping 시각과 경보 채널 시험(서비스의 테스트 알림)을 확인한다.
+- 앱 중단 감지는 이 경로뿐이다 (엔진 자체 알림은 엔진이 멈추면 오지 않는다).
+
+### C-3. 주문 권한 영향 확인 (값 읽기만)
+
+LIVE 전송에는 `KIWOOM_TRADING_ENABLED=true`와 `ACCOUNT1_ORDER_ENABLED=true`가 필요하다. 이 두 스위치는 다른 기능도 연다:
+
+| 스위치 | 함께 열리는 기능 (다른 조건) |
+|---|---|
+| `KIWOOM_TRADING_ENABLED` | account1 Scanner 수동 매수(`ACCOUNT1_ORDER_ENABLED`), account4 Scanner 수동 매수(`ACCOUNT4_ORDER_ENABLED`), account2 리밸런싱 실행(`ALLOCATION_EXECUTION_MODE=mock/real`) |
+| `ACCOUNT1_ORDER_ENABLED` | account1 Scanner 수동 매수 (화면 미리보기·확인 후 전송) |
+
+- 현재 값 6개(`KIWOOM_WEB_ENABLED`, `KIWOOM_TRADING_ENABLED`, `ACCOUNT1_ORDER_ENABLED`, `ACCOUNT4_ORDER_ENABLED`, `ALLOCATION_EXECUTION_MODE`, `AUTO_STOP_US_REPLACE_ENABLED`)를 보고한다.
+- 두 스위치가 이미 true면 LIVE 전환으로 수동 주문 권한이 늘지 않는다. 하나라도 false면 LIVE 전환이 위 기능을 함께 연다는 점을 보고하고 사용자 결정을 기다린다 (임의로 켜지 않는다).
+
+### C-4. 조회 전용 계약 확인 (미국 정규장 중, 주문 없음)
+
+`docs/vm_shadow_runbook.md` 6단계와 `docs/auto_stop_sell.md` "조회 전용 확인"을 따른다. 초기 LIVE 최소 범위:
+
+| 계약 | 최소 확인 |
+|---|---|
+| `USA20101_QUOTE_TIME` | 보유 종목 `quote --samples 5 --interval 20`을 정규장 중간, 개장 직후 2분 안, cutoff(15:55 ET) 직전에 한 번씩. `dt`/`bid_tm`·`cur_prc`를 키움 앱 정규장 현재가와 사용자가 대조. 프리마켓 시각(09:30 ET 이전)이 나오면 기록 |
+| `UST21070_SELLABLE` | 미체결 주문이 없는 상태에서 CINF·EVRG `balance`. 행 1개, `sell_alowq` = 앱 매도가능수량 (미체결 매도분 차감 확인은 재주문 기능과 함께 후순위) |
+| `UST21150_STATUS` | 과거 주문일 `orders`로 매도 방향 체결 행 1건 이상과 무효·취소 행 1건 이상의 원본 상태·수량·정규화 결과를 앱 주문내역과 대조. A-3 매수 행 결과도 근거로 함께 기록 |
+
+- 사용자가 일치를 확인한 계약만 `docs/auto_stop_sell.md` "조회 전용 확인 기록" 표에 날짜·근거와 함께 기록한다 (⛔ G7). env는 바꾸지 않는다.
+
+## D. 긴급 대응
+
+| 상황 | 조치 | 비고 |
+|---|---|---|
+| 즉시 신규 매도 중지 | 화면 `전체 긴급 중지`(STOP+사유) 또는 `POST /api/auto-stop/kill-switch {"enabled":true,"confirmation":"STOP","reason":"..."}` | 재시작 불필요, 재시작 후에도 유지. 접수된 주문은 취소하지 않음 |
+| SHADOW 복귀 | 긴급 중지 → `.env` `AUTO_STOP_US_MODE=SHADOW` → 재시작 | LIVE 주문·이벤트는 SHADOW에서도 실계좌 주문내역으로 계속 대조된다 (주문 행 mode 기준). 신규 LIVE 매도 없음 |
+| 완전 중지 | `.env` `AUTO_STOP_US_MODE=OFF` 또는 `ACCOUNT1_ORDER_ENABLED=false` → 재시작 | 대조는 계속. `ACCOUNT1_ORDER_ENABLED=false`는 account1 Scanner 수동 매수도 막는다 |
+| 미체결 LIVE 주문이 남음 | 키움 앱에서 직접 취소 → 다음 대조에서 장중이면 외부 취소로 NEEDS_REVIEW | 앱에 수동 취소 버튼 없음 |
+| 장 마감 후 미체결 소멸 | 자동 재주문 없음 (`POST_CLOSE_EXPIRY` 미검증 → 다음 정규장 NEEDS_REVIEW, `무효주문` 표기면 즉시 NEEDS_REVIEW) | 잔여는 키움 앱에서 직접 판단 |
+| 부분체결 | 체결분 반영, 잔여 재주문 없음 (재주문 OFF → NEEDS_REVIEW) | 잔여는 키움 앱에서 직접 판단 |
+| UNKNOWN / CANCEL_UNKNOWN | 키움 앱 주문내역에서 주문번호 확인 → 화면 `대조`(증거 해제) | 해제 후에도 NEEDS_REVIEW. 자동 재개·재전송 없음 |
+| NEEDS_REVIEW 정리 | 키움 잔고·주문내역과 화면 대조 → `해제` → 필요하면 재등록 → `RESUME` | 저널 직접 수정 금지 |
+| 앱이 뜨지 않음 | `journalctl` 확인 → 보고 → 지시에 따라 직전 배포 커밋으로 코드만 되돌림 | 저널은 그대로 |
+
+## E. 보고 형식
+
+- A: 백업 파일명, 종목별 A-3 결과(원본 상태·`cncl_qty`·정규화), 갱신 전후 표, 차단 여부 변화.
+- B: PR #17 병합 커밋, 배포 SHA, 재시작 시각, health 요약, env 허용 키 불변 여부, 포지션·저널 불변 여부, Scanner 확인, 다음 정규장 감시 시작·일일 보고 요약.
+- C: 알림 시험 결과, 최근 7일 알림 전달 상태, heartbeat 설치·판정·모니터 확인, 주문 스위치 6개 값과 권한 확대 여부, 계약별 확인 결과.
+- 남은 LIVE_BLOCKER와 다음 승인 지점.
