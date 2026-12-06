@@ -1714,11 +1714,47 @@ class Engine:
                         f"[자동손절 매도 보류] {pos['ticker']} Scanner 매수 저널을 읽을 수 없어 매도를 보내지 않습니다 — "
                         f"{reason}. 청산 이벤트는 유지되며 저널이 정상화되면 모든 안전 조건을 다시 확인해 매도합니다.")
 
+    def _needs_first_sell_recheck(self, ev, mc) -> bool:
+        """다음 정규장 최초 매도 전 손절 재확인 대상: 주문을 한 번도 보내지 않은(주문 행 0건) 최초 매도 이벤트이고,
+        트리거가 지금 정규장보다 앞선 거래일에 났다 (cutoff 이후 트리거, 또는 당일 차단돼 이월된 트리거).
+        주문 이력이 있는 이벤트(이월·재주문, 거부·불명 포함)는 대상이 아니다 — 기존 중복 방지·NEEDS_REVIEW 정책 그대로."""
+        if ev["next_order_kind"] != "ORIGINAL" or mc.session is None:
+            return False
+        if ny_date(ev["triggered_at"]) >= mc.session.day:
+            return False
+        return not self.store.orders(event_id=ev["id"])
+
+    def _recheck_hold_alert(self, ev, pos, reason):
+        now = self.now()
+        self._stat("carry_recheck_hold", reason.split(":")[0])
+        self._alert(f"event:{ev['id']}:carry_recheck_hold:{int(now // 3600)}", "WARN",
+                    f"[자동손절 매도 보류] {pos['ticker']} 다음 정규장 손절 재확인을 위한 유효 시세를 얻지 못해 매도하지 "
+                    f"않습니다 ({reason}). 유효 시세가 확인되면 손절가 {pos['stop_price']}와 다시 비교합니다 ({ev['mode']}).")
+
+    def _revert_trigger(self, ev, pos, q):
+        """재확인 시세 > 손절가: 매도하지 않고 같은 손절가로 감시를 재개한다 (store.revert_trigger, 한 트랜잭션)."""
+        text = (f"[자동손절 손절 재확인] {pos['ticker']} 다음 정규장 현재가 {q.price} > 손절가 {pos['stop_price']} — "
+                f"매도하지 않고 감시를 재개합니다 (청산 이벤트 #{ev['id']} 종료, 새 포지션 #{{new_id}}, 손절가·관리 수량 유지, "
+                f"{ev['mode']}).")
+        try:
+            new_id = self.store.revert_trigger(self.now(), owner=self.owner, event_id=ev["id"], quote_price=q.price,
+                                               quote_as_of=q.as_of,
+                                               alert=(f"event:{ev['id']}:trigger_reverted", "WARN", text))
+        except ClaimRefused as exc:
+            log.info("[자동손절] 손절 재확인 되돌림 거부: %s %s", pos["ticker"], exc)
+            self._stat("claim_refused", str(exc).split(":")[0])
+            return "blocked", str(exc)
+        self._stat("trigger_reverted", pos["ticker"])
+        return "reverted", new_id
+
     def _send(self, mc, ev, pos):
         mode, now = ev["mode"], self.now()
+        recheck = self._needs_first_sell_recheck(ev, mc)
         if not self._ticker_ok(pos):
             # 이 종목 시세가 장애·회복 확인 중이면 신규 주문을 하지 않는다 (회복 조회는 _watch 가 계속).
             self._stat("order_held_symbol", pos["ticker"])
+            if recheck:
+                self._recheck_hold_alert(ev, pos, "symbol_hold: 종목 시세 장애·회복 확인 중")
             return "blocked", "symbol_hold: 종목 시세 장애·회복 확인 중"
         if mode == "LIVE":
             reason = S.live_order_block_reason(self.settings_loader())
@@ -1777,12 +1813,23 @@ class Engine:
             # 무효 시세는 임계값 전이라도 주문에 쓰지 않는다.
             self._quote_failed(pos, rec, "order", err)
             self._health_save(mode, health)
+            if recheck:
+                self._recheck_hold_alert(ev, pos, f"quote_invalid: {err.get('category')}")
             return "blocked", f"quote_invalid: {err.get('category')}"
         self._quote_ok(pos, rec, "order", q)
         self._health_save(mode, health)
         self._stat("order_quote_ok", pos["ticker"])
         self._pstat("order_ok", pos)
         self.store.update_position(pos["id"], self.now(), last_quote_price=str(q.price), last_quote_at=q.as_of)
+        if recheck and self._needs_first_sell_recheck(self.store.event(ev["id"]), mc):
+            # 다음 정규장 최초 매도 직전: 같은 검증(_confirmed_quote)을 통과한 최신 시세를 등록 손절가와 다시 비교한다.
+            if q.price > dec(pos["stop_price"]):
+                return self._revert_trigger(ev, pos, q)
+            self._stat("carry_recheck_pass", pos["ticker"])
+            evidence_recheck = {"quote_as_of": q.as_of, "price": str(q.price), "stop": str(pos["stop_price"]),
+                                "triggered_at": ev["triggered_at"]}
+        else:
+            evidence_recheck = None
         ref, src = reference_price(q, allow_bid=(mode != "LIVE" or self.settings.verified("USA20101_BID")))
         if ref < MIN_AUTO_PRICE:
             self._review_event(ev, f"기준가 {ref} < $1 — 호가 단위 미검증으로 자동 매도하지 않습니다")
@@ -1802,6 +1849,8 @@ class Engine:
         evidence = {"shadow": [self._shadow_config(mode)]} if mode == "SHADOW" else {}
         evidence["claim"] = [{"quote_as_of": q.as_of, "ref": str(ref), "limit": str(price), "qty": qty,
                               "sellable": int(h["sellable"]), "held": int(h["qty"])}]
+        if evidence_recheck:
+            evidence["first_sell_recheck"] = [evidence_recheck]
         try:
             # 실거래 스위치·API 계약·재주문 스위치·한도는 게이트가 같은 트랜잭션에서 한 번 읽은 최신 설정으로 본다.
             order = self.store.claim_sell(
