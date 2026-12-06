@@ -312,6 +312,59 @@ class AutoStopStore:
                  position["stop_price"], session_date, now, now))
             return cur.lastrowid
 
+    def revert_trigger(self, now, *, owner, event_id, quote_price, quote_as_of, alert) -> int:
+        """주문을 한 번도 보내지 않은 청산 이벤트의 트리거를 되돌리고 같은 등록값으로 감시를 재개한다 (한 트랜잭션).
+
+        다음 정규장 최초 매도 직전 재확인에서 최신 유효 시세가 손절가를 넘을 때만 쓴다 (docs/auto_stop_sell.md
+        "다음 정규장 최초 매도 전 손절 재확인"). 포지션의 감시 종료 시각은 영구 기록(watch_ended_at)이고 일일 보고가
+        "트리거 뒤 ACTIVE 로 돌아가는 경로 없음"을 전제로 하므로, 같은 행을 ACTIVE 로 되돌리지 않는다:
+          - 이벤트 OPEN·CARRY_OVER → DONE (사유 기록), 기존 포지션 EXITING → DISABLED
+          - 같은 손절가·관리 잔여·신호·등록 기준값을 가진 새 ACTIVE 포지션을 만든다 (details.resumed_from)
+        조건(lease 소유, 이벤트 열림, 이벤트 주문 0건, 포지션 EXITING·일시중지 아님·체결 0, 이벤트·포지션 손절가 동일)
+        하나라도 어긋나면 ClaimRefused 로 아무것도 쓰지 않는다. 증권사 호출 없음."""
+        with self.tx() as db:
+            self._check_lease(db, owner, now)
+            ev = _row(db.execute("SELECT * FROM auto_stop_exit_events WHERE id=?", (event_id,)).fetchone())
+            if not ev or ev["state"] not in EVENT_OPEN_STATES:
+                raise ClaimRefused("recheck_event_state: 청산 이벤트가 열려 있지 않습니다")
+            if db.execute("SELECT 1 FROM auto_stop_orders WHERE exit_event_id=? LIMIT 1", (event_id,)).fetchone():
+                raise ClaimRefused("recheck_has_orders: 이미 주문 기록이 있는 이벤트입니다")
+            pos = _row(db.execute("SELECT * FROM auto_stop_positions WHERE id=?", (ev["position_id"],)).fetchone())
+            if (not pos or pos["state"] != "EXITING" or pos["auto_paused"] or pos["mode"] != ev["mode"]
+                    or int(pos["total_filled_qty"]) != 0 or int(pos["remaining_managed_qty"]) < 1):
+                raise ClaimRefused("recheck_position_state: 포지션 상태가 재확인 조건과 다릅니다")
+            if str(pos["stop_price"]) != str(ev["stop_price"]):
+                raise ClaimRefused("recheck_stop_mismatch: 이벤트·포지션 손절가가 다릅니다")
+            reason = (f"다음 정규장 손절 재확인: 현재가 {quote_price} > 손절가 {pos['stop_price']} — 매도하지 않고 감시 재개")
+            db.execute(f"UPDATE auto_stop_exit_events SET state='DONE', review_reason=?, updated_at=? "
+                       f"WHERE id=? AND state IN {_in(EVENT_OPEN_STATES)}", (reason, now, event_id))
+            ok = db.execute(f"UPDATE auto_stop_positions SET state='DISABLED', review_reason=?, updated_at=?, "
+                            f"{WATCH_END_SET} WHERE id=? AND state='EXITING'",
+                            (reason, now, now, "state:DISABLED", pos["id"])).rowcount
+            if ok != 1:
+                raise ClaimRefused("recheck_position_state: 포지션 상태가 바뀌었습니다")
+            details = {"resumed_from": pos["id"], "resumed_event_id": event_id, "resumed_at": now,
+                       "resume_quote": {"price": str(quote_price), "as_of": quote_as_of},
+                       "original_created_at": pos["created_at"]}
+            cur = db.execute(
+                '''INSERT INTO auto_stop_positions(mode,account_profile,market,ticker,exchange,source,
+                   source_ref,scan_result_id,signal_snapshot,stop_price,initial_managed_qty,
+                   remaining_managed_qty,broker_qty_at_register,avg_cost_at_register,state,
+                   last_quote_price,last_quote_at,created_at,updated_at,details)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,'ACTIVE',?,?,?,?,?)''',
+                (pos["mode"], pos["account_profile"], pos["market"], pos["ticker"], pos["exchange"], pos["source"],
+                 pos["source_ref"], pos["scan_result_id"], pos["signal_snapshot"], pos["stop_price"],
+                 pos["remaining_managed_qty"], pos["remaining_managed_qty"], pos["broker_qty_at_register"],
+                 pos["avg_cost_at_register"], str(quote_price), quote_as_of, now, now, json.dumps(details, default=str)))
+            new_id = cur.lastrowid
+            self._audit_db(db, now, "engine", "trigger_reverted", pos["id"],
+                           {"event_id": event_id, "new_position_id": new_id, "ticker": pos["ticker"],
+                            "mode": pos["mode"], "stop_price": pos["stop_price"], "quote_price": str(quote_price),
+                            "quote_as_of": quote_as_of, "triggered_at": ev["triggered_at"]})
+            key, severity, text = alert
+            self._enqueue_alert_db(db, now, key, severity, text.replace("{new_id}", str(new_id)))
+            return new_id
+
     def event(self, eid):
         with self.tx() as db:
             return _row(db.execute("SELECT * FROM auto_stop_exit_events WHERE id=?", (eid,)).fetchone())
