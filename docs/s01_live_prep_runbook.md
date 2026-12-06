@@ -193,15 +193,18 @@ curl -s -X POST -H "Authorization: Bearer $KEY" 127.0.0.1:8000/api/scanner-order
 
 ### C-3. 주문 권한 영향 확인 (값 읽기만)
 
-LIVE 전송에는 `KIWOOM_TRADING_ENABLED=true`와 `ACCOUNT1_ORDER_ENABLED=true`가 필요하다. 이 두 스위치는 다른 기능도 연다:
+LIVE 전송에는 `KIWOOM_TRADING_ENABLED=true`와 `ACCOUNT1_ORDER_ENABLED=true`가 필요하다. PR #21(권한 분리)이 배포된 뒤에는 Scanner 미국 수동 매수에 전용 스위치 `SCANNER_US_BUY_ENABLED=true`가 **추가로** 필요하다. 그래서 LIVE 전환이 수동 매수 권한을 자동으로 넓히지 않는다.
 
 | 스위치 | 함께 열리는 기능 (다른 조건) |
 |---|---|
-| `KIWOOM_TRADING_ENABLED` | account1 Scanner 수동 매수(`ACCOUNT1_ORDER_ENABLED`), account4 Scanner 수동 매수(`ACCOUNT4_ORDER_ENABLED`), account2 리밸런싱 실행(`ALLOCATION_EXECUTION_MODE=mock/real`) |
-| `ACCOUNT1_ORDER_ENABLED` | account1 Scanner 수동 매수 (화면 미리보기·확인 후 전송) |
+| `KIWOOM_TRADING_ENABLED` | account4 Scanner 수동 매수(`ACCOUNT4_ORDER_ENABLED`), account2 리밸런싱 실행(`ALLOCATION_EXECUTION_MODE=mock/real`), account1 Scanner 수동 매수(`ACCOUNT1_ORDER_ENABLED`와 `SCANNER_US_BUY_ENABLED`) |
+| `ACCOUNT1_ORDER_ENABLED` | PR #21 배포 후: 이것만으로는 수동 매수가 열리지 않는다 (`SCANNER_US_BUY_ENABLED`도 필요). PR #21 배포 전: account1 Scanner 수동 매수가 열린다 |
 
-- 현재 값 6개(`KIWOOM_WEB_ENABLED`, `KIWOOM_TRADING_ENABLED`, `ACCOUNT1_ORDER_ENABLED`, `ACCOUNT4_ORDER_ENABLED`, `ALLOCATION_EXECUTION_MODE`, `AUTO_STOP_US_REPLACE_ENABLED`)를 보고한다.
-- 두 스위치가 이미 true면 LIVE 전환으로 수동 주문 권한이 늘지 않는다. 하나라도 false면 LIVE 전환이 위 기능을 함께 연다는 점을 보고하고 사용자 결정을 기다린다 (임의로 켜지 않는다).
+- 현재 값 7개를 보고한다: `KIWOOM_WEB_ENABLED`, `KIWOOM_TRADING_ENABLED`, `ACCOUNT1_ORDER_ENABLED`, `ACCOUNT4_ORDER_ENABLED`, `SCANNER_US_BUY_ENABLED`, `ALLOCATION_EXECUTION_MODE`, `AUTO_STOP_US_REPLACE_ENABLED`.
+- PR #21 배포 확인 방법: 앱의 `GET /api/scanner-orders/capabilities?market=US` 응답 `reason`에 `SCANNER_US_BUY_ENABLED`가 들어 있는지 본다.
+- **LIVE 전환 전 조건**: PR #21이 배포되어 있어야 한다. `SCANNER_US_BUY_ENABLED`는 사용자가 미국 수동 매수를 쓰기로 정한 경우에만 true다. 값이 없거나 false면 LIVE를 켜도 수동 매수는 닫혀 있다.
+- PR #21 배포 전에 미국 수동 매수를 쓰고 있었다면(`ACCOUNT1_ORDER_ENABLED=true`), 배포 때 `SCANNER_US_BUY_ENABLED`를 둘지 사용자에게 묻는다. 임의로 켜지 않는다.
+- `KIWOOM_TRADING_ENABLED`가 false면 LIVE 전환이 account4·account2 실행 경로의 공통 안전장치도 함께 연다는 점을 보고하고 사용자 결정을 기다린다.
 
 ### C-4. 조회 전용 계약 확인 (미국 정규장 중, 주문 없음)
 
