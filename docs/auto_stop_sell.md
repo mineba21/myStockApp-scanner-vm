@@ -492,11 +492,20 @@ LIVE 최초·이월 매도 전(`_send`)과 재주문 목적 취소 전(`_replace
 - **내부 주문 귀속**: `(거래일, 주문번호)`로 찾는다. 저널 `order_date`(뉴욕 거래일)와 주문내역 `ord_dt`를 숫자만 남겨 비교한다. 취소 주문번호도 같은 거래일로 귀속한다.
   - 같은 주문번호라도 거래일이 다르면 별도 주문이다. 과거 내부 주문번호로 외부 미체결을 가리지 않는다.
   - 귀속된 행인데 종목이나 방향(SELL)이 다르면 귀속을 확정할 수 없으므로 막는다(`attribution_conflict`).
+- **상태·수량 공통 판정** (`trading/auto_stop/order_consistency.classify`, 2026-12-07 Codex 재리뷰 6d7b83e P1): 상태 이름만 믿지 않고 주문·체결·잔여 수량과 함께 본다. UST20001 검증 매도도 같은 함수를 쓴다. `ExecutionEvidence.normalize`(account2 공용)는 바꾸지 않는다.
+
+  | 판정 | 조건 |
+  |---|---|
+  | live | OPEN(체결 0·잔여=주문), PARTIAL(0<체결<주문·잔여=주문−체결) |
+  | closed | FILLED(체결=주문·잔여 0), CANCELLED(잔여 0·체결<주문), REJECTED(체결 0·잔여 0), MODIFIED(잔여 0) |
+  | unresolved | UNKNOWN, 잔여가 남은 MODIFIED |
+  | contradiction | 그 밖의 상태·수량 조합, 수량 해석 불가·범위 밖, 알 수 없는 상태. 예: `무효주문`·`취소완료`로 정규화됐지만 잔여 1 |
+
 - **외부 주문이 막는 경우**:
-  - 방향과 무관하게 OPEN·PARTIAL (기존 기준)
-  - 매도 또는 방향 불명이고 UNKNOWN (잔여와 무관)
-  - 매도 또는 방향 불명이고 MODIFIED인데 잔여가 있거나 잔여를 알 수 없음
-- **막지 않는 경우**: FILLED·CANCELLED·REJECTED, 잔여 0인 MODIFIED. 정정으로 새로 생긴 주문은 별도 행으로 판정한다.
+  - 방향과 무관하게 live (기존 기준)
+  - 방향과 무관하게 contradiction (`external_contradiction`, fail closed)
+  - 매도 또는 방향 불명이고 unresolved (`external_unknown`·`external_modified_remaining`)
+- **막지 않는 경우**: closed 행만. 정정으로 새로 생긴 주문은 별도 행으로 판정한다. 매수 방향의 unresolved는 초과 매도 위험이 아니라 기존 기준대로 막지 않는다.
 - **처리**:
   - 매도 전 판정에서 막히면 이벤트와 포지션을 NEEDS_REVIEW로 바꾸고 알린다(기존 경로).
   - 취소 전 판정에서 막히면 취소를 보내지 않는다.

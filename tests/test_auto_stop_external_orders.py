@@ -139,3 +139,71 @@ def test_replace_precheck_also_blocks_uncertain_external_sell(h):
     h.clock.advance(301)
     h.tick()
     assert h.broker.cancels == [] and len(h.broker.sells) == 1
+
+
+# ── 상태·수량 일관성 (Codex 재리뷰 6d7b83e P1, repro_s01.test_external_remaining 편입) ──────────
+def _normalized(label, *, side="매도", qty="1", filled="0", remaining="1", cancelled="0"):
+    from trading.kiwoom_execution_evidence import ExecutionEvidence
+    row = ExecutionEvidence.normalize(dict(ord_no="777", stk_cd="T", slby_tp_nm=side, crnc_code="USD", ord_qty=qty,
+                                           cntr_qty=filled, ord_remnq=remaining, cncl_qty=cancelled, mdfy_qty="0",
+                                           ord_uv="49.75", ord_time="00:00:00", ord_stat_nm=label), "20261123")
+    return dict(row, account="account1")
+
+
+@pytest.mark.parametrize("label,state", [("무효주문", "REJECTED"), ("취소완료", "CANCELLED")])
+@pytest.mark.parametrize("side", ["매도", "매수"])
+def test_terminal_label_with_remaining_quantity_blocks_sell(h, label, state, side):
+    """수정 전: 실제 normalize 가 잔여 1 행을 REJECTED·CANCELLED 로 바꾸자 일반 손절이 10주를 전송했다."""
+    ext = _normalized(label, side=side)
+    assert (ext["state"], ext["remaining_quantity"]) == (state, 1)
+    pid = h.add()
+    h.broker.external = [ext]
+    trigger(h)
+    assert h.broker.sells == [] and h.event(pid)["state"] == "NEEDS_REVIEW"
+    assert any("external_contradiction" in a["text"] for a in h.store.recent_alerts(50))   # 모순 사유 알림
+
+
+@pytest.mark.parametrize("raw", [
+    dict(label="무효주문", remaining="0"),                          # 정상 거부
+    dict(label="취소완료", remaining="0", cancelled="1"),           # 정상 취소
+    dict(label="무효주문", remaining="0", cancelled="1"),           # 모의계좌 취소 표기 (cncl_qty 전량)
+    dict(label="체결완료", filled="1", remaining="0"),              # 정상 체결
+])
+def test_consistent_terminal_rows_still_allow_sell(h, raw):
+    label = raw.pop("label")
+    ext = _normalized(label, **raw)
+    pid = h.add()
+    h.broker.external = [ext]
+    trigger(h)
+    assert len(h.broker.sells) == 1 and h.event(pid)["state"] == "OPEN"
+
+
+@pytest.mark.parametrize("ext", [
+    row("795", "FILLED", filled=4, remaining=0),           # 전량 체결 표기인데 체결 4/5
+    row("796", "OPEN", filled=2, remaining=3),             # OPEN 인데 체결 있음
+    row("797", "PARTIAL", filled=2, remaining=1),          # 체결+잔여 ≠ 주문
+    row("798", "CANCELLED", filled=5, remaining=0),        # 전량 체결 후 취소 표기
+    row("799", "FILLED", side="BUY", filled=5, remaining=2),
+    {**row("800", "CANCELLED", remaining=0), "quantity": None},
+    {**row("801", "REJECTED", remaining=0), "filled_quantity": "x"},
+    row("802", "WHATEVER", remaining=0),
+])
+def test_contradicting_or_unparsable_rows_fail_closed(h, ext):
+    pid = h.add()
+    h.broker.external = [ext]
+    trigger(h)
+    assert blocked(h, pid)
+
+
+def test_classify_unit():
+    from trading.auto_stop.order_consistency import CLOSED, CONTRADICTION, LIVE, UNRESOLVED, classify
+    r = lambda state, qty=1, filled=0, rem=0: {"state": state, "quantity": qty, "filled_quantity": filled,
+                                                "remaining_quantity": rem}
+    assert classify(r("OPEN", rem=1))[0] == LIVE and classify(r("PARTIAL", 3, 1, 2))[0] == LIVE
+    assert classify(r("FILLED", filled=1))[0] == CLOSED and classify(r("CANCELLED"))[0] == CLOSED
+    assert classify(r("REJECTED"))[0] == CLOSED and classify(r("MODIFIED"))[0] == CLOSED
+    assert classify(r("MODIFIED", rem=1))[0] == UNRESOLVED and classify(r("UNKNOWN"))[0] == UNRESOLVED
+    for bad in (r("REJECTED", rem=1), r("CANCELLED", rem=1), r("FILLED"), r("OPEN"), r("CANCELLED", filled=1),
+                r("PARTIAL", 2, 0, 2), r("OPEN", 0, 0, 0), r("FILLED", 1, 2, 0), r("OPEN", 1, 0, -1),
+                {**r("FILLED", filled=1), "quantity": True}, {**r("FILLED", filled=1), "quantity": "1.0"}):
+        assert classify(bad)[0] == CONTRADICTION, bad

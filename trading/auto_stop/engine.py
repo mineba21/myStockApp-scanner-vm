@@ -28,6 +28,7 @@ from decimal import Decimal
 from trading.auto_stop import quote_health as QH
 from trading.auto_stop import settings as S
 from trading.auto_stop.brokers import BalanceUnavailable
+from trading.auto_stop import order_consistency as OC
 from trading.auto_stop.quotes import (MIN_AUTO_PRICE, consistent, is_jump,
                                       limit_price, reference_price, validate_detail)
 from trading.auto_stop.store import (UNRESOLVED, ClaimRefused, LeaseLost, ScannerJournalUnreadable, dec, stops_match,
@@ -1758,11 +1759,12 @@ class Engine:
         """신규 매도·재주문 취소를 막는 같은 종목 주문 (Codex 통합 리뷰 LIVE_BLOCKER 2026-12-07).
 
         내부 주문 귀속은 (거래일, 주문번호)로 찾고 종목·방향(SELL)까지 일치해야 한다. 같은 번호라도 거래일이 다르면 별도
-        주문이다. 귀속 행인데 종목·방향이 다르면 확정할 수 없으므로 막는다. 외부 행은 다음이면 막는다:
-          - 방향과 무관하게 OPEN·PARTIAL (기존 기준)
-          - 매도(또는 방향 불명)이고 UNKNOWN (잔여와 무관, 상태를 확정할 수 없음)
-          - 매도(또는 방향 불명)이고 MODIFIED 인데 잔여가 있거나 잔여를 알 수 없음
-        FILLED·CANCELLED·REJECTED, 잔여 0 MODIFIED 는 실제로 종료된 주문이라 막지 않는다."""
+        주문이다. 귀속 행인데 종목·방향이 다르면 확정할 수 없으므로 막는다. 외부 행은 상태·수량 공통 판정
+        (order_consistency.classify, UST20001 검증 매도와 같은 규칙)으로 다음이면 막는다:
+          - 방향과 무관하게 살아 있는 주문(OPEN·PARTIAL, 수량 일치)
+          - 방향과 무관하게 상태·수량 모순 또는 수량 해석 불가 (예: 무효주문·취소완료인데 잔여 1) — fail closed
+          - 매도(또는 방향 불명)이고 UNKNOWN, 또는 잔여가 남은 MODIFIED
+        상태와 수량이 함께 종결을 보이는 행(FILLED 전량, 잔여 0 CANCELLED·REJECTED·MODIFIED)만 막지 않는다."""
         ticker = str(pos["ticker"]).upper()
         ours = {}
         for o in self.store.orders(mode="LIVE"):
@@ -1780,17 +1782,14 @@ class Engine:
                         or side != "SELL":
                     blockers.append({**r, "block": "attribution_conflict"})
                 continue
-            state = r.get("state")
-            try:
-                remaining = int(r.get("remaining_quantity"))
-            except (TypeError, ValueError):
-                remaining = None
-            if state in ("OPEN", "PARTIAL"):
+            kind, why = OC.classify(r)
+            if kind == OC.LIVE:
                 blockers.append({**r, "block": "external_live"})
-            elif side != "BUY" and state == "UNKNOWN":
-                blockers.append({**r, "block": "external_unknown"})
-            elif side != "BUY" and state == "MODIFIED" and (remaining is None or remaining > 0):
-                blockers.append({**r, "block": "external_modified_remaining"})
+            elif kind == OC.CONTRADICTION:
+                blockers.append({**r, "block": "external_contradiction", "why": why})
+            elif kind == OC.UNRESOLVED and side != "BUY":
+                blockers.append({**r, "block": "external_unknown" if str(r.get("state")).upper() == "UNKNOWN"
+                                 else "external_modified_remaining"})
         return blockers
 
     def _send(self, mc, ev, pos):
@@ -1853,7 +1852,8 @@ class Engine:
                 return "blocked", "orders_unavailable: 주문내역 확인 실패"
             if external:
                 kinds = ", ".join(sorted({r["block"] for r in external}))
-                self._review_event(ev, f"같은 종목의 외부 미체결·상태 불명 주문 {len(external)}건이 있습니다 ({kinds})")
+                self._review_event(ev, f"같은 종목의 외부 미체결·상태 불명·상태 수량 모순 주문 {len(external)}건이 있습니다 "
+                                       f"({kinds}) — 매도하지 않습니다")
                 return "review", "external_orders"
         qty = min(pos["remaining_managed_qty"], h["sellable"])
         if qty <= 0:
@@ -2075,7 +2075,8 @@ class Engine:
                 self._api_error("orders", f"주문내역 {pos['ticker']}", exc)
                 return "orders_unavailable: 주문내역 확인 실패", None
             if external:
-                return f"external_orders: 같은 종목 외부 미체결 {len(external)}건", None
+                kinds = ", ".join(sorted({r["block"] for r in external}))
+                return f"external_orders: 같은 종목 외부 미체결·불명·모순 {len(external)}건 ({kinds})", None
         holdings = self._balance_sync(force=True)
         if holdings is None:
             return "balance_unavailable: 잔고 확인 실패", None
