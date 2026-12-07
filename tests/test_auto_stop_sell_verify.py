@@ -1095,9 +1095,9 @@ def test_codex_r2_concurrent_reconcile_reports_actual_journal_state(env):
         return orig()
     env.broker.holdings = holdings
     out = env.reconcile()
-    # 다른 대조가 먼저 REVIEW 로 바꿨다. 이 호출은 잔고 확인 뒤 재조회에서 변화를 보고 VERIFIED 를 보류했고(의도 판정),
+    # 다른 대조가 먼저 REVIEW 로 바꿨다. 이 호출은 잔고 확인 뒤 재조회에서 원주문 상태 변화를 보고 REVIEW 를 의도했고,
     # 그 전이도 저널 상태가 바뀌어 기록되지 않았다.
-    assert out["verdict"] == "concurrent_change" and out["intended"] in ("verified", "balance_unattributable")
+    assert out["verdict"] == "concurrent_change" and out["intended"] in ("verified", "review")
     assert out["attempt"]["state"] == "REVIEW" and env.lock()["state"] == "REVIEW"
     last = env.journal.attempt(a["id"])["details"]["reconcile"][-1]
     assert last["verdict"] == "concurrent_change"            # 증거도 확정 상태와 일치
@@ -1340,3 +1340,98 @@ def test_codex_r3_unknown_send_never_resent(env):
     with pytest.raises(V.VerifyRefused):
         env.execute()
     assert env.reconcile()["verdict"] == "manual_review" and env.lock()["state"] == "UNKNOWN"
+
+
+# ── Codex 코드 리뷰 1회차(1f0f463) 지적 반영 ──────────────────────────────────────────────
+def test_codex_cr1_prior_attempt_filled_in_other_lookup_blocks_retry(env):
+    """이전 시도: 주문내역 CANCELLED 0주, 당일 주문 조회 FILLED 1주. 취소 행으로 체결 행을 가리고 재매도하면 안 된다."""
+    a = _cancelled_attempt(env)
+    env.broker.external = [dict(env.broker.rows[a["order_number"]], state="FILLED", filled_quantity=1,
+                                remaining_quantity=0)]
+    with pytest.raises(V.VerifyRefused):
+        env.execute()
+    no_send(env, 1)
+
+
+def _reread_changes(env, mutate):
+    a = env.execute()
+    env.broker.fill(a["order_number"], 1)
+    orig = env.broker.holdings
+
+    def holdings():
+        res = orig()
+        mutate(env.broker.rows[a["order_number"]])
+        return res
+    env.broker.holdings = holdings
+    return a, env.reconcile()
+
+
+@pytest.mark.parametrize("change", [
+    {"state": "OPEN", "filled_quantity": 0, "remaining_quantity": 1},   # 재조회에서 원주문 OPEN
+    {"price": "49.70"},                                                 # 재조회에서 신원(가격) 변화
+    {"account": "account2"},
+    {"ordered_at": 0.0},
+])
+def test_codex_cr1_reread_own_order_change_is_review(env, change):
+    a, out = _reread_changes(env, lambda r: r.update(change))
+    assert out["verdict"] == "review" and out["attempt"]["state"] == "REVIEW" and env.lock()["state"] == "REVIEW"
+
+
+def test_codex_cr1_reread_own_order_disappears_is_review(env):
+    a = env.execute()
+    env.broker.fill(a["order_number"], 1)
+    orig = env.broker.holdings
+
+    def holdings():
+        res = orig()
+        env.broker.history["20261123"].clear()
+        return res
+    env.broker.holdings = holdings
+    out = env.reconcile()
+    assert out["verdict"] == "review" and env.lock()["state"] == "REVIEW"
+
+
+def test_codex_cr1_attempt_history_changed_after_preflight_refused(env, monkeypatch):
+    """A 의 사전 점검 직후 B 가 별도 승인으로 전송·취소 확정되면, A 는 B 를 브로커와 대조한 적이 없으므로 최종 선점에서 거부."""
+    plan_a, approval_a = env.approve()
+    plan_b, approval_b = env.approve()
+    real, state = V.preflight, {"done": False}
+
+    def preflight(**kw):
+        plan = real(**kw)
+        if not state["done"]:                                # A 의 사전 점검이 끝난 직후 B 실행
+            state["done"] = True
+            b = env.execute(price=plan_b["limit_price"], approval=approval_b)
+            env.broker.rows[b["order_number"]].update(state="CANCELLED", remaining_quantity=0)
+            assert env.reconcile()["attempt"]["state"] == "CANCELLED"
+        return plan
+    monkeypatch.setattr(V, "preflight", preflight)
+    with pytest.raises(V.VerifyRefused, match="시도 이력이 바뀌었습니다"):
+        env.execute(price=plan_a["limit_price"], approval=approval_a)
+    no_send(env, 1)
+
+
+def test_codex_cr1_reconcile_crossing_ny_midnight_not_verified(env):
+    a = env.execute()
+    env.broker.fill(a["order_number"], 1)
+    orig = env.broker.holdings
+
+    def holdings():
+        env.clock.set(ts(2026, 11, 24, 0, 0, 1))             # 대조 중 뉴욕 자정 경과
+        return orig()
+    env.broker.holdings = holdings
+    out = env.reconcile()
+    assert out["verdict"] == "verify_window_passed" and out["attempt"]["state"] == "FILLED"
+
+
+def test_codex_cr1_reconcile_crossing_kst_midnight_needs_rerun(env):
+    a = env.execute()
+    env.broker.fill(a["order_number"], 1)
+    orig = env.broker.holdings
+
+    def holdings():
+        env.clock.set(ts(2026, 11, 23, 10, 0, 1))            # 대조 중 KST 자정 경과 → 조회 기간에 KST 날짜 추가 필요
+        return orig()
+    env.broker.holdings = holdings
+    out = env.reconcile()
+    assert out["verdict"] == "balance_unattributable" and out["attempt"]["state"] == "FILLED"
