@@ -408,15 +408,20 @@ class LiveStopSellBroker:
             out[ticker] = {"qty": held, "sellable": sellable, "avg_cost": avg}
         return out
 
-    def day_orders(self, ticker) -> list:
-        return self._auth_read("orders", lambda: self._day_orders_once(ticker), f"orders:{ticker}")
+    def day_orders(self, ticker, sink=None) -> list:
+        """당일·전일 주문내역의 같은 종목 행. sink(list)를 주면 날짜별 성공 결과를 받는 즉시 덧붙인다 — 뒤 날짜 조회가
+        실패해도 호출자가 이미 받은 행을 볼 수 있다 (UST20001 검증 대조, 2026-12-08 Codex 코드 리뷰). 반환값은 기존과 같다."""
+        return self._auth_read("orders", lambda: self._day_orders_once(ticker, sink), f"orders:{ticker}")
 
-    def _day_orders_once(self, ticker) -> list:
+    def _day_orders_once(self, ticker, sink=None) -> list:
         now = datetime.fromtimestamp(self.clock(), KST)
         rows = []
         for offset in (0, 1):
             day = (now - timedelta(days=offset)).strftime("%Y%m%d")
-            rows += [r for r in self.evidence.history(day) if r["ticker"] == ticker]
+            got = [r for r in self.evidence.history(day) if r["ticker"] == ticker]
+            if sink is not None:
+                sink.extend(got)
+            rows += got
         return rows
 
     def order_history(self, day) -> list:

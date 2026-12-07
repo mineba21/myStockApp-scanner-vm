@@ -1546,3 +1546,50 @@ def test_codex_cr3_unparseable_price_never_matches():
     assert V._own_signature({**base, "price": "49.75"}) == V._own_signature({**base, "price": "49.750"})
     assert V._own_signature({**base, "price": "x"}) != V._own_signature({**base, "price": "49.75"})
     assert V._own_signature({**base, "price": "NaN"}) != V._own_signature({**base, "price": "49.75"})
+
+
+# ── Codex 코드 리뷰 4회차(37fd317) 지적 반영 ──────────────────────────────────────────────
+def test_codex_cr4_day_orders_partial_open_row_relocks_filled_attempt(env):
+    """실어댑터 day_orders: 당일 조회가 OPEN 을 돌려준 뒤 전일 조회가 실패. 이미 받은 OPEN 행으로 FILLED 시도를 다시 잠근다."""
+    a = _filled_with_balance_mismatch(env)
+    open_row = dict(env.broker.rows[a["order_number"]], state="OPEN", filled_quantity=0, remaining_quantity=1)
+    kst_today = datetime.fromtimestamp(env.clock(), KST).strftime("%Y%m%d")
+
+    def history(day):
+        if day == kst_today:
+            return [open_row]
+        raise KiwoomError("timeout")
+    adapter = SimpleNamespace(clock=env.clock, evidence=SimpleNamespace(history=history))
+    env.broker.day_orders = lambda ticker, sink=None: LiveStopSellBroker._day_orders_once(adapter, ticker, sink)
+    out = env.reconcile()
+    assert out["verdict"] == "review" and out["attempt"]["state"] == "REVIEW" and env.lock()["state"] == "REVIEW"
+
+
+def test_codex_cr4_live_day_orders_sink_keeps_rows_before_failure():
+    got, calls = [], []
+
+    def history(day):
+        calls.append(day)
+        if len(calls) == 2:
+            raise KiwoomError("timeout")
+        return [{"ticker": "T", "order_number": "1"}, {"ticker": "X", "order_number": "2"}]
+    adapter = SimpleNamespace(clock=lambda: ts(2026, 11, 23, 9, 45), evidence=SimpleNamespace(history=history))
+    with pytest.raises(KiwoomError):
+        LiveStopSellBroker._day_orders_once(adapter, "T", got)
+    assert got == [{"ticker": "T", "order_number": "1"}]
+
+
+def test_codex_cr4_filled_reconcile_compares_stored_fill_evidence(env):
+    """첫 대조에서 FILLED(잔고 미반영) 저장 → 다음 대조 전에 잔고 정상화, 브로커 행 접수 시각만 60초 변경 → VERIFIED 금지."""
+    a = _filled_with_balance_mismatch(env)
+    env.broker.holding["T"]["qty"] -= 1
+    env.broker.rows[a["order_number"]]["ordered_at"] += 60
+    out = env.reconcile()
+    assert out["verdict"] == "review" and out["attempt"]["state"] == "REVIEW" and env.lock()["state"] == "REVIEW"
+
+
+def test_codex_cr4_filled_reconcile_same_evidence_verifies(env):
+    a = _filled_with_balance_mismatch(env)
+    env.broker.holding["T"]["qty"] -= 1                         # 잔고 반영
+    out = env.reconcile()
+    assert out["verdict"] == "verified" and out["attempt"]["state"] == "VERIFIED" and env.lock() is None

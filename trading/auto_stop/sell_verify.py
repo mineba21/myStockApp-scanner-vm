@@ -37,6 +37,7 @@ from contextlib import contextmanager
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
+import inspect
 from datetime import datetime
 
 from trading.auto_stop import order_consistency as OC
@@ -854,10 +855,18 @@ def _judge_rows(broker, a, pre, us_day, report, now):
         partial = {} if partial is None else partial
         for d in days:
             partial[d] = broker.order_history(d)
-        partial["day_orders"] = broker.day_orders(ticker)
-        return {d: partial[d] for d in days}, partial["day_orders"]
+        sink = partial.setdefault("day_orders:partial", [])
+        if "sink" in inspect.signature(broker.day_orders).parameters:
+            recent = broker.day_orders(ticker, sink=sink)       # 날짜별 결과를 받는 즉시 sink 에 남긴다
+        else:
+            recent = broker.day_orders(ticker)                  # sink 미지원 조회기 (모의)
+        partial["day_orders"] = recent
+        return {d: partial[d] for d in days}, recent
 
     key, new = None, (lambda r: tuple(_order_key(r)) not in pre)          # noqa: E731
+    # 이미 FILLED 인 시도: 저널에 저장한 체결 근거 행이 기준이다. 새 관측은 그 서명(접수 시각 포함)과 같아야 한다.
+    stored = {_own_signature(f["row"]) for f in (a.get("details") or {}).get("fill", []) if f.get("row")}
+    anchor = next(iter(stored)) if len(stored) == 1 else None
     partial = {}
     try:
         number = normalize_order_number(a["order_number"])
@@ -870,7 +879,8 @@ def _judge_rows(broker, a, pre, us_day, report, now):
             # REVIEW 로 다시 잠근다. SUBMITTED 는 잠금이 유지되므로 상태를 바꾸지 않는다.
             bad = [r for rows in partial.values() for r in rows if r.get("order_number") == number and (
                 (tuple(_order_key(r)) != key and new(r)) or (tuple(_order_key(r)) == key and (
-                    _identity_problem(r, a) or OC.classify(r)[0] != OC.CLOSED or str(r.get("state")) != "FILLED")))]
+                    _identity_problem(r, a) or OC.classify(r)[0] != OC.CLOSED or str(r.get("state")) != "FILLED"
+                    or anchor is None or _own_signature(r) != anchor)))]
             if bad:
                 return review("FILLED 기록 뒤 조회(일부)에서 전량 체결과 충돌하는 관측이 있습니다", bad)
         return None, "unmatched", None
@@ -910,6 +920,9 @@ def _judge_rows(broker, a, pre, us_day, report, now):
     if found:
         return review(*found)
     row = primary[0]
+    if a["state"] == "FILLED" and (anchor is None or _own_signature(row) != anchor):
+        return review("FILLED 로 기록한 체결 근거 행과 지금 관측(상태·수량·가격·계좌·접수 시각)이 다릅니다",
+                      [row] + [f.get("row") for f in (a.get("details") or {}).get("fill", [])])
     kind, why = OC.classify(row)
     state = str(row.get("state"))
     if kind in (OC.CONTRADICTION, OC.UNRESOLVED):
