@@ -485,6 +485,24 @@ RECOVERING ──(오류)──> FAULT          RECOVERING ──(같은·더 �
 - 재주문 스위치·재주문 한도 (ORIGINAL, CARRY_OVER): 재주문이 아니다. 재주문 카운터를 올리지 않는 기존 정책(주문 종류와 카운터 표)과 같다.
 - 이월 정책 (CARRY_OVER 외): 이월 주문에만 해당한다. `_rollover` 가 이월 시 확인하는 조건(이월 횟수, LIVE `POST_CLOSE_EXPIRY`)을 선점 때 다시 확인한다. 이월 주문의 적용 조건: 직전 정규장에 이벤트의 모든 주문이 종료·체결 확정되어 CARRY_OVER 대기였고, 다음 정규장에 이월 횟수가 한도 이내이며, 이전 주문 이력이 있을 것 (없으면 ORIGINAL).
 
+### 외부 주문 판정 (2026-12-07 Codex 통합 리뷰 LIVE_BLOCKER 반영)
+
+LIVE 최초·이월 매도 전(`_send`)과 재주문 목적 취소 전(`_replace_precheck`)에 같은 함수 `Engine._external_blockers`로 같은 종목의 당일·전일 주문내역을 판정한다.
+
+- **내부 주문 귀속**: `(거래일, 주문번호)`로 찾는다. 저널 `order_date`(뉴욕 거래일)와 주문내역 `ord_dt`를 숫자만 남겨 비교한다. 취소 주문번호도 같은 거래일로 귀속한다.
+  - 같은 주문번호라도 거래일이 다르면 별도 주문이다. 과거 내부 주문번호로 외부 미체결을 가리지 않는다.
+  - 귀속된 행인데 종목이나 방향(SELL)이 다르면 귀속을 확정할 수 없으므로 막는다(`attribution_conflict`).
+- **외부 주문이 막는 경우**:
+  - 방향과 무관하게 OPEN·PARTIAL (기존 기준)
+  - 매도 또는 방향 불명이고 UNKNOWN (잔여와 무관)
+  - 매도 또는 방향 불명이고 MODIFIED인데 잔여가 있거나 잔여를 알 수 없음
+- **막지 않는 경우**: FILLED·CANCELLED·REJECTED, 잔여 0인 MODIFIED. 정정으로 새로 생긴 주문은 별도 행으로 판정한다.
+- **처리**:
+  - 매도 전 판정에서 막히면 이벤트와 포지션을 NEEDS_REVIEW로 바꾸고 알린다(기존 경로).
+  - 취소 전 판정에서 막히면 취소를 보내지 않는다.
+  - 주문내역 조회에 실패하면 이번 tick은 보류한다(fail closed, API 오류 집계·연속 오류 알림).
+- 테스트: `tests/test_auto_stop_external_orders.py`
+
 ### Scanner 미확정 매수 확인
 
 - Scanner 매수의 미확정 정의(`trading/scanner_buy_orders.py`, `store.SCANNER_IN_FLIGHT_SQL`): SENDING, UNKNOWN, 그리고 SUBMITTED 이면서 브로커 최종 상태(FILLED·CANCELLED·REJECTED)가 확인되지 않은 주문(미체결 OPEN·부분체결 PARTIAL·미조회 포함). PREPARED(미전송)·BLOCKED·REJECTED·ABANDONED·RESOLVED_MANUAL 은 증권사에 살아 있는 주문이 아니다.
