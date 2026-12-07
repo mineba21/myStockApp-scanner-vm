@@ -11,6 +11,7 @@
   1) python -m scripts.auto_stop_ust20001_verify preflight --ticker XYZ
        증권사 조회 전용 점검(주문 없음) 후 지정가와 **일회용** 승인 문자열(SELL:XYZ:1@P:account1:J<저널>:N<번호>)을 발급한다.
        발급한 승인은 운영 저널(verify:issued:<번호>)에 기록한다.
+       전송 허용 시각: KST 날짜 = 미국 거래일인 구간(정규장 시작 ~ KST 자정 2분 전)만. 그 밖에는 거부한다.
   2) 사용자가 종목·수량(1)·가격·계좌를 확인하고 승인 문자열을 그대로 돌려준다.
   3) python -m scripts.auto_stop_ust20001_verify execute --ticker XYZ --price P --confirm "<승인 문자열>"
        사전 점검을 다시 하고, 운영 저널 선점 트랜잭션에서 모든 안전 조건을 재확인한 뒤 ust20001 을 정확히 한 번 보낸다.
