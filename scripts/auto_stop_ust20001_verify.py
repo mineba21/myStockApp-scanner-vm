@@ -9,13 +9,15 @@
        최초 1회. 검증 식별자와 증거 디렉터리(0700)를 만든다. 기존 식별자·검증 기록·증거 파일이 있으면 거부한다.
        주문·조회 없음. 실행(execute)과 분리된 단계다.
   1) python -m scripts.auto_stop_ust20001_verify preflight --ticker XYZ
-       읽기 전용 점검 후 지정가와 **일회용** 승인 문자열(SELL:XYZ:1@P:account1:J<저널>:N<번호>)을 발급한다.
+       증권사 조회 전용 점검(주문 없음) 후 지정가와 **일회용** 승인 문자열(SELL:XYZ:1@P:account1:J<저널>:N<번호>)을 발급한다.
+       발급한 승인은 운영 저널(verify:issued:<번호>)에 기록한다.
   2) 사용자가 종목·수량(1)·가격·계좌를 확인하고 승인 문자열을 그대로 돌려준다.
   3) python -m scripts.auto_stop_ust20001_verify execute --ticker XYZ --price P --confirm "<승인 문자열>"
        사전 점검을 다시 하고, 운영 저널 선점 트랜잭션에서 모든 안전 조건을 재확인한 뒤 ust20001 을 정확히 한 번 보낸다.
        재시도하지 않는다. 같은 승인 문자열은 결과와 무관하게 다시 쓸 수 없다.
   4) python -m scripts.auto_stop_ust20001_verify reconcile [--attempt N]
        주문내역·잔고로 접수·체결·잔고 변화를 대조하고 증거 JSON 을 저장한다 (반복 실행 가능, 주문·취소 없음).
+       운영 저널에 시도 상태 전이·대조 증거를 기록한다.
   5) python -m scripts.auto_stop_ust20001_verify status
 
 검증 플래그(AUTO_STOP_US_VERIFIED_CONTRACTS)는 이 스크립트가 바꾸지 않는다.

@@ -37,6 +37,9 @@ from contextlib import contextmanager
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
+from datetime import datetime
+
+from trading.auto_stop import order_consistency as OC
 from trading.auto_stop.buy_guard import AutoStopJournalUnreadable, auto_stop_buy_block_db
 from trading.auto_stop.quotes import (MIN_AUTO_PRICE, Quote, QuoteUnavailable, consistent, limit_price,
                                       reference_price, validate_detail)
@@ -45,6 +48,7 @@ from trading.auto_stop.store import (EVENT_OPEN_STATES, POSITION_LIVE_STATES, UN
                                      ScannerJournalUnreadable, _in)
 from trading.auto_stop.us_calendar import market_clock, ny_date
 from trading.auto_stop.verify_lock import VERIFY_LOCK_KEY, VerifyLockUnreadable, verify_lock_db
+from trading.kiwoom_execution_evidence import KST
 from trading.kiwoom_execution_evidence import order_number as normalize_order_number
 from trading.kiwoom_orders import OrderRejected, OrderUnknown
 from trading.kiwoom_readonly import KiwoomError
@@ -55,7 +59,7 @@ VERIFY_QTY = 1
 EXCLUDED_TICKERS = frozenset({"CINF", "EVRG"})       # 사용자 지정: 관리 중 종목은 검증 대상에서 제외
 PRICE_TOLERANCE_PCT = Decimal("1")                    # 승인 가격과 전송 직전 계산 지정가의 허용 차이
 MAX_ATTEMPTS = 3
-SNAPSHOT_MAX_AGE_SEC = 30                             # 사전 점검(잔고·주문내역·시세) → 실행 선점까지 허용 시간
+SNAPSHOT_MAX_AGE_SEC = 30                             # 잔고·주문내역의 가장 오래된 관측 시각 → 최종 확인 시각 허용 차이
 APPROVAL_MAX_AGE_SEC = 3600                           # preflight 발급 승인의 유효 시간 (같은 정규장 세션 안)
 SEND_WINDOW = (-1, 120)                               # 대조: 주문내역 시각 - sent_at 허용 범위 (초)
 # 증권사에 살아 있는 주문이 없음이 확정된 종료 상태: 이것만 있을 때 새 승인으로 다시 시도할 수 있다.
@@ -434,8 +438,26 @@ def _order_key(row) -> list:
     return ["".join(ch for ch in str(row.get("order_date") or "") if ch.isdigit()), str(row.get("order_number") or "")]
 
 
+def _kst_day(t) -> str:
+    return datetime.fromtimestamp(t, KST).strftime("%Y%m%d")
+
+
+def _history_days(t) -> list:
+    """조회할 주문내역 날짜: 미국 거래일(ord_dt 계약 가정)과, 다르면 KST 날짜도 (계약이 다를 때 충돌을 드러내기 위함)."""
+    us, kst = _us_day(t), _kst_day(t)
+    return [us] if us == kst else [us, kst]
+
+
+def _normalized_shift(t, us_day) -> float:
+    """ExecutionEvidence.normalize 의 ordered_at = ord_dt(미국 거래일) + ord_time(KST). 전송 시각 t 의 주문이 가질 정규화 시각과
+    t 의 차이 (KST 자정 이후 접수면 -86400, 아니면 0). 정확히 이 차이만 보정한다 (임의의 하루 차이 허용 금지)."""
+    hhmmss = datetime.fromtimestamp(t, KST).strftime("%H:%M:%S")
+    expected = datetime.strptime(us_day + " " + hhmmss, "%Y%m%d %H:%M:%S").replace(tzinfo=KST).timestamp()
+    return expected - int(t)
+
+
 def preflight(*, broker, journal: VerifyJournal, settings, ticker, now) -> dict:
-    """읽기 전용 점검. 통과하면 전송 계획(dict), 아니면 VerifyRefused. 주문·저널 쓰기 없음."""
+    """증권사 조회 전용 점검. 통과하면 전송 계획(dict), 아니면 VerifyRefused. 주문·저널 쓰기 없음 (승인 발급은 journal.issue)."""
     ticker = _ticker(ticker)
     attempts = journal.gate(ticker)
 
@@ -443,8 +465,12 @@ def preflight(*, broker, journal: VerifyJournal, settings, ticker, now) -> dict:
     if not mc.before_cutoff:
         raise VerifyRefused("정규장 개장 중(마감 cutoff 이전)이 아닙니다.")
 
+    # 관측 시각: 조회마다 요청 시작 시각을 기록한다 (응답 데이터는 그 시각보다 오래되지 않았다고 확정할 수 없으므로
+    # 가장 이른 값으로 본다). 신선도는 전체 완료 시각이 아니라 가장 오래된 필수 관측 시각으로 판단한다.
+    observed = {}
     # 잔고: 완전한 조회에서 정확히 한 행, 보유·매도가능 1주 이상 (불완전하면 0주로 추정하지 않는다)
     try:
+        observed["holdings"] = now()
         holdings = broker.holdings()
     except Exception as exc:
         raise VerifyRefused(f"잔고 조회 실패: {exc}") from exc
@@ -459,16 +485,24 @@ def preflight(*, broker, journal: VerifyJournal, settings, ticker, now) -> dict:
 
     # 주문내역: 당일·전일(day_orders)과 미국 거래일 전체 내역. 미체결·불명 주문, 같은 종목 매도 이력이 있으면 거부한다
     # (검증 주문의 체결·잔고 변화를 다른 매도와 구분할 수 없음). 사전 점검 시점에 있던 주문번호는 대조에서 제외한다.
+    days = _history_days(now())
     try:
+        observed["day_orders"] = now()
         recent = broker.day_orders(ticker)
-        day_rows = [r for r in broker.order_history(_us_day(now())) if r["ticker"] == ticker]
+        day_rows = []
+        for d in days:
+            observed[f"order_history:{d}"] = now()
+            day_rows += [r for r in broker.order_history(d) if r.get("ticker") == ticker]
     except Exception as exc:
         raise VerifyRefused(f"주문내역 조회 실패: {exc}") from exc
     rows = recent + day_rows
-    open_rows = [r for r in rows if r["state"] in ("OPEN", "PARTIAL", "UNKNOWN", "MODIFIED")]
+    # 상태·수량 공통 판정 (자동손절 외부 주문 판정과 같은 규칙): 종결(closed)이 아닌 행은 방향과 무관하게 거부한다.
+    # 무효주문·취소완료라도 잔여가 남은 모순 행, 해석 불가 행도 여기서 거부된다 (fail closed).
+    open_rows = [(r, OC.classify(r)) for r in rows]
+    open_rows = [(r, c) for r, c in open_rows if c[0] != OC.CLOSED]
     if open_rows:
-        raise VerifyRefused(f"{ticker}: 미체결·상태 불명 주문이 있습니다 "
-                            f"({', '.join(str(r['order_number']) for r in open_rows)}).")
+        raise VerifyRefused(f"{ticker}: 미체결·상태 불명·상태 수량 모순 주문이 있습니다 ("
+                            + ", ".join(f"{r.get('order_number')} {c[0]}: {c[1]}" for r, c in open_rows) + ").")
     # 이전 검증 시도의 주문 중 체결 0주로 취소·거부가 확정된 행만 예외 (잔고에 영향 없음, 대조에서는 제외 대상으로 기록).
     own_closed = set()
     for a in attempts:
@@ -479,7 +513,7 @@ def preflight(*, broker, journal: VerifyJournal, settings, ticker, now) -> dict:
                 pass
     sells = [r for r in rows if r.get("side") != "BUY" and not (
         r.get("order_number") in own_closed and r.get("state") in ("CANCELLED", "REJECTED")
-        and _quantities(r) == (0, 0))]
+        and (OC.quantities(r) or (0, -1, -1))[1] == 0)]
     if sells:
         raise VerifyRefused(f"{ticker}: 당일·전일 같은 종목 매도(또는 방향 불명) 주문 이력이 있어 검증 주문의 체결·잔고를 "
                             f"구분할 수 없습니다 ({', '.join(str(r['order_number']) for r in sells)}).")
@@ -510,7 +544,8 @@ def preflight(*, broker, journal: VerifyJournal, settings, ticker, now) -> dict:
         "limit_price": str(price), "ref_price": str(ref), "ref_source": src, "slip_bps": settings.slip_bps,
         "quote_price": str(q2.price), "quote_as_of": q2.as_of, "quote_source": q2.source,
         "held": held, "sellable": sellable, "checked_at": now(), "session_day": mc.session.day.isoformat(),
-        "us_day": _us_day(now()), "preexisting_orders": [list(k) for k in preexisting],
+        "observed_at": observed, "oldest_observed_at": min(observed.values()),
+        "us_day": _us_day(now()), "history_days": days, "preexisting_orders": [list(k) for k in preexisting],
         "journal_id": journal.identity["id"],
     }
 
@@ -576,8 +611,13 @@ def execute(*, broker, journal: VerifyJournal, settings, ticker, price, approval
 def _claim(journal: VerifyJournal, settings, plan, approved: Decimal, approval, parsed, now) -> dict:
     ticker = plan["ticker"]
     with journal.tx() as db:
-        t = now()                                                   # 쓰기 잠금 획득 후 시각
-        attempts = journal.gate_db(db, ticker)                      # 식별·이력·긴급 중지·잠금·한도·경합
+        attempts = journal.gate_db(db, ticker)                      # 식별·이력(파일)·긴급 중지·잠금·한도·경합
+        # 최종 확인 시각: 쓰기 잠금 대기와 저널·증거 파일 확인을 모두 끝낸 뒤 현재 시각을 다시 읽는다. 이 아래의 시각
+        # 의존 조건(cutoff·세션·승인 만료·관측 신선도·시세 나이)은 모두 이 시각으로 판단하고, 이후에는 기록·커밋만 한다.
+        t = now()
+        kill = AutoStopStore._kill(db)
+        if kill:
+            raise VerifyRefused(f"전체 긴급 중지 중이라 검증 매도를 보내지 않습니다: {kill.get('reason') or ''}")
         reason = order_switch_block_reason()
         if reason:
             raise VerifyRefused(reason)
@@ -589,8 +629,13 @@ def _claim(journal: VerifyJournal, settings, plan, approved: Decimal, approval, 
         problem = journal.approval_problem_db(db, approval, parsed, t, plan["session_day"])
         if problem:
             raise VerifyRefused(problem)
-        if not 0 <= t - float(plan["checked_at"]) <= SNAPSHOT_MAX_AGE_SEC:
-            raise VerifyRefused(f"사전 점검(잔고·주문내역·시세) 후 {SNAPSHOT_MAX_AGE_SEC}초가 지났습니다. 다시 실행하세요.")
+        observed = plan.get("observed_at") or {}
+        if not {"holdings", "day_orders"} <= set(observed):
+            raise VerifyRefused("잔고·주문내역 관측 시각 기록이 없습니다 (fail closed).")
+        oldest = min(float(v) for v in observed.values())
+        if not 0 <= t - oldest <= SNAPSHOT_MAX_AGE_SEC:
+            raise VerifyRefused(f"사전 점검 잔고·주문내역의 가장 오래된 관측({oldest:.0f})이 {t - oldest:.0f}초 전입니다 "
+                                f"(한도 {SNAPSHOT_MAX_AGE_SEC}초). 다시 실행하세요.")
         q = Quote(ticker, plan["exchange"], Decimal(plan["quote_price"]), plan["quote_as_of"], plan["quote_source"])
         found = validate_detail(q, t, mc, settings, expect=(ticker, plan["exchange"]))
         if found:
@@ -634,21 +679,15 @@ def _identity_problem(row, a) -> str | None:
     except (TypeError, ValueError, KeyError, InvalidOperation):
         return "주문내역 필드를 해석할 수 없습니다"
     lo, hi = a["sent_at"] + SEND_WINDOW[0], a["sent_at"] + SEND_WINDOW[1]
-    # ord_dt 는 미국 거래일, ord_time 은 KST 라 KST 자정 이후 접수분은 하루 앞선 시각으로 정규화된다.
-    if not (lo <= at <= hi or lo <= at + 86400 <= hi):
+    # ord_dt 는 미국 거래일, ord_time 은 KST 라 KST 자정 이후 접수분은 하루 앞선 시각으로 정규화된다. 그 차이만 보정한다.
+    shift = _normalized_shift(a["sent_at"], _us_day(a["sent_at"]))
+    if not lo <= at - shift <= hi:
         return "주문 시각이 전송 시각과 맞지 않습니다"
     return None
 
 
-def _quantities(row):
-    try:
-        return int(row.get("filled_quantity")), int(row.get("remaining_quantity"))
-    except (TypeError, ValueError):
-        return None, None
-
-
 def reconcile(*, broker, journal: VerifyJournal, now, attempt_id=None) -> dict:
-    """주문내역(ust21150)·잔고로 접수·체결·잔고 변화를 대조한다. 읽기 전용 조회만, 주문·취소 없음."""
+    """주문내역(ust21150)·잔고로 접수·체결·잔고 변화를 대조한다. 증권사 조회만(주문·취소 없음), 저널에 상태·증거 기록."""
     with journal.tx() as db:
         rows = journal.check_history_db(db)
     if not rows:
@@ -661,88 +700,107 @@ def reconcile(*, broker, journal: VerifyJournal, now, attempt_id=None) -> dict:
     us_day = _us_day(a["sent_at"])
     report = {"phase": "reconcile", "attempt_id": aid, "checked_at": t, "state_before": a["state"], "us_day": us_day}
 
-    def review(why, row=None):
-        journal.transition(aid, now(), frm=("SUBMITTED", "FILLED"), to="REVIEW",
-                           evidence=[("review", {"reason": why, "row": row})])
-        report.update(verdict="review", note=f"{why} — 사람이 증권사 주문내역을 확인해야 합니다. 잠금을 유지합니다.")
-
     if a["state"] in ("SENDING", "UNKNOWN"):
         # 주문번호가 없어 자동 채택하지 않는다. 사람이 확인할 수 있게 후보만 기록한다 (상태·잠금 불변).
         try:
-            cands = [r for r in broker.order_history(us_day) if r["ticker"] == ticker and r.get("side") == "SELL"
-                     and tuple(_order_key(r)) not in pre]
+            cands = [r for d in _history_days(a["sent_at"]) for r in broker.order_history(d)
+                     if r.get("ticker") == ticker and r.get("side") != "BUY" and tuple(_order_key(r)) not in pre]
         except Exception as exc:
             cands, report["lookup_error"] = [], str(exc)[:200]
         report.update(candidates=cands, verdict="manual_review",
                       note="결과 불명 주문은 자동 채택·재전송하지 않습니다. 증권사 앱 주문내역으로 확인하세요.")
         journal.add_evidence(aid, t, "reconcile", {"verdict": "manual_review", "candidates": len(cands)})
     elif a["state"] in ("SUBMITTED", "FILLED"):
-        try:
-            history = broker.order_history(us_day)
-            number = normalize_order_number(a["order_number"])
-        except Exception as exc:
-            history, number, report["lookup_error"] = None, None, str(exc)[:200]
-        if history is None:
-            report["verdict"] = "unmatched"
-        else:
-            cands = [r for r in history if r.get("order_number") == number]
-            report["order_rows"] = cands
-            if not cands:
-                report["verdict"] = "unmatched"
-            elif len(cands) > 1:
-                review("같은 주문번호 행이 여러 개입니다")
-            else:
-                row = cands[0]
-                problem = ("사전 점검 때 이미 있던 주문번호입니다" if tuple(_order_key(row)) in pre
-                           else _identity_problem(row, a))
-                filled, remaining = _quantities(row)
-                state = row.get("state")
-                if problem:
-                    review(f"주문 식별 불일치: {problem}", row)
-                elif state == "FILLED" and filled == 1 and remaining == 0:
-                    if a["state"] == "SUBMITTED":
-                        journal.transition(aid, t, frm="SUBMITTED", to="FILLED", evidence=[("fill", {"row": row})])
-                    others = [r for r in history if r.get("ticker") == ticker and r.get("order_number") != number
-                              and tuple(_order_key(r)) not in pre]
-                    try:
-                        others += [r for r in broker.day_orders(ticker) if r.get("order_number") != number
-                                   and tuple(_order_key(r)) not in pre]
-                    except Exception as exc:
-                        report["lookup_error"] = str(exc)[:200]
-                        others = None
-                    if others is None:
-                        report["verdict"] = "attribution_unavailable"
-                    elif others:
-                        report.update(verdict="balance_unattributable", other_orders=others,
-                                      note="검증 주문 외 같은 종목 주문이 있어 잔고 변화를 검증 주문으로 귀속할 수 없습니다.")
-                    else:
-                        report.update(_balance_check(broker, a))
-                    if report["verdict"] == "verified":
-                        journal.transition(aid, now(), frm="FILLED", to="VERIFIED",
-                                           evidence=[("verified", {"balance": report["balance"]})])
-                elif a["state"] == "FILLED":
-                    review(f"FILLED 기록과 다른 주문 상태({state}, 체결 {filled}, 잔량 {remaining})", row)
-                elif state == "OPEN" and filled == 0 and remaining == 1:
-                    report.update(verdict="open", note="미체결입니다. 스크립트는 취소하지 않습니다. 필요하면 증권사 앱에서 "
-                                                       "수동 취소 후 다시 대조하세요. 잠금을 유지합니다.")
-                elif state == "CANCELLED" and filled == 0 and remaining == 0:
-                    journal.transition(aid, t, frm="SUBMITTED", to="CANCELLED", evidence=[("cancelled", {"row": row})])
-                    report["verdict"] = "cancelled_unfilled"
-                elif state == "REJECTED" and filled == 0 and remaining == 0:
-                    journal.transition(aid, t, frm="SUBMITTED", to="REJECTED", evidence=[("rejected", {"row": row})])
-                    report["verdict"] = "rejected"
-                else:
-                    review(f"최종 상태와 수량이 맞지 않거나 예상하지 못한 상태({state}, 체결 {filled}, 잔량 {remaining})",
-                           row)
+        target, verdict, extra = _judge(broker, a, pre, us_day, report)
+        report["verdict"] = verdict
+        if target is not None and target != a["state"]:
+            ok = journal.transition(aid, now(), frm=a["state"], to=target, evidence=extra)
+            if not ok:
+                # 다른 대조가 먼저 상태를 바꿨다. 이 호출의 판정은 확정되지 않았으므로 확정된 저널 상태를 그대로 보고한다.
+                final = journal.attempt(aid)
+                report.update(verdict="concurrent_change", intended=verdict,
+                              note=f"다른 대조가 상태를 {final['state']} 로 바꿔 이 판정({verdict})을 기록하지 않았습니다. "
+                                   "저널 상태 기준으로 다시 대조하세요.")
         journal.add_evidence(aid, now(), "reconcile", {"verdict": report["verdict"]})
     else:
         report["verdict"] = {"VERIFIED": "verified"}.get(a["state"], "terminal")
     report["attempt"] = journal.attempt(aid)
+    if report["verdict"] == "verified" and report["attempt"]["state"] != "VERIFIED":
+        report.update(verdict="concurrent_change", note="저널 확정 상태가 VERIFIED 가 아닙니다.")
     report["lock"] = journal.lock()
     report["contract_flag"] = ("검증 플래그(AUTO_STOP_US_VERIFIED_CONTRACTS 에 UST20001_SELL)는 이 스크립트가 바꾸지 "
                                "않습니다. 증거 확인 후 별도 승인으로 운영자가 추가합니다.")
     journal.write_attempt_evidence(aid, report)
     return report
+
+
+def _judge(broker, a, pre, us_day, report):
+    """대조 판정 (읽기만). 반환 (목표 상태 | None, verdict, 전이 증거). 모든 관측을 모은 뒤 충돌을 확인하고 나서만
+    FILLED·VERIFIED 같은 잠금 해제 상태를 정한다. 불확실·모순은 REVIEW (잠금 유지)."""
+    ticker = a["ticker"]
+
+    def review(why, rows=None):
+        report["note"] = f"{why} — 사람이 증권사 주문내역을 확인해야 합니다. 잠금을 유지합니다."
+        return "REVIEW", "review", [("review", {"reason": why, "rows": rows})]
+
+    try:
+        number = normalize_order_number(a["order_number"])
+        history = {d: broker.order_history(d) for d in _history_days(a["sent_at"])}
+        recent = broker.day_orders(ticker)
+    except Exception as exc:
+        report["lookup_error"] = str(exc)[:200]
+        return None, "unmatched", None
+    key = (us_day, number)
+    new = lambda r: tuple(_order_key(r)) not in pre                       # noqa: E731
+    everything = [r for rows in history.values() for r in rows] + list(recent)
+    primary = [r for r in history[us_day] if r.get("order_number") == number]
+    mirror = [r for r in recent if tuple(_order_key(r)) == key]           # 같은 거래일·번호의 다른 조회 결과
+    other_date = [r for r in everything if r.get("order_number") == number and tuple(_order_key(r)) != key and new(r)]
+    report.update(order_rows=primary, mirror_rows=mirror, other_date_rows=other_date)
+    if not primary and not mirror and not other_date:
+        return None, "unmatched", None
+    if not primary:
+        return review("미국 거래일 주문내역에는 없는 주문번호가 다른 조회에서 보입니다", mirror + other_date)
+    if len(primary) > 1:
+        return review("같은 거래일·주문번호 행이 여러 개입니다", primary)
+    if key in pre:
+        return review("사전 점검 때 이미 있던 거래일·주문번호입니다", primary)
+    if other_date:
+        return review("같은 주문번호가 다른 거래일 행으로도 보입니다 (주문내역 거래일 계약 불명확)", other_date)
+    row = primary[0]
+    for r in [row] + mirror:
+        problem = _identity_problem(r, a)
+        if problem:
+            return review(f"주문 식별 불일치: {problem}", [r])
+    signatures = {(str(r.get("state")), OC.quantities(r)) for r in [row] + mirror}
+    if len(signatures) > 1:
+        return review("같은 거래일·주문번호의 조회 결과가 서로 다릅니다", [row] + mirror)
+    kind, why = OC.classify(row)
+    state = str(row.get("state"))
+    if kind in (OC.CONTRADICTION, OC.UNRESOLVED):
+        return review(f"주문 상태를 확정할 수 없습니다: {why}", [row])
+    if state == "FILLED":
+        fill = [("fill", {"row": row})]
+        others = [r for r in everything if r.get("ticker") == ticker and tuple(_order_key(r)) != key and new(r)]
+        if others:
+            report.update(other_orders=others,
+                          note="검증 주문 외 같은 종목 주문이 있어 잔고 변화를 검증 주문으로 귀속할 수 없습니다.")
+            return "FILLED", "balance_unattributable", fill
+        bal = _balance_check(broker, a)
+        report.update(bal)
+        if bal["verdict"] == "verified":
+            return "VERIFIED", "verified", fill + [("verified", {"balance": bal["balance"]})]
+        return "FILLED", bal["verdict"], fill
+    if a["state"] == "FILLED":
+        return review(f"FILLED 기록과 다른 주문 상태: {why}", [row])
+    if kind == OC.LIVE:
+        report["note"] = "미체결입니다. 스크립트는 취소하지 않습니다. 필요하면 증권사 앱에서 수동 취소 후 다시 대조하세요. 잠금을 유지합니다."
+        return None, "open", None
+    if state == "CANCELLED":
+        return "CANCELLED", "cancelled_unfilled", [("cancelled", {"row": row})]
+    if state == "REJECTED":
+        return "REJECTED", "rejected", [("rejected", {"row": row})]
+    return review(f"검증 주문에 예상하지 못한 상태: {why}", [row])
 
 
 def _balance_check(broker, a) -> dict:

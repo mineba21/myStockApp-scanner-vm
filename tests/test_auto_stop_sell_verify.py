@@ -122,7 +122,7 @@ def test_preflight_plans_one_share_limit_without_side_effects(env):
     assert plan["ref_price"] == "50.00" and plan["limit_price"] == "49.75"     # 50bps 슬리피지, 엔진과 같은 계산
     assert plan["held"] == 3 and plan["sellable"] == 3 and plan["preexisting_orders"] == []
     assert plan["journal_id"] == env.journal.identity["id"] and plan["us_day"] == "20261123"
-    assert env.broker.history_calls == ["20261123"]
+    assert env.broker.history_calls == ["20261123", "20261124"]   # 미국 거래일 + (KST 자정 이후) KST 날짜
     assert env.broker.sells == [] and env.journal.attempts() == [] and env.lock() is None
 
 
@@ -856,7 +856,8 @@ def test_R6_previous_day_same_number_fill_never_verified(env):
     env.broker.holding["T"]["qty"] = 2                 # 다른 이유로 잔고 1주 감소
     r = env.reconcile()
     assert r["verdict"] == "unmatched" and env.journal.attempt(a["id"])["state"] == "SUBMITTED"
-    assert env.broker.history_calls[-1] == "20261123" and prev["order_date"] not in env.broker.history_calls[-1:]
+    assert env.broker.history_calls[-2:] == ["20261123", "20261124"]   # 미국 거래일 + KST 날짜만, 3일 전은 조회 안 함
+    assert prev["order_date"] not in env.broker.history_calls
 
 
 def test_R6_open_current_plus_past_fill_plus_balance_drop_not_verified(env):
@@ -987,3 +988,155 @@ def test_cli_init_status_and_completed_verification_block(tmp_path, monkeypatch)
     plan_approval = "SELL:T:1@49.75:account1:J" + e.journal.identity["id"][:8] + ":N12345678"
     assert mod.main(["execute", "--ticker", "T", "--price", "49.75", "--confirm", plan_approval]) == 2
     assert built == []
+
+
+# ── 2026-12-07 Codex 재리뷰(6d7b83e) 독립 반례: 재현 조건 그대로, 수정 후 안전한 결과를 확인 ──────────────
+def _contradictory_row(side_label, status_label, day):
+    """실제 ExecutionEvidence.normalize 결과: 무효주문·취소완료 이름인데 잔여 1이 남은 행."""
+    from trading.kiwoom_execution_evidence import ExecutionEvidence
+    return ExecutionEvidence.normalize(dict(ord_no="777", stk_cd="T", slby_tp_nm=side_label, crnc_code="USD",
+                                            ord_qty="1", cntr_qty="0", ord_remnq="1", cncl_qty="0", mdfy_qty="0",
+                                            ord_uv="49.75", ord_time="00:00:00", ord_stat_nm=status_label), day)
+
+
+@pytest.mark.parametrize("side_label", ["매수", "매도"])
+@pytest.mark.parametrize("status_label", ["무효주문", "취소완료"])
+def test_codex_r2_contradictory_terminal_row_refuses_verify_sell(env, side_label, status_label):
+    """수정 전: 무효주문(잔여 1) 매수 행이 있어도 검증 매도가 전송됐다. 방향과 무관하게 상태·수량 모순이면 거부."""
+    row = _contradictory_row(side_label, status_label, "20261123")
+    assert row["state"] in ("REJECTED", "CANCELLED") and row["remaining_quantity"] == 1
+    env.broker.history["20261123"] = [dict(row, account="account1")]
+    with pytest.raises(V.VerifyRefused, match="상태 수량 모순"):
+        env.execute()
+    no_send(env)
+    assert env.lock() is None
+
+
+def test_codex_r2_oldest_observation_age_blocks_send(env):
+    """수정 전: 잔고 조회 후 주문내역 조회가 45초 걸려도 완료 시각(checked_at)으로 신선하다고 판단해 전송됐다."""
+    plan, approval = env.approve()
+    orig = env.broker.day_orders
+
+    def slow_orders(ticker):
+        env.clock.advance(45)
+        env.broker.holding[ticker]["sellable"] = 0          # 오래된 잔고 관측 이후 실제 매도가능 수량 변화
+        return orig(ticker)
+    env.broker.day_orders = slow_orders
+    with pytest.raises(V.VerifyRefused, match="가장 오래된 관측"):
+        env.execute(price=plan["limit_price"], approval=approval)
+    no_send(env)
+    assert env.lock() is None
+
+
+def test_codex_r2_observed_times_recorded_per_source(env):
+    plan = env.preflight()
+    obs = plan["observed_at"]
+    assert {"holdings", "day_orders", "order_history:20261123", "order_history:20261124"} <= set(obs)
+    assert plan["oldest_observed_at"] == min(obs.values()) == obs["holdings"]
+
+
+def test_codex_r2_final_time_read_after_journal_and_file_checks(env):
+    """수정 전: 최종 시각을 저널·증거 파일 확인 전에 읽어 그 사이 cutoff 이 지나도 전송됐다."""
+    env.clock.set(ts(2026, 11, 23, 15, 54, 58))
+    plan, approval = env.approve()
+    orig, calls = env.journal.gate_db, []
+
+    def delayed_gate(db, ticker):
+        calls.append(1)
+        result = orig(db, ticker)
+        if len(calls) == 2:                                   # 최종 BEGIN IMMEDIATE 안의 파일 확인이 오래 걸림
+            env.clock.advance(4)
+        return result
+    env.journal.gate_db = delayed_gate
+    with pytest.raises(V.VerifyRefused, match="cutoff"):
+        env.execute(price=plan["limit_price"], approval=approval)
+    assert env.clock() > ts(2026, 11, 23, 15, 55)
+    no_send(env)
+    assert env.lock() is None
+
+
+def test_codex_r2_kill_switch_rechecked_at_final_time(env):
+    plan, approval = env.approve()
+    orig, calls = env.journal.gate_db, []
+
+    def gate_then_kill(db, ticker):
+        calls.append(1)
+        result = orig(db, ticker)
+        if len(calls) == 2:
+            db.execute("INSERT OR REPLACE INTO auto_stop_runtime(key,value,updated_at) VALUES(?,?,?)",
+                       ("kill_switch", json.dumps({"on": True, "reason": "test"}), env.clock()))
+        return result
+    env.journal.gate_db = gate_then_kill
+    with pytest.raises(V.VerifyRefused, match="긴급 중지"):
+        env.execute(price=plan["limit_price"], approval=approval)
+    no_send(env)
+
+
+def test_codex_r2_concurrent_reconcile_reports_actual_journal_state(env):
+    """수정 전: 다른 대조가 먼저 REVIEW 로 바꿨는데도 verdict 'verified' 를 반환했다."""
+    a = env.execute()
+    n = a["order_number"]
+    env.broker.fill(n, 1)
+    orig = env.broker.holdings
+
+    def holdings():
+        env.broker.rows[n]["state"] = "UNKNOWN"
+        assert env.reconcile()["attempt"]["state"] == "REVIEW"
+        return orig()
+    env.broker.holdings = holdings
+    out = env.reconcile()
+    assert out["verdict"] == "concurrent_change" and out["intended"] == "verified"
+    assert out["attempt"]["state"] == "REVIEW" and env.lock()["state"] == "REVIEW"
+    last = env.journal.attempt(a["id"])["details"]["reconcile"][-1]
+    assert last["verdict"] == "concurrent_change"            # 증거도 확정 상태와 일치
+
+
+def test_codex_r2_same_number_on_other_trading_day_is_review(env):
+    """수정 전: 다른 거래일의 같은 번호 행을 무시하고 VERIFIED 로 잠금을 풀었다."""
+    a = env.execute()
+    n = a["order_number"]
+    env.broker.fill(n, 1)
+    env.clock.advance(86400)
+    env.broker.external = [dict(env.broker.rows[n], order_date="20261124", side="BUY", state="FILLED")]
+    out = env.reconcile()
+    assert out["verdict"] == "review" and out["attempt"]["state"] == "REVIEW"
+    assert env.lock()["state"] == "REVIEW"
+
+
+def test_codex_r2_kst_indexed_prior_fill_with_open_current_is_review(env):
+    """주문내역이 KST 날짜로 색인될 때: 조회한 미국 거래일의 FILLED 행은 전날 체결, 현재 주문은 OPEN.
+    수정 전에는 잔고 감소와 합쳐 VERIFIED 가 됐다."""
+    env.clock.set(ts(2026, 11, 24, 11, 30))                  # KST 11-25 01:30
+    a = env.execute()
+    n = a["order_number"]
+    actual = env.broker.rows[n]
+    old = dict(actual, state="FILLED", filled_quantity=1, remaining_quantity=0)
+    assert old["ordered_at"] == a["sent_at"] - 86400
+    actual.update(order_date="20261125", ordered_at=a["sent_at"])
+    env.broker.history["20261124"] = [old]
+    env.broker.history["20261125"] = [actual]
+    env.broker.external = [old, actual]
+    env.broker.holding["T"]["qty"] -= 1
+    out = env.reconcile()
+    assert actual["state"] == "OPEN"
+    assert out["verdict"] == "review" and out["attempt"]["state"] == "REVIEW" and env.lock() is not None
+
+
+def test_codex_r2_conflicting_same_day_reads_are_review(env):
+    """수정 전: 주문내역 FILLED, 이후 당일 주문 조회 OPEN 인데도 VERIFIED 가 됐다."""
+    a = env.execute()
+    n = a["order_number"]
+    actual = env.broker.rows[n]
+    env.broker.history[a["order_date"]] = [dict(actual, state="FILLED", filled_quantity=1, remaining_quantity=0)]
+    env.broker.external = [dict(actual)]
+    env.broker.holding["T"]["qty"] -= 1
+    out = env.reconcile()
+    assert actual["state"] == "OPEN"
+    assert out["verdict"] == "review" and out["attempt"]["state"] == "REVIEW" and env.lock() is not None
+
+
+def test_codex_r2_normal_fill_still_verifies_and_releases_lock(env):
+    a = env.execute()
+    env.broker.fill(a["order_number"], 1)                   # 가짜 브로커가 잔고도 1주 줄인다
+    out = env.reconcile()
+    assert out["verdict"] == "verified" and out["attempt"]["state"] == "VERIFIED" and env.lock() is None
