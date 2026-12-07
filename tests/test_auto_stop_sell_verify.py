@@ -1,51 +1,109 @@
-"""UST20001_SELL 1주 실매도 검증 스크립트 (trading/auto_stop/sell_verify.py). 모의 브로커만, 네트워크·실주문 없음."""
+"""UST20001_SELL 1주 실매도 검증 (trading/auto_stop/sell_verify.py). 모의 브로커·임시 SQLite 만, 네트워크·실주문 없음.
+
+2026-12-07 Codex 통합 리뷰 반례(R1~R9)를 각각 재현 조건 그대로 두고, 수정 후 전송 0회·거짓 VERIFIED 0건을 확인한다.
+"""
 from __future__ import annotations
 
+import json
+import multiprocessing
 import os
+import shutil
+import sqlite3
 import stat
 from dataclasses import replace
+from datetime import datetime, timedelta
 from decimal import Decimal
 from types import SimpleNamespace
 
 import pytest
 
-from tests.auto_stop_fakes import FakeBroker, Clock, migrated_journal, settings as make_settings, ts
+from tests.auto_stop_fakes import (LIVE_ENV, Clock, Engine, FakeBroker, Harness, migrated_journal,
+                                   settings as make_settings, ts)
 from trading.auto_stop import sell_verify as V
 from trading.auto_stop.brokers import LiveStopSellBroker
-from trading.auto_stop.store import AutoStopStore, ScannerJournalUnreadable
+from trading.auto_stop.store import AutoStopStore
+from trading.auto_stop.verify_lock import VERIFY_LOCK_KEY
+from trading.kiwoom_execution_evidence import KST
 from trading.kiwoom_orders import KiwoomOrderClient, OrderRejected, OrderUnknown
 from trading.kiwoom_readonly import REAL_BASE_URL, KiwoomError
 
 SWITCHES = {"KIWOOM_WEB_ENABLED": "true", "KIWOOM_TRADING_ENABLED": "true", "ACCOUNT1_ORDER_ENABLED": "true"}
 
 
+def kst_ordered_at(t, us_day):
+    """ExecutionEvidence.normalize 와 같은 정규화: ord_dt(미국 거래일) + ord_time(KST)."""
+    hhmmss = datetime.fromtimestamp(t, KST).strftime("%H:%M:%S")
+    return datetime.strptime(us_day + " " + hhmmss, "%Y%m%d %H:%M:%S").replace(tzinfo=KST).timestamp()
+
+
+class VerifyBroker(FakeBroker):
+    """FakeBroker + 미국 거래일 주문내역(order_history). 전송 행은 FakeBroker.rows 와 같은 객체라 fill() 이 반영된다."""
+
+    def __init__(self, clock, **kw):
+        super().__init__(clock, **kw)
+        self.history, self.history_calls = {}, []
+        self.orders = object()                         # 주문 가능한 브로커 표시 (실제 주문 객체 아님)
+
+    def order_history(self, day):
+        self.history_calls.append(day)
+        return [dict(r) for r in self.history.get(day, [])]
+
+    def sell(self, ticker, exchange, qty, price):
+        res = super().sell(ticker, exchange, qty, price)
+        n, t = res["order_number"], self.clock()
+        us_day = V._us_day(t)
+        row = self.rows[n]
+        row.update(order_number=n.zfill(9), price=str(price), account="account1", order_date=us_day,
+                   ordered_at=kst_ordered_at(t, us_day))
+        self.history.setdefault(us_day, []).append(row)
+        return res
+
+    def add_history(self, day, **row):
+        base = {"ticker": "T", "side": "SELL", "quantity": 1, "filled_quantity": 0, "remaining_quantity": 1,
+                "price": "49.75", "state": "OPEN", "ordered_at": self.clock(), "order_date": day,
+                "account": "account1"}
+        base.update(row)
+        self.history.setdefault(day, []).append(base)
+        return base
+
+
 class Env:
-    def __init__(self, tmp_path, monkeypatch, *, switches=True):
+    def __init__(self, tmp_path, monkeypatch, *, switches=True, clock=None, broker=None, st=None, init=True):
         for k, v in SWITCHES.items():
             if switches:
                 monkeypatch.setenv(k, v)
             else:
                 monkeypatch.delenv(k, raising=False)
-        self.clock = Clock()
-        self.st = replace(make_settings(tmp_path), mode="OFF")
+        self.clock = clock or Clock()
+        self.st = st or replace(make_settings(tmp_path), mode="OFF")
+        monkeypatch.setenv("SCANNER_ORDER_JOURNAL_PATH", self.st.journal_path)
         migrated_journal(self.st.journal_path)
         self.store = AutoStopStore(self.st.journal_path)
-        self.journal = V.VerifyJournal(V.default_journal_path(self.st.journal_path),
-                                       operational_path=self.st.journal_path)
-        self.broker = FakeBroker(self.clock, price="50.00", qty=3)
-        self.broker.orders = object()          # 주문 가능한 브로커 표시 (실제 주문 객체 아님)
+        self.journal = V.VerifyJournal(self.st.journal_path, expected_path=self.st.journal_path,
+                                       require_identity=False)
+        if init:
+            self.journal.init(self.clock())
+        self.broker = broker or VerifyBroker(self.clock, price="50.00", qty=3)
 
     def preflight(self, ticker="T"):
-        return V.preflight(broker=self.broker, store=self.store, journal=self.journal, settings=self.st,
-                           ticker=ticker, now=self.clock)
+        return V.preflight(broker=self.broker, journal=self.journal, settings=self.st, ticker=ticker, now=self.clock)
 
-    def execute(self, ticker="T", price="49.75", approval=None):
-        return V.execute(broker=self.broker, store=self.store, journal=self.journal, settings=self.st,
-                         ticker=ticker, price=price, approval=approval or V.approval_text(ticker, price),
-                         now=self.clock)
+    def approve(self, ticker="T"):
+        plan = self.preflight(ticker)
+        return plan, self.journal.issue(plan, self.clock())
+
+    def execute(self, ticker="T", price=None, approval=None):
+        if approval is None:
+            plan, approval = self.approve(ticker)
+            price = price or plan["limit_price"]
+        return V.execute(broker=self.broker, journal=self.journal, settings=self.st, ticker=ticker,
+                         price=price or "49.75", approval=approval, now=self.clock)
 
     def reconcile(self, **kw):
         return V.reconcile(broker=self.broker, journal=self.journal, now=self.clock, **kw)
+
+    def lock(self):
+        return self.journal.lock()
 
 
 @pytest.fixture
@@ -53,14 +111,27 @@ def env(tmp_path, monkeypatch):
     return Env(tmp_path, monkeypatch)
 
 
+def no_send(env, before=0):
+    assert len(env.broker.sells) == before, "차단된 경로는 브로커 전송 0회여야 한다"
+
+
 # ── 사전 점검 ──────────────────────────────────────────────────────
 def test_preflight_plans_one_share_limit_without_side_effects(env):
     plan = env.preflight()
     assert plan["qty"] == 1 and plan["account"] == "account1" and plan["exchange"] == "ND"
     assert plan["ref_price"] == "50.00" and plan["limit_price"] == "49.75"     # 50bps 슬리피지, 엔진과 같은 계산
-    assert plan["approval"] == "SELL:T:1@49.75:account1"
-    assert plan["held"] == 3 and plan["sellable"] == 3
-    assert env.broker.sells == [] and env.journal.attempts() == []
+    assert plan["held"] == 3 and plan["sellable"] == 3 and plan["preexisting_orders"] == []
+    assert plan["journal_id"] == env.journal.identity["id"] and plan["us_day"] == "20261123"
+    assert env.broker.history_calls == ["20261123"]
+    assert env.broker.sells == [] and env.journal.attempts() == [] and env.lock() is None
+
+
+def test_issued_approval_is_single_use_format(env):
+    plan, approval = env.approve()
+    j = env.journal.identity["id"][:8]
+    assert approval.startswith(f"SELL:T:1@49.75:account1:J{j}:N") and V.APPROVAL_RE.match(approval)
+    _, approval2 = env.approve()
+    assert approval2 != approval                       # 발급마다 다른 일회용 번호
 
 
 @pytest.mark.parametrize("ticker", ["CINF", "evrg", " EVRG "])
@@ -85,31 +156,6 @@ def test_ticker_managed_by_auto_stop_refused_in_any_mode(env, mode):
         env.preflight()
 
 
-def _stub_store(**kw):
-    base = dict(positions=lambda states=None: [], orders=lambda states=None: [],
-                scanner_buy_in_flight=lambda t: False)
-    base.update(kw)
-    return SimpleNamespace(**base)
-
-
-def test_unresolved_auto_stop_order_refused(env):
-    env.store = _stub_store(orders=lambda states=None: [{"id": 7, "ticker": "T", "state": "UNKNOWN"}])
-    with pytest.raises(V.VerifyRefused, match="미확정 주문"):
-        env.preflight()
-
-
-def test_scanner_in_flight_or_unreadable_refused(env):
-    env.store = _stub_store(scanner_buy_in_flight=lambda t: True)
-    with pytest.raises(V.VerifyRefused, match="Scanner 미확정"):
-        env.preflight()
-
-    def boom(t):
-        raise ScannerJournalUnreadable("열 누락")
-    env.store = _stub_store(scanner_buy_in_flight=boom)
-    with pytest.raises(V.VerifyRefused, match="Scanner 저널"):
-        env.preflight()
-
-
 @pytest.mark.parametrize("when", [ts(2026, 11, 23, 9, 0), ts(2026, 11, 23, 15, 56), ts(2026, 11, 22, 11, 0)])
 def test_outside_regular_session_or_after_cutoff_refused(env, when):
     env.clock.set(when)
@@ -122,7 +168,7 @@ def test_balance_checks(env):
     with pytest.raises(V.VerifyRefused, match="잔고 조회 실패"):
         env.preflight()
     env.broker.holdings_exc = None
-    env.broker.holding["T"]["sellable"] = 0                # 미체결 매도 등으로 매도가능 0
+    env.broker.holding["T"]["sellable"] = 0
     with pytest.raises(V.VerifyRefused, match="매도가능 0주"):
         env.preflight()
     env.broker.holding = {}
@@ -130,19 +176,30 @@ def test_balance_checks(env):
         env.preflight()
 
 
-def test_external_open_order_refused(env):
-    env.broker.external = [{"order_number": "555", "ticker": "T", "side": "SELL", "state": "OPEN",
-                            "quantity": 1, "ordered_at": env.clock()}]
+def test_external_open_or_prior_sell_orders_refused(env):
+    env.broker.external = [{"order_number": "000000555", "ticker": "T", "side": "SELL", "state": "OPEN",
+                            "quantity": 1, "ordered_at": env.clock(), "order_date": "20261123"}]
     with pytest.raises(V.VerifyRefused, match="미체결"):
         env.preflight()
+    env.broker.external = []
+    env.broker.add_history("20261123", order_number="000000556", state="FILLED", filled_quantity=1,
+                           remaining_quantity=0)
+    with pytest.raises(V.VerifyRefused, match="매도"):
+        env.preflight()                                # 오늘 같은 종목 매도 이력: 체결·잔고 귀속 불가
+
+
+def test_preexisting_order_numbers_recorded(env):
+    env.broker.add_history("20261123", order_number="000000700", side="BUY", state="FILLED",
+                           filled_quantity=1, remaining_quantity=0)
+    assert env.preflight()["preexisting_orders"] == [["20261123", "000000700"]]
 
 
 def test_invalid_or_inconsistent_quote_refused(env):
-    env.broker.quote_age = 600                              # 120초 초과
+    env.broker.quote_age = 600
     with pytest.raises(V.VerifyRefused, match="stale"):
         env.preflight()
     env.broker.quote_age = 30
-    env.broker.quotes = ["50.00", "60.00"]                  # 확정 응답과 재조회가 다름
+    env.broker.quotes = ["50.00", "60.00"]
     with pytest.raises(V.VerifyRefused, match="일치하지"):
         env.preflight()
     from trading.auto_stop.quotes import QuoteUnavailable
@@ -157,41 +214,158 @@ def test_sub_dollar_reference_refused(env):
         env.preflight()
 
 
+# ── 저널 식별·이력 (R3) ────────────────────────────────────────────
+def test_verify_requires_init_and_init_is_separate(tmp_path, monkeypatch):
+    e = Env(tmp_path, monkeypatch, init=False)
+    with pytest.raises(V.VerifyRefused, match="식별자"):
+        e.preflight()
+    ident = e.journal.init(e.clock())
+    assert stat.S_IMODE(os.stat(e.journal.evidence_dir).st_mode) == 0o700
+    assert stat.S_IMODE(os.stat(e.journal.evidence_dir / "identity.json").st_mode) == 0o600
+    with pytest.raises(V.VerifyRefused, match="이미"):
+        e.journal.init(e.clock())
+    assert e.store.runtime_get(V.IDENTITY_KEY) == ident and e.broker.sells == []
+
+
+def test_journal_missing_corrupt_or_other_path_fail_closed(tmp_path, monkeypatch, env):
+    missing = tmp_path / "none.sqlite"
+    with pytest.raises(V.VerifyRefused, match="없습니다"):
+        V.VerifyJournal(missing, expected_path=missing)
+    assert not missing.exists()                        # 새로 만들지 않는다
+    with pytest.raises(V.VerifyRefused, match="설정된 운영 저널"):
+        V.VerifyJournal(env.st.journal_path, expected_path=tmp_path / "other.sqlite")
+    bad = tmp_path / "bad.sqlite"
+    bad.write_bytes(b"not a database" * 100)
+    with pytest.raises(V.VerifyRefused):
+        V.VerifyJournal(bad, expected_path=bad)
+    # 복사·이동된 저널: 식별자 경로가 달라 거부 (증거 디렉터리를 같이 옮겨도)
+    moved = tmp_path / "moved" / "j.sqlite"
+    moved.parent.mkdir()
+    shutil.copy(env.st.journal_path, moved)
+    shutil.copytree(env.journal.evidence_dir, moved.with_name("j.sqlite.ust20001_verify"))
+    with pytest.raises(V.VerifyRefused, match="복사·이동"):
+        V.VerifyJournal(moved, expected_path=moved)
+
+
+def test_R3_deleted_journal_cannot_rerun_verified(tmp_path, monkeypatch, env):
+    """R3: 검증 완료 후 저널을 지우고 다시 만들면 수정 전에는 두 번째 실매도가 나갔다."""
+    a = env.execute()
+    env.broker.fill(a["order_number"], 1)
+    assert env.reconcile()["verdict"] == "verified"
+    os.unlink(env.st.journal_path)
+    migrated_journal(env.st.journal_path)              # 새(빈) 운영 저널
+    fresh = V.VerifyJournal(env.st.journal_path, expected_path=env.st.journal_path, require_identity=False)
+    with pytest.raises(V.VerifyRefused, match="식별자가 없습니다"):
+        V.preflight(broker=env.broker, journal=fresh, settings=env.st, ticker="T", now=env.clock)
+    with pytest.raises(V.VerifyRefused, match="기존 파일"):
+        fresh.init(env.clock())                        # 이전 증거가 남아 있어 새 식별자도 만들지 않는다
+    no_send(env, 1)
+
+
+def test_evidence_dir_removed_or_mismatched_fail_closed(env):
+    a = env.execute()
+    env.broker.fill(a["order_number"], 1)
+    env.reconcile()
+    # 증거 파일은 VERIFIED 인데 저널 기록이 사라짐 (저널 조작·교체)
+    db = sqlite3.connect(env.st.journal_path)
+    db.execute("DELETE FROM auto_stop_runtime WHERE key LIKE 'verify:attempt:%'")
+    db.commit()
+    db.close()
+    with pytest.raises(V.VerifyRefused, match="운영 저널에 없습니다"):
+        env.preflight()
+    shutil.rmtree(env.journal.evidence_dir)
+    with pytest.raises(V.VerifyRefused, match="증거 디렉터리"):
+        env.preflight()
+    no_send(env, 1)
+
+
+def test_malformed_attempt_or_lock_record_fail_closed(env):
+    env.store.runtime_set("verify:attempt:1", {"id": 1, "state": "WHATEVER"}, env.clock())
+    with pytest.raises(V.VerifyRefused, match="형식"):
+        env.preflight()
+    db = sqlite3.connect(env.st.journal_path)
+    db.execute("DELETE FROM auto_stop_runtime WHERE key='verify:attempt:1'")
+    db.execute("INSERT OR REPLACE INTO auto_stop_runtime(key,value,updated_at) VALUES(?, '{bad', 0)",
+               (VERIFY_LOCK_KEY,))
+    db.commit()
+    db.close()
+    with pytest.raises(V.VerifyRefused, match="fail closed"):
+        env.preflight()
+
+
 # ── 실행 ───────────────────────────────────────────────────────────
-def test_execute_records_sending_before_single_send(env):
+def test_execute_records_sending_and_lock_before_single_send(env):
     seen = []
     original = env.broker.sell
 
     def sell(ticker, exchange, qty, price):
-        seen.append([a["state"] for a in env.journal.attempts()])     # 전송 시점에 이미 커밋된 기록
+        seen.append(([a["state"] for a in env.journal.attempts()], env.lock()))   # 전송 시점에 커밋된 기록
         return original(ticker, exchange, qty, price)
     env.broker.sell = sell
     a = env.execute()
-    assert seen == [["SENDING"]]
+    assert seen[0][0] == ["SENDING"] and seen[0][1]["ticker"] == "T" and seen[0][1]["state"] == "SENDING"
     assert env.broker.sells == [{"ticker": "T", "qty": 1, "price": Decimal("49.75"), "number": "1000"}]
     assert a["state"] == "SUBMITTED" and a["order_number"] == "1000" and a["qty"] == 1
-    assert a["account_profile"] == "account1" and a["approval"] == "SELL:T:1@49.75:account1"
-    path = V.evidence_path(env.journal, a["id"])
+    assert a["account_profile"] == "account1" and a["approval"].startswith("SELL:T:1@49.75:account1:J")
+    assert env.lock()["state"] == "SUBMITTED"         # 접수 후에도 잠금 유지
+    path = env.journal.evidence_path(a["id"])
     assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
-    assert stat.S_IMODE(os.stat(env.journal.path).st_mode) == 0o600
+    assert json.loads(path.read_text())["journal_id"] == env.journal.identity["id"]
 
 
-@pytest.mark.parametrize("approval", ["SELL:T:2@49.75:account1", "SELL:T:1@49.70:account1",
-                                      "SELL:T:1@49.75:account2", "SELL:X:1@49.75:account1", "yes"])
-def test_approval_must_match_exactly(env, approval):
-    with pytest.raises(V.VerifyRefused, match="승인 문자열"):
-        env.execute(approval=approval)
-    assert env.broker.sells == [] and env.journal.attempts() == []
+def test_approval_must_be_issued_and_match_exactly(env):
+    plan, approval = env.approve()
+    j, n = approval.split(":J")[1].split(":N")
+    for bad in [approval.replace("SELL:T:1", "SELL:T:2"), approval.replace("49.75", "49.70"),
+                approval.replace("account1", "account2"), approval.replace("SELL:T:", "SELL:X:"), "yes",
+                "SELL:T:1@49.75:account1", f"SELL:T:1@49.75:account1:J{j}:N{'0' * 8}",   # 발급되지 않은 번호
+                f"SELL:T:1@49.75:account1:J{'0' * 8}:N{n}"]:                              # 다른 저널
+        with pytest.raises(V.VerifyRefused):
+            env.execute(price="49.75", approval=bad)
+    no_send(env)
+    assert env.journal.attempts() == []
+
+
+def test_R8_same_approval_never_reused_after_explicit_reject(env):
+    """R8: 명시적 거부 뒤 같은 승인 문자열로 다시 실행하면 수정 전에는 재전송됐다."""
+    calls = []
+
+    def sell(*a):
+        calls.append(a)
+        raise OrderRejected("[8030] 거부")
+    env.broker.sell = sell
+    plan, approval = env.approve()
+    assert env.execute(price="49.75", approval=approval)["state"] == "REJECTED"
+    assert env.lock() is None                          # 거부 확정: 잠금 해제
+    with pytest.raises(V.VerifyRefused, match="이미 사용"):
+        env.execute(price="49.75", approval=approval)
+    assert len(calls) == 1
+    env.execute()                                      # 새 preflight·새 승인이어야 다음 시도
+    assert len(calls) == 2
+
+
+def test_approval_expiry_and_session_bound(env, monkeypatch):
+    plan, approval = env.approve()
+    env.clock.advance(V.APPROVAL_MAX_AGE_SEC + 1)
+    with pytest.raises(V.VerifyRefused, match="지났습니다"):
+        env.execute(price="49.75", approval=approval)
+    monkeypatch.setattr(V, "APPROVAL_MAX_AGE_SEC", 10**6)        # 세션 경계만 따로 확인
+    plan, approval = env.approve()
+    env.clock.set(ts(2026, 11, 24, 10, 0))             # 다음 정규장 세션
+    with pytest.raises(V.VerifyRefused, match="세션"):
+        env.execute(price="49.75", approval=approval)
+    no_send(env)
 
 
 def test_order_switches_required(tmp_path, monkeypatch):
     e = Env(tmp_path, monkeypatch, switches=False)
+    plan, approval = e.approve()                       # 사전 점검은 스위치와 무관 (읽기 전용)
     with pytest.raises(V.VerifyRefused, match="KIWOOM_WEB_ENABLED"):
-        e.execute()
+        e.execute(price="49.75", approval=approval)
     monkeypatch.setenv("KIWOOM_WEB_ENABLED", "true")
     monkeypatch.setenv("KIWOOM_TRADING_ENABLED", "true")
     with pytest.raises(V.VerifyRefused, match="ACCOUNT1_ORDER_ENABLED"):
-        e.execute()
+        e.execute(price="49.75", approval=approval)
     assert e.broker.sells == [] and e.journal.attempts() == []
 
 
@@ -202,30 +376,41 @@ def test_read_only_broker_refused(env):
 
 
 def test_price_drift_since_approval_refused(env):
+    plan, approval = env.approve()
+    env.broker.price = Decimal("52.00")                # 승인 후 시세 상승: 계산 지정가 1% 초과 차이
+    with pytest.raises(V.VerifyRefused, match="1%"):
+        env.execute(price="49.75", approval=approval)
+    env.broker.price = Decimal("49.70")                # 승인 가격이 현재 기준가보다 높음
     with pytest.raises(V.VerifyRefused, match="기준가"):
-        env.execute(price="50.10")                          # 현재 기준가보다 높으면 체결 검증 불가
-    with pytest.raises(V.VerifyRefused, match="1%"):
-        env.execute(price="48.00")                          # 계산 지정가 49.75 와 1% 초과 차이
-    env.broker.price = Decimal("52.00")                     # 승인 후 시세 변동
-    with pytest.raises(V.VerifyRefused, match="1%"):
-        env.execute(price="49.75")
-    assert env.broker.sells == [] and env.journal.attempts() == []
+        env.execute(price="49.75", approval=approval)
+    no_send(env)
+
+
+def test_R7_notional_cap_checked_on_sent_price(env):
+    """R7: 계산 지정가는 상한 이하지만 실제 전송(승인) 가격이 상한을 넘으면 수정 전에는 전송됐다."""
+    plan, approval = env.approve()                     # 승인 49.75
+    env.st = replace(env.st, max_order_notional_usd=Decimal("49.70"))
+    env.broker.price = Decimal("49.90")                # 새 계산 지정가 49.65 ≤ 상한, 승인 49.75 > 상한
+    with pytest.raises(V.VerifyRefused, match="상한"):
+        env.execute(price="49.75", approval=approval)
+    no_send(env)
 
 
 def test_execute_reruns_preflight(env):
+    plan, approval = env.approve()
     env.broker.holding["T"]["sellable"] = 0
     with pytest.raises(V.VerifyRefused, match="매도가능"):
-        env.execute()
+        env.execute(price="49.75", approval=approval)
     assert env.journal.attempts() == []
 
 
-@pytest.mark.parametrize("exc,state", [
-    (OrderUnknown("timeout"), "UNKNOWN"),
-    (RuntimeError("boom"), "UNKNOWN"),
-    (OrderRejected("[8030] 거부"), "REJECTED"),
-    (KiwoomError("입력 검증"), "NOT_SENT"),
+@pytest.mark.parametrize("exc,state,locked", [
+    (OrderUnknown("timeout"), "UNKNOWN", True),
+    (RuntimeError("boom"), "UNKNOWN", True),
+    (OrderRejected("[8030] 거부"), "REJECTED", False),
+    (KiwoomError("입력 검증"), "NOT_SENT", False),
 ])
-def test_send_failures_are_never_retried(env, exc, state):
+def test_send_failures_never_retried_and_lock_follows_certainty(env, exc, state, locked):
     calls = []
 
     def sell(*a):
@@ -234,15 +419,25 @@ def test_send_failures_are_never_retried(env, exc, state):
     env.broker.sell = sell
     a = env.execute()
     assert a["state"] == state and len(calls) == 1
-    if state == "UNKNOWN":
-        with pytest.raises(V.VerifyRefused, match="UNKNOWN"):
+    assert (env.lock() is not None) == locked
+    if locked:
+        with pytest.raises(V.VerifyRefused, match="검증 잠금"):
             env.execute()
         assert len(calls) == 1
 
 
-def test_missing_order_number_is_unknown(env):
+def test_missing_order_number_is_unknown_and_locked(env):
     env.broker.sell = lambda *a: {"order_number": ""}
-    assert env.execute()["state"] == "UNKNOWN"
+    assert env.execute()["state"] == "UNKNOWN" and env.lock()["state"] == "UNKNOWN"
+
+
+def test_lock_survives_process_restart(env):
+    env.broker.sell = lambda *a: (_ for _ in ()).throw(OrderUnknown("timeout"))
+    env.execute()
+    again = V.VerifyJournal(env.st.journal_path, expected_path=env.st.journal_path)   # 새 프로세스와 같음
+    assert again.lock()["state"] == "UNKNOWN"
+    env.clock.advance(7 * 86400)                       # 시간 경과로 풀리지 않는다
+    assert again.lock()["state"] == "UNKNOWN"
 
 
 def test_definitive_failures_allow_new_approved_attempt_up_to_limit(env):
@@ -255,38 +450,330 @@ def test_definitive_failures_allow_new_approved_attempt_up_to_limit(env):
 
 def test_submitted_attempt_blocks_duplicate_execution(env):
     env.execute()
-    with pytest.raises(V.VerifyRefused, match="SUBMITTED"):
+    with pytest.raises(V.VerifyRefused, match="검증 잠금"):
         env.execute()
-    with pytest.raises(V.VerifyRefused, match="SUBMITTED"):
+    with pytest.raises(V.VerifyRefused, match="검증 잠금"):
         env.preflight()
     assert len(env.broker.sells) == 1
 
 
-def test_claim_rechecks_inside_write_transaction(env):
-    """다른 프로세스가 사전 점검 이후 먼저 선점하면 두 번째 선점은 같은 트랜잭션에서 거부된다."""
-    other = V.VerifyJournal(env.journal.path)
-    other.claim(env.clock(), ticker="T", exchange="ND", price="49.75", approval="x", preflight={})
-    with pytest.raises(V.VerifyRefused, match="SENDING"):
-        env.journal.claim(env.clock(), ticker="T", exchange="ND", price="49.75", approval="x", preflight={})
+# ── 전송 직전 재확인 (R4·R5) ───────────────────────────────────────
+def test_R4_kill_switch_blocks_and_distinguishes_sent(env):
+    """R4: 영속 긴급 중지가 켜져 있어도 수정 전에는 전송됐다."""
+    first = env.execute()                              # 중지 전 전송된 시도
+    env.broker.fill(first["order_number"], 0, state="CANCELLED")
+    env.reconcile()
+    env.store.set_kill_switch(env.clock(), True, actor="test", reason="stop")
+    with pytest.raises(V.VerifyRefused, match="긴급 중지"):
+        env.execute()
+    no_send(env, 1)
+    st = V.status(env.journal)
+    assert st["kill_switch"]["on"] and [a["broker_sent"] for a in st["attempts"]] == ["전송됨(취소 확정)"]
 
 
-def test_verify_journal_must_differ_from_operational_journal(env):
-    with pytest.raises(V.VerifyRefused, match="다른 파일"):
-        V.VerifyJournal(env.st.journal_path, operational_path=env.st.journal_path)
+def test_R4_kill_switch_set_during_preflight_window(env):
+    plan, approval = env.approve()
+    real = env.broker.holdings
+
+    def holdings():                                    # 사전 점검 도중(선점 전) 긴급 중지
+        env.store.set_kill_switch(env.clock(), True, actor="test", reason="stop")
+        return real()
+    env.broker.holdings = holdings
+    with pytest.raises(V.VerifyRefused, match="긴급 중지"):
+        env.execute(price="49.75", approval=approval)
+    no_send(env)
+    assert env.journal.attempts() == [] and env.lock() is None
 
 
-def test_operational_journal_untouched(env):
-    before = env.store.positions(), env.store.orders()
+def test_R4_kill_after_submit_reconcile_still_reads(env):
+    a = env.execute()
+    env.store.set_kill_switch(env.clock(), True, actor="test", reason="stop")
+    env.broker.fill(a["order_number"], 1)
+    assert env.reconcile()["verdict"] == "verified"    # 대조(읽기)는 계속, 추가 전송 없음
+    no_send(env, 1)
+
+
+def test_R4b_permission_revoked_before_claim(env, monkeypatch):
+    """R4b: 사전 점검 이후 권한이 꺼져도 수정 전에는 전송됐다."""
+    plan, approval = env.approve()
+    real = env.broker.quote
+
+    def quote(*a):
+        monkeypatch.setenv("ACCOUNT1_ORDER_ENABLED", "false")
+        return real(*a)
+    env.broker.quote = quote
+    with pytest.raises(V.VerifyRefused, match="ACCOUNT1_ORDER_ENABLED"):
+        env.execute(price="49.75", approval=approval)
+    no_send(env)
+    assert env.journal.attempts() == []
+
+
+def test_R5_cutoff_passed_before_claim(env):
+    """R5: 사전 점검 이후 마감 cutoff 이 지나도 수정 전에는 전송됐다."""
+    env.clock.set(ts(2026, 11, 23, 15, 54, 50))
+    plan, approval = env.approve()
+    real = env.broker.quote
+
+    def quote(*a):
+        env.clock.set(ts(2026, 11, 23, 15, 59))
+        return real(*a)
+    env.broker.quote = quote
+    with pytest.raises(V.VerifyRefused, match="cutoff"):
+        env.execute(price="49.75", approval=approval)
+    no_send(env)
+
+
+@pytest.mark.parametrize("snapshot_limit,match", [(V.SNAPSHOT_MAX_AGE_SEC, "사전 점검"), (10**6, "시세")])
+def test_R5b_stale_snapshot_or_quote_at_claim(env, monkeypatch, snapshot_limit, match):
+    """R5b: 사전 점검 시세가 낡아도 수정 전에는 전송됐다. 선점 시각(잠금 획득 후) 기준으로 다시 확인한다."""
+    monkeypatch.setattr(V, "SNAPSHOT_MAX_AGE_SEC", snapshot_limit)
+    plan, approval = env.approve()
+    real = V._claim
+
+    def late(*a, **k):
+        env.clock.advance(200)                         # 사전 점검 → 선점 사이 지연 (시세 한도 120초 초과)
+        return real(*a, **k)
+    monkeypatch.setattr(V, "_claim", late)
+    with pytest.raises(V.VerifyRefused, match=match):
+        env.execute(price="49.75", approval=approval)
+    no_send(env)
+
+
+# ── 동시 선점 (R1·R2) — 같은 운영 저널의 계좌·종목 잠금 ───────────
+@pytest.fixture
+def live(tmp_path, monkeypatch):
+    """자동손절 LIVE 엔진과 검증 스크립트가 같은 운영 저널·같은 (가짜) 계좌를 쓴다."""
+    clock = Clock()
+    broker = VerifyBroker(clock, price="50.00", qty=13)
+    h = Harness(tmp_path, monkeypatch, broker=broker)
+    h.clock = clock
+    h.engine = h.new_engine("w1")
+    e = Env(tmp_path, monkeypatch, clock=clock, broker=broker, st=h.st)
+    return SimpleNamespace(h=h, e=e, broker=broker)
+
+
+def test_R1_engine_triggers_between_preflight_and_claim(live):
+    """R1 (수정 전 재현 조건 그대로): 검증 사전 점검 뒤 같은 종목이 자동손절 등록·트리거·전송되면 수정 전에는
+    일반 10주 매도와 검증 1주 매도가 모두 나갔다."""
+    plan, approval = live.e.approve()
+    real = live.broker.quote
+
+    fired = []
+
+    def quote(*a):
+        if not fired:                                  # 실행 중 사전 점검의 첫 시세 조회 시점 (1회)
+            fired.append(1)
+            live.h.add(qty=10, broker_qty=13)
+            live.broker.price = Decimal("44.00")
+            live.h.tick()
+            live.broker.price = Decimal("50.00")
+        return real(*a)
+    live.broker.quote = quote
+    with pytest.raises(V.VerifyRefused):
+        live.e.execute(price="49.75", approval=approval)
+    assert [s["qty"] for s in live.broker.sells] == [10]   # 일반 손절만, 검증 매도 0회
+
+
+def test_R1_verify_first_blocks_engine_sell_with_alert(live):
+    a = live.e.execute()
+    assert a["state"] == "SUBMITTED" and live.e.lock()["ticker"] == "T"
+    pid = live.h.add(qty=10, broker_qty=12)
+    live.broker.price = Decimal("44.00")
+    live.h.tick(2)
+    assert [s["qty"] for s in live.broker.sells] == [1]    # 엔진 매도 0회
+    assert live.h.event(pid)["state"] == "OPEN"
+    assert any("verify_lock" in k for k in live.h.alert_keys())
+    assert all(o["requested_qty"] != 10 for o in live.h.orders())
+
+
+def test_engine_gate_blocks_when_lock_lands_after_precheck(live):
+    """엔진 사전 검사 이후·선점 직전에 검증 잠금이 커밋되면 최종 선점 게이트가 막는다 (같은 트랜잭션 판단)."""
+    pid = live.h.add(qty=10, broker_qty=13)
+    real = live.h.engine._snapshot
+
+    def snapshot(*a, **k):                             # 사전 검사(_scanner_block) 이후 시점
+        live.e.store.runtime_set(VERIFY_LOCK_KEY, {"attempt": 9, "ticker": "T", "state": "SENDING"}, live.h.clock())
+        return real(*a, **k)
+    live.h.engine._snapshot = snapshot
+    live.broker.price = Decimal("44.00")
+    live.h.tick()
+    assert live.broker.sells == [] and live.h.orders() == []
+    assert live.h.event(pid)["state"] == "OPEN"
+
+
+def test_lock_for_other_ticker_does_not_block_engine(live):
+    live.e.store.runtime_set(VERIFY_LOCK_KEY, {"attempt": 1, "ticker": "OTHER", "state": "SUBMITTED"},
+                             live.h.clock())
+    live.h.add(qty=10, broker_qty=13)
+    live.broker.price = Decimal("44.00")
+    live.h.tick()
+    assert [s["qty"] for s in live.broker.sells] == [10]
+
+
+def test_unreadable_lock_blocks_engine(live):
+    db = sqlite3.connect(live.h.st.journal_path)
+    db.execute("INSERT OR REPLACE INTO auto_stop_runtime(key,value,updated_at) VALUES(?, '[1,2]', 0)",
+               (VERIFY_LOCK_KEY,))
+    db.commit()
+    db.close()
+    live.h.add(qty=10, broker_qty=13)
+    live.broker.price = Decimal("44.00")
+    live.h.tick()
+    assert live.broker.sells == []
+    assert any("verify_lock" in k for k in live.h.alert_keys())
+
+
+def _scanner(path):
+    from tests.test_scanner_auto_stop_exclusion import scanner_for
+    return scanner_for(path)
+
+
+def test_R2_scanner_buy_between_preflight_and_claim(env):
+    """R2 (수정 전 재현 조건): 검증 사전 점검 뒤 같은 종목 Scanner 매수가 전송되면 수정 전에는 둘 다 나갔다."""
+    from tests.test_scanner_auto_stop_exclusion import us
+    svc, brokers = _scanner(env.st.journal_path)
+    oid = svc.prepare(us("T"), 1, 101.5)["id"]
+    plan, approval = env.approve()
+    real = env.broker.quote
+
+    fired = []
+
+    def quote(*a):
+        if not fired:
+            fired.append(1)
+            svc.execute(oid, "T")
+        return real(*a)
+    env.broker.quote = quote
+    with pytest.raises(V.VerifyRefused, match="Scanner"):
+        env.execute(price="49.75", approval=approval)
+    assert len(brokers["US"].buys) == 1
+    no_send(env)
+
+
+def test_R2_verify_first_blocks_scanner_buy(env):
+    from tests.test_scanner_auto_stop_exclusion import us
+    from trading.scanner_buy_orders import ScannerBuyBlocked
+    svc, brokers = _scanner(env.st.journal_path)
+    oid = svc.prepare(us("T"), 1, 101.5)["id"]
     env.execute()
-    assert (env.store.positions(), env.store.orders()) == before
+    with pytest.raises(ScannerBuyBlocked, match="검증"):
+        svc.execute(oid, "T")
+    assert brokers["US"].buys == []
+    with pytest.raises(ScannerBuyBlocked):
+        svc.prepare(us("T"), 1, 101.5)
 
 
-# ── 대조 ───────────────────────────────────────────────────────────
-def test_reconcile_open_order_keeps_state_and_never_cancels(env):
+def test_scanner_unreadable_lock_fails_closed(env):
+    from tests.test_scanner_auto_stop_exclusion import us
+    from trading.scanner_buy_orders import ScannerBuyBlocked
+    svc, brokers = _scanner(env.st.journal_path)
+    oid = svc.prepare(us("T"), 1, 101.5)["id"]
+    env.store.runtime_set(VERIFY_LOCK_KEY, {"no_ticker": True}, env.clock())
+    with pytest.raises(ScannerBuyBlocked, match="fail closed"):
+        svc.execute(oid, "T")
+    assert brokers["US"].buys == []
+
+
+# 별도 프로세스 동시 실행: 같은 저널 파일의 BEGIN IMMEDIATE 로만 직렬화된다 (프로세스 간 메모리 공유 없음).
+def _proc_verify(e, approval, barrier):
+    barrier.wait()
+    try:
+        V.execute(broker=e.broker, journal=e.journal, settings=e.st, ticker="T", price="49.75",
+                  approval=approval, now=e.clock)
+    except V.VerifyRefused:
+        pass
+
+
+def _proc_scanner(svc, oid, barrier, delay):
+    import time
+    from trading.scanner_buy_orders import ScannerBuyBlocked
+    barrier.wait()
+    time.sleep(delay)
+    try:
+        svc.execute(oid, "T")
+    except ScannerBuyBlocked:
+        pass
+
+
+def _proc_engine(h, barrier, delay):
+    import time
+    barrier.wait()
+    time.sleep(delay)
+    h.add(qty=10, broker_qty=13)
+    h.engine.tick()
+
+
+def _sent(path):
+    db = sqlite3.connect(path)
+    verify = sum(1 for (v,) in db.execute("SELECT value FROM auto_stop_runtime WHERE key LIKE 'verify:attempt:%'")
+                 if json.loads(v)["state"] == "SUBMITTED")
+    auto = db.execute("SELECT COUNT(*) FROM auto_stop_orders WHERE mode='LIVE' AND state='SUBMITTED'").fetchone()[0]
+    try:
+        buys = db.execute("SELECT COUNT(*) FROM scanner_buy_orders WHERE state='SUBMITTED'").fetchone()[0]
+    except sqlite3.OperationalError:
+        buys = 0
+    db.close()
+    return verify, auto, buys
+
+
+def test_processes_scanner_vs_verify_never_both(tmp_path, monkeypatch):
+    from tests.test_scanner_auto_stop_exclusion import us
+    ctx = multiprocessing.get_context("fork")
+    outcomes = {}
+    for i in range(16):
+        (tmp_path / f"s{i}").mkdir()
+        e = Env(tmp_path / f"s{i}", monkeypatch)
+        svc, _ = _scanner(e.st.journal_path)
+        oid = svc.prepare(us("T"), 1, 101.5)["id"]
+        plan, approval = e.approve()
+        barrier = ctx.Barrier(2)
+        ps = [ctx.Process(target=_proc_verify, args=(e, approval, barrier)),
+              ctx.Process(target=_proc_scanner, args=(svc, oid, barrier, (i % 8) * 0.004))]
+        for p in ps:
+            p.start()
+        for p in ps:
+            p.join(60)
+            assert p.exitcode == 0
+        verify, _, buys = _sent(e.st.journal_path)
+        outcomes[(verify, buys)] = outcomes.get((verify, buys), 0) + 1
+        assert (verify, buys) in ((1, 0), (0, 1)), f"반복 {i}: 검증 {verify}·매수 {buys} (둘 다 전송 금지)"
+    print("process race outcomes (verify, buys):", outcomes)
+
+
+def test_processes_engine_vs_verify_never_both(tmp_path, monkeypatch):
+    ctx = multiprocessing.get_context("fork")
+    outcomes = {}
+    for i in range(16):
+        base = tmp_path / f"e{i}"
+        base.mkdir()
+        clock = Clock()
+        broker = VerifyBroker(clock, price="44.00", qty=13)        # 손절가 45 아래: 등록 즉시 트리거
+        h = Harness(base, monkeypatch, broker=broker)
+        h.clock = clock
+        h.engine = h.new_engine(f"w{i}")
+        vbroker = VerifyBroker(clock, price="50.00", qty=13)
+        e = Env(base, monkeypatch, clock=clock, broker=vbroker, st=h.st)
+        plan, approval = e.approve()
+        barrier = ctx.Barrier(2)
+        ps = [ctx.Process(target=_proc_verify, args=(e, approval, barrier)),
+              ctx.Process(target=_proc_engine, args=(h, barrier, (i % 8) * 0.004))]
+        for p in ps:
+            p.start()
+        for p in ps:
+            p.join(60)
+            assert p.exitcode == 0
+        verify, auto, _ = _sent(h.st.journal_path)
+        outcomes[(verify, auto)] = outcomes.get((verify, auto), 0) + 1
+        assert (verify, auto) in ((1, 0), (0, 1)), f"반복 {i}: 검증 {verify}·손절 {auto} (둘 다 전송 금지)"
+    print("process race outcomes (verify, auto_stop):", outcomes)
+
+
+# ── 대조 (R6·R9) ───────────────────────────────────────────────────
+def test_reconcile_open_order_keeps_state_lock_and_never_cancels(env):
     a = env.execute()
     r = env.reconcile()
     assert r["verdict"] == "open" and env.journal.attempt(a["id"])["state"] == "SUBMITTED"
-    assert env.broker.cancels == []
+    assert env.lock()["state"] == "SUBMITTED" and env.broker.cancels == []
 
 
 def test_reconcile_fill_and_balance_verifies_and_blocks_rerun(env):
@@ -297,16 +784,16 @@ def test_reconcile_fill_and_balance_verifies_and_blocks_rerun(env):
     assert r["balance"] == {"before": 3, "after": 2, "expected_after": 2}
     final = env.journal.attempt(a["id"])
     assert final["state"] == "VERIFIED" and "verified" in final["details"] and "fill" in final["details"]
+    assert env.lock() is None
     with pytest.raises(V.VerifyRefused, match="이미 완료"):
         env.execute()
     assert "검증 플래그" in r["contract_flag"]
-    assert stat.S_IMODE(os.stat(V.evidence_path(env.journal, a["id"])).st_mode) == 0o600
 
 
 def test_reconcile_fill_with_balance_mismatch_is_not_verified(env):
     a = env.execute()
     env.broker.fill(a["order_number"], 1)
-    env.broker.holding["T"]["qty"] = 3                      # 잔고 미반영·다른 거래
+    env.broker.holding["T"]["qty"] = 3
     r = env.reconcile()
     assert r["verdict"] == "balance_mismatch" and env.journal.attempt(a["id"])["state"] == "FILLED"
     with pytest.raises(V.VerifyRefused, match="FILLED"):
@@ -315,48 +802,121 @@ def test_reconcile_fill_with_balance_mismatch_is_not_verified(env):
     assert env.reconcile()["verdict"] == "verified"
 
 
-def test_reconcile_cancelled_unfilled_allows_new_attempt(env):
+def test_reconcile_cancelled_unfilled_allows_new_approved_attempt(env):
     a = env.execute()
     env.broker.rows[a["order_number"]].update(state="CANCELLED", remaining_quantity=0)
     assert env.reconcile()["verdict"] == "cancelled_unfilled"
-    assert env.journal.attempt(a["id"])["state"] == "CANCELLED"
+    assert env.journal.attempt(a["id"])["state"] == "CANCELLED" and env.lock() is None
     assert env.execute()["state"] == "SUBMITTED"
 
 
-def test_reconcile_unmatched_and_unexpected_states(env):
+def test_R9_cancelled_with_remaining_quantity_is_review(env):
+    """R9: 취소 상태인데 잔량 1이 남은 모순 행을 수정 전에는 CANCELLED 로 종결해 새 시도를 허용했다."""
     a = env.execute()
-    env.broker.rows.clear()
-    assert env.reconcile()["verdict"] == "unmatched"
-    assert env.journal.attempt(a["id"])["state"] == "SUBMITTED"
-    env.broker.rows[a["order_number"]] = {"order_number": a["order_number"], "state": "MODIFIED",
-                                          "filled_quantity": 0, "remaining_quantity": 1}
+    env.broker.rows[a["order_number"]].update(state="CANCELLED", filled_quantity=0, remaining_quantity=1)
+    assert env.reconcile()["verdict"] == "review"
+    assert env.journal.attempt(a["id"])["state"] == "REVIEW" and env.lock()["state"] == "REVIEW"
+    with pytest.raises(V.VerifyRefused):
+        env.execute()
+    no_send(env, 1)
+
+
+@pytest.mark.parametrize("row", [
+    {"state": "FILLED", "filled_quantity": 1, "remaining_quantity": 1},
+    {"state": "FILLED", "filled_quantity": 0, "remaining_quantity": 0},
+    {"state": "OPEN", "filled_quantity": 1, "remaining_quantity": 0},
+    {"state": "REJECTED", "filled_quantity": 1, "remaining_quantity": 0},
+    {"state": "MODIFIED", "filled_quantity": 0, "remaining_quantity": 1},
+    {"state": "UNKNOWN", "filled_quantity": 0, "remaining_quantity": 1},
+])
+def test_contradicting_final_state_is_review(env, row):
+    a = env.execute()
+    env.broker.rows[a["order_number"]].update(row)
+    assert env.reconcile()["verdict"] == "review"
+    assert env.journal.attempt(a["id"])["state"] == "REVIEW" and env.lock() is not None
+
+
+@pytest.mark.parametrize("field,value", [("price", "49.70"), ("quantity", 2), ("side", "BUY"),
+                                         ("ticker", "X"), ("account", "account2"), ("ordered_at", 0.0)])
+def test_identity_mismatch_is_review_not_verified(env, field, value):
+    a = env.execute()
+    env.broker.fill(a["order_number"], 1)
+    env.broker.rows[a["order_number"]][field] = value
     assert env.reconcile()["verdict"] == "review"
     assert env.journal.attempt(a["id"])["state"] == "REVIEW"
-    with pytest.raises(V.VerifyRefused, match="REVIEW"):
-        env.execute()
 
 
-def test_reconcile_unknown_lists_candidates_without_adopting(env):
+def test_R6_previous_day_same_number_fill_never_verified(env):
+    """R6: 전날 같은 번호·같은 시각대 체결 행 + 다른 이유의 잔고 감소로 수정 전에는 VERIFIED 가 됐다."""
+    a = env.execute()
+    env.broker.history["20261123"].clear()             # 오늘 행이 아직 안 보임
+    prev = env.broker.add_history("20261120", order_number=a["order_number"].zfill(9), state="FILLED",
+                                  filled_quantity=1, remaining_quantity=0,
+                                  ordered_at=kst_ordered_at(a["sent_at"] - 86400 * 3, "20261120"))
+    env.broker.holding["T"]["qty"] = 2                 # 다른 이유로 잔고 1주 감소
+    r = env.reconcile()
+    assert r["verdict"] == "unmatched" and env.journal.attempt(a["id"])["state"] == "SUBMITTED"
+    assert env.broker.history_calls[-1] == "20261123" and prev["order_date"] not in env.broker.history_calls[-1:]
+
+
+def test_R6_open_current_plus_past_fill_plus_balance_drop_not_verified(env):
+    a = env.execute()                                  # 현재 주문 OPEN
+    env.broker.add_history("20261122", order_number=a["order_number"].zfill(9), state="FILLED",
+                           filled_quantity=1, remaining_quantity=0)
+    env.broker.holding["T"]["qty"] = 2
+    assert env.reconcile()["verdict"] == "open"
+    assert env.journal.attempt(a["id"])["state"] == "SUBMITTED"
+
+
+def test_preexisting_number_collision_is_review(env):
+    env.broker.add_history("20261123", order_number="000001000", side="BUY", state="FILLED",
+                           filled_quantity=1, remaining_quantity=0, ordered_at=env.clock() - 60)
+    a = env.execute()                                  # 가짜 브로커가 같은 번호 1000 을 다시 쓴다
+    env.broker.fill(a["order_number"], 1)
+    assert env.reconcile()["verdict"] == "review"      # 같은 번호 행 둘 → 고유 대조 불가
+
+
+def test_other_orders_after_preflight_make_balance_unattributable(env):
+    a = env.execute()
+    env.broker.fill(a["order_number"], 1)
+    env.broker.add_history("20261123", order_number="000002000", side="BUY", state="FILLED", filled_quantity=1,
+                           remaining_quantity=0)
+    r = env.reconcile()
+    assert r["verdict"] == "balance_unattributable"
+    assert env.journal.attempt(a["id"])["state"] == "FILLED"
+
+
+def test_filled_then_contradicting_row_returns_to_review_and_relocks(env):
+    a = env.execute()
+    env.broker.fill(a["order_number"], 1)
+    env.broker.holding["T"]["qty"] = 3                 # 잔고 미반영 → FILLED 에 머묾
+    env.reconcile()
+    assert env.lock() is None
+    env.broker.rows[a["order_number"]].update(state="CANCELLED", filled_quantity=0, remaining_quantity=0)
+    assert env.reconcile()["verdict"] == "review"
+    assert env.lock()["state"] == "REVIEW"
+
+
+def test_reconcile_unknown_lists_new_candidates_only(env):
+    env.broker.add_history("20261123", order_number="000000600", side="BUY", state="FILLED", filled_quantity=1,
+                           remaining_quantity=0)
     env.broker.sell = lambda *a: (_ for _ in ()).throw(OrderUnknown("timeout"))
     a = env.execute()
-    env.broker.external = [{"order_number": "777", "ticker": "T", "side": "SELL", "quantity": 1,
-                            "state": "FILLED", "ordered_at": env.clock()}]
+    env.broker.add_history("20261123", order_number="000000777", state="FILLED", filled_quantity=1,
+                           remaining_quantity=0)
     r = env.reconcile()
-    assert r["verdict"] == "manual_review" and [c["order_number"] for c in r["candidates"]] == ["777"]
-    assert env.journal.attempt(a["id"])["state"] == "UNKNOWN"
+    assert r["verdict"] == "manual_review" and [c["order_number"] for c in r["candidates"]] == ["000000777"]
+    assert env.journal.attempt(a["id"])["state"] == "UNKNOWN" and env.lock()["state"] == "UNKNOWN"
 
 
-def test_reconcile_status_uses_intent_identity(env):
+def test_reconcile_unmatched_keeps_state(env):
     a = env.execute()
-    seen = []
-    env.broker.status = lambda order: seen.append(order) or None
-    env.reconcile()
-    assert seen[0]["order_number"] == a["order_number"] and seen[0]["ticker"] == "T"
-    assert seen[0]["requested_qty"] == 1 and seen[0]["limit_price"] == "49.75"
-    assert seen[0]["sent_at"] == a["sent_at"]
+    env.broker.history.clear()
+    assert env.reconcile()["verdict"] == "unmatched"
+    assert env.journal.attempt(a["id"])["state"] == "SUBMITTED" and env.lock() is not None
 
 
-# ── 자동 손절과 같은 전송 경로 ────────────────────────────────────
+# ── 자동 손절과 같은 전송·조회 경로 ──────────────────────────────
 def test_send_goes_through_live_broker_ust20001_limit_sell(env):
     posted = []
     orders = KiwoomOrderClient.__new__(KiwoomOrderClient)
@@ -364,7 +924,7 @@ def test_send_goes_through_live_broker_ust20001_limit_sell(env):
     cfg = SimpleNamespace(mode="real", base_url=REAL_BASE_URL, timeout_seconds=15)
     live = LiveStopSellBroker(cfg, client=SimpleNamespace(session=None), token="t", evidence=object(),
                               orders=orders, allow_orders=True)
-    env.broker.sell = live.sell                             # 조회는 대역, 전송만 실제 어댑터 경로
+    env.broker.sell = live.sell
     a = env.execute()
     assert a["state"] == "SUBMITTED" and a["order_number"] == "123"
     api_id, payload, k = posted[0]
@@ -372,30 +932,58 @@ def test_send_goes_through_live_broker_ust20001_limit_sell(env):
     assert payload == {"stex_tp": "ND", "stk_cd": "T", "ord_qty": "1", "ord_uv": "49.75", "trde_tp": "00"}
 
 
+def test_live_broker_order_history_is_read_only_ust21150_day():
+    seen = []
+    ev = SimpleNamespace(history=lambda day: seen.append(day) or [{"order_number": "1"}])
+    cfg = SimpleNamespace(mode="real", base_url=REAL_BASE_URL, timeout_seconds=15)
+    live = LiveStopSellBroker(cfg, client=SimpleNamespace(session=None), token="t", evidence=ev)
+    assert live.order_history("20261123") == [{"order_number": "1"}] and seen == ["20261123"]
+    assert live.orders is None
+
+
 # ── CLI: 거부 가능한 조건은 토큰 발급·브로커 생성 전에 끝낸다 ───────────
 @pytest.fixture
-def cli(tmp_path, monkeypatch, env):
+def cli(monkeypatch, env):
     from scripts import auto_stop_ust20001_verify as cli_mod
-    monkeypatch.setenv("SCANNER_ORDER_JOURNAL_PATH", env.st.journal_path)
     built = []
     monkeypatch.setattr(cli_mod, "_broker", lambda allow_orders: built.append(allow_orders) or env.broker)
+    monkeypatch.setattr(cli_mod.S.Settings, "from_env", classmethod(lambda cls: env.st))
     return cli_mod, built
 
 
-def test_cli_refuses_before_building_broker(cli, capsys):
+def test_cli_refuses_before_building_broker(cli, env, capsys):
     mod, built = cli
+    plan, approval = env.approve()
     assert mod.main(["preflight", "--ticker", "CINF"]) == 2
-    assert mod.main(["execute", "--ticker", "T", "--price", "49.75", "--confirm", "SELL:T:1@49.70:account1"]) == 2
-    assert built == []
+    assert mod.main(["execute", "--ticker", "T", "--price", "49.75", "--confirm", "SELL:T:1@49.75:account1"]) == 2
+    assert mod.main(["execute", "--ticker", "T", "--price", "49.75",
+                     "--confirm", approval[:-8] + "00000000"]) == 2              # 발급되지 않은 번호
+    env.store.set_kill_switch(env.clock(), True, actor="test", reason="stop")
+    assert mod.main(["execute", "--ticker", "T", "--price", "49.75", "--confirm", approval]) == 2
+    assert mod.main(["preflight", "--ticker", "T"]) == 2
+    assert built == [] and env.broker.sells == []
     assert "거부" in capsys.readouterr().err
 
 
-def test_cli_status_and_completed_verification_block(cli, env, capsys):
-    mod, built = cli
+def test_cli_has_no_journal_path_option(cli):
+    mod, _ = cli
+    with pytest.raises(SystemExit):
+        mod.main(["--journal", "/tmp/x.sqlite", "status"])
+
+
+def test_cli_init_status_and_completed_verification_block(tmp_path, monkeypatch):
+    from scripts import auto_stop_ust20001_verify as mod
+    e = Env(tmp_path, monkeypatch, init=False)
+    built = []
+    monkeypatch.setattr(mod, "_broker", lambda allow_orders: built.append(allow_orders) or e.broker)
+    monkeypatch.setattr(mod.S.Settings, "from_env", classmethod(lambda cls: e.st))
     assert mod.main(["status"]) == 0
-    a = env.execute()
-    env.broker.fill(a["order_number"], 1)
-    env.reconcile()
-    assert mod.main(["execute", "--ticker", "T", "--price", "49.75",
-                     "--confirm", "SELL:T:1@49.75:account1"]) == 2
-    assert built == [] and "이미 완료" in capsys.readouterr().err
+    assert mod.main(["preflight", "--ticker", "T"]) == 2           # init 전
+    assert mod.main(["init"]) == 0 and mod.main(["init"]) == 2
+    e.journal = V.VerifyJournal(e.st.journal_path, expected_path=e.st.journal_path)
+    a = e.execute()
+    e.broker.fill(a["order_number"], 1)
+    e.reconcile()
+    plan_approval = "SELL:T:1@49.75:account1:J" + e.journal.identity["id"][:8] + ":N12345678"
+    assert mod.main(["execute", "--ticker", "T", "--price", "49.75", "--confirm", plan_approval]) == 2
+    assert built == []

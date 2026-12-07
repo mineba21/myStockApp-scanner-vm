@@ -1,13 +1,20 @@
 #!/usr/bin/env python3
 """UST20001_SELL 1주 실매도 검증 (일회성). 실제 주문은 별도 사용자 승인 후에만 실행한다.
 
-절차 (docs/auto_stop_sell.md "UST20001 1주 실매도 검증"):
+저널은 환경변수 SCANNER_ORDER_JOURNAL_PATH 의 운영 저널만 쓴다 (경로 인자 없음). 모든 기록은 그 저널의 auto_stop_runtime
+'verify:*' 키와 <저널>.ust20001_verify/ 증거 디렉터리에 남는다 (docs/auto_stop_sell.md "1주 실매도 검증 스크립트").
+
+절차:
+  0) python -m scripts.auto_stop_ust20001_verify init
+       최초 1회. 검증 식별자와 증거 디렉터리(0700)를 만든다. 기존 식별자·검증 기록·증거 파일이 있으면 거부한다.
+       주문·조회 없음. 실행(execute)과 분리된 단계다.
   1) python -m scripts.auto_stop_ust20001_verify preflight --ticker XYZ
-       읽기 전용. 관리·미확정·잔고·매도가능·외부 미체결·정규장·시세를 확인하고 지정가와 승인 문자열을 출력한다.
+       읽기 전용 점검 후 지정가와 **일회용** 승인 문자열(SELL:XYZ:1@P:account1:J<저널>:N<번호>)을 발급한다.
   2) 사용자가 종목·수량(1)·가격·계좌를 확인하고 승인 문자열을 그대로 돌려준다.
-  3) python -m scripts.auto_stop_ust20001_verify execute --ticker XYZ --price 12.34 --confirm "SELL:XYZ:1@12.34:account1"
-       사전 점검을 다시 하고, 검증 저널에 기록한 뒤 ust20001 을 정확히 한 번 보낸다. 재시도하지 않는다.
-  4) python -m scripts.auto_stop_ust20001_verify reconcile
+  3) python -m scripts.auto_stop_ust20001_verify execute --ticker XYZ --price P --confirm "<승인 문자열>"
+       사전 점검을 다시 하고, 운영 저널 선점 트랜잭션에서 모든 안전 조건을 재확인한 뒤 ust20001 을 정확히 한 번 보낸다.
+       재시도하지 않는다. 같은 승인 문자열은 결과와 무관하게 다시 쓸 수 없다.
+  4) python -m scripts.auto_stop_ust20001_verify reconcile [--attempt N]
        주문내역·잔고로 접수·체결·잔고 변화를 대조하고 증거 JSON 을 저장한다 (반복 실행 가능, 주문·취소 없음).
   5) python -m scripts.auto_stop_ust20001_verify status
 
@@ -25,17 +32,9 @@ from trading.auto_stop import settings as S
 from trading.auto_stop import sell_verify as V
 
 
-def _store_and_journal(args):
-    from trading.auto_stop.schema import schema_block_reason
-    from trading.auto_stop.store import AutoStopStore
+def _journal(require_identity=True):
     path = S.Settings.from_env().journal_path
-    if not path:
-        raise V.VerifyRefused("SCANNER_ORDER_JOURNAL_PATH가 설정되지 않았습니다.")
-    reason = schema_block_reason(path)
-    if reason:
-        raise V.VerifyRefused("운영 저널 스키마 미준비: " + reason)
-    journal = V.VerifyJournal(args.journal or V.default_journal_path(path), operational_path=path)
-    return AutoStopStore(path), journal
+    return V.VerifyJournal(path, expected_path=path, require_identity=require_identity)
 
 
 def _broker(allow_orders):
@@ -49,8 +48,8 @@ def _print(obj):
 
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--journal", help="검증 저널 경로 (기본: 운영 저널 옆 auto_stop_ust20001_verify.sqlite3)")
     sub = p.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("init")
     sp = sub.add_parser("preflight")
     sp.add_argument("--ticker", required=True)
     se = sub.add_parser("execute")
@@ -63,25 +62,38 @@ def main(argv=None):
     args = p.parse_args(argv)
     settings = S.Settings.from_env()
     try:
-        store, journal = _store_and_journal(args)
+        if args.cmd == "init":
+            journal = _journal(require_identity=False)
+            _print(journal.init(time.time()))
+            print("\n검증 식별자를 만들었습니다. 주문은 보내지 않았습니다.")
+            return 0
         if args.cmd == "status":
-            _print({"journal": str(journal.path), "attempts": journal.attempts(),
-                    "block_reason": V.VerifyJournal.block_reason(journal.attempts())})
-        elif args.cmd in ("preflight", "execute"):
-            # 토큰 발급·조회 전에 거부할 수 있는 조건을 먼저 본다 (제외 종목·형식, 미종결·완료 기록)
-            V.check_ticker(args.ticker)
-            reason = V.VerifyJournal.block_reason(journal.attempts())
-            if reason:
-                raise V.VerifyRefused(reason)
-            if args.cmd == "execute" and args.confirm != V.approval_text(V.check_ticker(args.ticker), args.price):
-                raise V.VerifyRefused("승인 문자열이 일치하지 않습니다. preflight 가 출력한 문자열을 그대로 쓰세요.")
+            _print(V.status(_journal(require_identity=False)))
+            return 0
+        journal = _journal()
+        if args.cmd in ("preflight", "execute"):
+            # 토큰 발급·브로커 생성 전에 거부할 수 있는 조건을 먼저 본다 (형식·제외 종목, 식별·이력, 긴급 중지, 잠금,
+            # 미종결·완료 기록, 자동손절·Scanner 경합, 승인 문자열 발급·사용 여부, 주문 스위치)
+            ticker = V.check_ticker(args.ticker)
+            journal.gate(ticker)
+            if args.cmd == "execute":
+                price = V._price(args.price)
+                parsed = V.parse_approval(args.confirm, ticker, price)
+                problem = journal.approval_problem(args.confirm, parsed, time.time())
+                if problem:
+                    raise V.VerifyRefused(problem)
+                reason = V.order_switch_block_reason()
+                if reason:
+                    raise V.VerifyRefused(reason)
         if args.cmd == "preflight":
-            plan = V.preflight(broker=_broker(False), store=store, journal=journal, settings=settings,
+            plan = V.preflight(broker=_broker(False), journal=journal, settings=settings,
                                ticker=args.ticker, now=time.time)
-            _print(plan)
-            print(f"\n승인 문자열: {plan['approval']}\n주문은 보내지 않았습니다. 실행은 별도 승인 후 execute 로 합니다.")
+            approval = journal.issue(plan, time.time())
+            _print({**plan, "approval": approval})
+            print(f"\n승인 문자열(일회용, {V.APPROVAL_MAX_AGE_SEC}초·같은 정규장 세션): {approval}\n"
+                  "주문은 보내지 않았습니다. 실행은 별도 승인 후 execute 로 합니다.")
         elif args.cmd == "execute":
-            attempt = V.execute(broker=_broker(True), store=store, journal=journal, settings=settings,
+            attempt = V.execute(broker=_broker(True), journal=journal, settings=settings,
                                 ticker=args.ticker, price=args.price, approval=args.confirm, now=time.time)
             _print(attempt)
             print(f"\n결과: {attempt['state']}. 재시도하지 않습니다. reconcile 로 접수·체결·잔고를 대조하세요.")

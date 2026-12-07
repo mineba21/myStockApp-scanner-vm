@@ -508,6 +508,7 @@ RECOVERING ──(오류)──> FAULT          RECOVERING ──(같은·더 �
      - 포지션 `EXITING`
      - 닫히지 않은 대기 기록 `auto_stop_runtime` 의 `replace_waiting:{event}`·`order_block:{event}` (`status` ≠ `closed`) — 청산 완료 후에도 남아 있으면 차단. 해제된 기록(값이 JSON `null`)은 `AutoStopStore.runtime_keys()` 와 같은 규칙으로 제외한다. 해석할 수 없거나 객체가 아닌 기록은 거부한다 (2026-12-05 PR #17 리뷰 P2).
      - 판정에 쓰는 mode 는 주문·이벤트·포지션 중 하나라도 LIVE 이면 LIVE 로 본다 (불일치 시 막는 쪽).
+     - UST20001 1주 검증 매도 잠금 `auto_stop_runtime.verify:lock:account1` 이 같은 종목 (2026-12-07 Codex 통합 리뷰). 사유 `ust20001_verify_in_flight`. 해석할 수 없으면 fail closed. 아래 "1주 실매도 검증 스크립트" 참고.
   5. Fail closed:
      - 필수 표(`auto_stop_positions`·`auto_stop_exit_events`·`auto_stop_orders`·`auto_stop_runtime`)가 일부만 있거나, 표가 아닌 객체이거나, TEMP 에만 이름이 있거나, 조회가 실패하면 거부한다 (`auto_stop_journal_unreadable`).
      - 표가 **모두** 없고 `auto_stop_` 객체도 없으면 Migration 이전 저널이다. `AUTO_STOP_US_MODE` 가 LIVE 가 아닐 때만 허용하고, LIVE 이면 거부한다.
@@ -1024,32 +1025,78 @@ SHADOW 보고에는 `shadow` 항목이 붙는다.
 - **대상 제외**:
   - CINF·EVRG (코드에 고정).
   - 자동 손절 포지션이 ACTIVE·EXITING·NEEDS_REVIEW인 종목. SHADOW 포지션도 잔고 대조가 깨지므로 제외한다.
-  - 자동 손절 미확정 주문이 있는 종목.
+  - 자동 손절 미확정 주문·열린 청산 이벤트가 있는 종목.
   - Scanner 미확정·미체결 매수가 있는 종목. Scanner 저널을 읽지 못해도 거부한다.
-- **전송 직전 확인** (`preflight`, `execute`에서 다시 실행):
+- **사전 점검** (`preflight`, `execute`에서 다시 실행. 최종 판단은 아래 실행 선점에서 다시 한다):
   - 정규장이고 cutoff 이전.
   - 잔고 조회가 `complete=True`이고 행이 하나이며, 보유수량 ≥ 1, 매도가능수량 ≥ 1, 매도가능수량 ≤ 보유수량.
-  - 당일·전일 주문내역에 OPEN·PARTIAL·UNKNOWN·MODIFIED 주문이 없음.
+  - 주문내역 조건(아래 "사전 점검 주문내역 조건").
   - 거래소 확정 시세와 재조회 시세가 모두 `validate_detail`을 통과하고 서로 일치함.
   - 기준가 ≥ $1, 주문 금액 상한 이하.
-- **승인**: 문자열 `SELL:<종목>:1@<가격>:account1`이 정확히 일치해야 한다. 승인 가격은 다음 두 조건을 만족해야 하며, 어긋나면 preflight를 다시 실행해 새로 승인받는다.
-  - 전송 직전 기준가 이하. 기준가보다 높으면 체결 검증이 되지 않는다.
-  - 전송 직전에 계산한 지정가와 차이가 1% 이내.
-- **영속 저널**: 운영 저널 옆의 별도 SQLite 파일 `auto_stop_ust20001_verify.sqlite3`(권한 600)을 쓴다.
-  - 운영 자동 손절 저널과 같은 파일이면 거부한다. 운영 저널에는 읽기만 한다.
-  - 쓰기 트랜잭션(`BEGIN IMMEDIATE`) 안에서 차단 조건을 다시 확인한 뒤 `SENDING`을 커밋하고, 그 직후 한 번 전송한다.
-  - 상태: `SENDING` → `SUBMITTED` | `UNKNOWN` | `REJECTED` | `NOT_SENT` → (대조) `FILLED` → `VERIFIED` | `CANCELLED` | `REVIEW`.
-  - 새 시도는 기존 기록이 모두 `REJECTED`·`NOT_SENT`·`CANCELLED`(증권사에 살아 있는 주문이 없음이 확정된 상태)일 때만, 새 승인으로 최대 3회까지 허용한다.
-  - `VERIFIED` 이후에는 재실행을 영구히 거부한다.
-- **결과 불명**: `OrderUnknown`, 예외, 주문번호 누락은 `UNKNOWN`으로 기록하고 재시도하지 않는다. `reconcile`은 주문내역 후보만 기록하고 자동으로 채택하지 않는다. 사람이 증권사 앱으로 확인한다.
+- **저장 위치 (2026-12-07 Codex 통합 리뷰 반영, 별도 검증 저널 폐지)**: 모든 검증 기록은 **운영 저널**(`SCANNER_ORDER_JOURNAL_PATH`, 환경변수로만 지정)의 `auto_stop_runtime` 키에 둔다. DDL은 없고 저널 전용 Migration도 그대로다. 운영 저널 파일은 새로 만들지 않는다(`mode=rw`).
+
+  | 키 | 의미 |
+  |---|---|
+  | `verify:journal_identity` | `init`이 한 번만 만드는 저널 식별자 `{id, path, created_at}` |
+  | `verify:issued:<번호>` | `preflight`가 발급한 일회용 승인. 실행 선점 때 소진(JSON null) |
+  | `verify:approval:<승인 문자열>` | 사용된 승인. PRIMARY KEY라 같은 승인은 결과(거부 포함)와 무관하게 다시 쓸 수 없다 |
+  | `verify:attempt:<n>` | 시도 기록 |
+  | `verify:lock:account1` | 계좌 단위 영속 선점 `{attempt, ticker, state}` (`trading/auto_stop/verify_lock.py`) |
+
+- **증거 디렉터리**: `<운영 저널 파일명>.ust20001_verify/` (권한 700). `init`이 `identity.json`(저널 식별자 사본)을 쓴다. 시도별 증거 `auto_stop_ust20001_verify_attempt<N>.json`(권한 600, 저널 식별자 포함, 토큰·계좌번호 없음).
+- **저널 식별·이력 확인 (fail closed)**: `preflight`·`execute`·`reconcile`은 다음이 모두 맞아야 진행한다. 하나라도 어긋나면 이력을 확정할 수 없다고 보고 실행하지 않는다.
+  - 운영 저널이 있고 설정 경로와 같으며, 저널 전용 스키마가 준비돼 있고, `PRAGMA quick_check`가 `ok`.
+  - 식별자가 있고, 식별자의 경로가 현재 저널 경로와 같다(복사·이동된 저널 거부).
+  - 증거 디렉터리 `identity.json`이 식별자와 같다(저널 삭제 후 재생성, 증거 디렉터리 삭제 거부).
+  - 모든 증거 파일의 저널 식별자가 같고, 증거 파일의 시도가 저널에 있으며, 증거가 VERIFIED이면 저널도 VERIFIED.
+  - 시도·잠금 기록을 해석할 수 있다.
+- **`init` (실행과 분리된 최초 1회 단계)**: 식별자가 이미 있거나, 식별자 없이 `verify:*` 기록이 있거나, 증거 디렉터리에 파일이 있으면 거부한다. 주문·조회를 하지 않는다. 그래서 운영 저널을 지우고 다시 만들어도 이전 증거가 남아 있으면 새 식별자를 만들 수 없고, 검증 매도를 다시 보낼 수 없다.
+- **승인**: `preflight`가 발급한 `SELL:<종목>:1@<가격>:account1:J<저널 식별자 앞 8자>:N<일회용 번호 8자>`이 정확히 일치해야 한다.
+  - 발급 후 3600초 이내, 같은 정규장 세션, 미소진·미사용이어야 한다.
+  - 명시적 거부(`REJECTED`) 뒤에도 같은 승인으로는 다시 보내지 않는다. 새 `preflight`와 새 사용자 승인이 필요하다.
+  - 승인 가격은 다음을 모두 만족해야 한다.
+    - 전송 직전 기준가 이하.
+    - 전송 직전 계산 지정가와 차이 1% 이내.
+    - **승인 가격 × 1주(실제 전송 가격·수량)가 주문 금액 상한 이하.**
+- **실행 선점 (전송 직전 최종 확인)**: 운영 저널 `BEGIN IMMEDIATE` 한 트랜잭션에서 **잠금 획득 후 시각**으로 다음을 모두 다시 확인한다. 통과하면 시도(`SENDING`)·사용 승인·잠금을 함께 커밋하고, 커밋 직후 다른 DB·API 작업 없이 한 번 전송한다.
+  - 저널 식별·이력.
+  - 영속 긴급 중지(kill switch).
+  - 주문 스위치 `KIWOOM_WEB_ENABLED`·`KIWOOM_TRADING_ENABLED`·`ACCOUNT1_ORDER_ENABLED`.
+  - 검증 잠금 없음, 시도 이력(VERIFIED 없음, 미종결 없음, 3회 미만).
+  - 승인 발급·미사용·만료·세션.
+  - 같은 종목 자동손절 포지션(ACTIVE·EXITING·NEEDS_REVIEW, 모든 모드), 미확정 주문(모든 모드), 열린 청산 이벤트, `buy_guard` LIVE 판정이 없음.
+  - Scanner 미확정 매수 없음(저널을 읽지 못해도 거부).
+  - 정규장 cutoff 이전이고 사전 점검과 같은 세션.
+  - 사전 점검(잔고·주문내역·시세) 30초 이내.
+  - 시세 `validate_detail` 재통과(시세 나이 한도).
+  - 전송 가격·금액 상한, 보유·매도가능 1주 이상.
+- **계좌·종목 단위 영속 선점 (Scanner 매수·일반 자동손절·검증 공통)**: 세 경로가 같은 운영 저널 파일의 `BEGIN IMMEDIATE`로 직렬화되어, 먼저 커밋한 쪽을 나중 쪽이 본다. 프로세스가 달라도 같다.
+  - 검증 → 자동손절: `Engine.scanner_block_db`(매도 사전 검사와 최종 선점 게이트가 같은 판단)가 같은 종목 잠금이면 `verify_in_flight`로 차단하고 URGENT 알림을 낸다. 잠금 기록을 해석할 수 없으면 모든 종목에 대해 `verify_lock_unreadable`로 차단한다.
+  - 검증 → Scanner 매수: `buy_guard.auto_stop_buy_block_db`가 같은 종목 잠금이면 `ust20001_verify_in_flight`로 차단한다. 해석 불가는 `auto_stop_journal_unreadable`(fail closed).
+  - 자동손절·Scanner → 검증: 실행 선점이 같은 종목 포지션·미확정 주문·이벤트·Scanner 미확정을 보고 거부한다.
+  - 차단된 경로는 브로커 호출 0회다.
+  - 잠금은 `SENDING`·`SUBMITTED`·`UNKNOWN`·`REVIEW` 동안 유지된다. 시간 경과·프로세스 종료·재시작으로 풀리지 않는다. `NOT_SENT`·`REJECTED`·`CANCELLED`·`FILLED`·`VERIFIED`로 바뀌는 같은 트랜잭션에서만 해제한다(JSON null).
+- **상태**: `SENDING` → `SUBMITTED` | `UNKNOWN` | `REJECTED` | `NOT_SENT` → (대조) `FILLED` → `VERIFIED` | `CANCELLED` | `REVIEW`. 새 시도는 기존 기록이 모두 `REJECTED`·`NOT_SENT`·`CANCELLED`일 때만, 새 승인으로 최대 3회까지 허용한다. `VERIFIED` 이후 재실행은 영구히 거부한다.
+- **결과 불명**: `OrderUnknown`, 예외, 주문번호 누락은 `UNKNOWN`으로 두고 잠금을 유지한다. 재시도하지 않는다. `reconcile`은 사전 점검 이후 새로 생긴 같은 종목 매도 후보만 기록하고 자동으로 채택하지 않는다.
+  - `UNKNOWN`·`REVIEW` 해제는 사람이 증권사 주문내역을 확인한 뒤 별도 승인 절차로 한다. 이 스크립트에는 해제 명령이 없다. 직접 SQL로 상태를 바꾸지 않는다.
+- **사전 점검 주문내역 조건**: 당일·전일 주문내역과 미국 거래일 전체 주문내역(`order_history`, ust21150)에서 다음을 확인한다.
+  - 같은 종목 미체결·불명 주문이 없어야 한다.
+  - 같은 종목 매도(또는 방향 불명) 이력이 없어야 한다. 예외는 이전 검증 시도의 체결 0주 취소·거부 확정 행뿐이다.
+  - 그 시점에 있던 주문(날짜, 번호)은 `preexisting_orders`로 기록한다.
 - **대조** (`reconcile`, 읽기 전용, 반복 실행 가능):
-  - `ExecutionEvidence.lookup`으로 주문번호·종목·방향·수량·가격·시각을 고유하게 대조한다.
-  - FILLED 1/1이고 잔고가 사전 보유수량 − 1이면 `VERIFIED`.
-  - 잔고가 맞지 않으면 `FILLED`로 남겨 다시 대조한다.
-  - 미체결이면 상태를 유지하고 수동으로 대응한다. 스크립트는 취소하지 않는다.
-  - 결과마다 증거 JSON `auto_stop_ust20001_verify_attempt<N>.json`(권한 600, 토큰·계좌번호 없음)을 저장한다.
+  - 전송 시각의 **미국 거래일** 주문내역만 조회한다. 전일의 같은 번호 주문을 섞지 않는다.
+  - 주문번호가 정확히 하나여야 한다. 둘 이상이면 `REVIEW`, 없으면 상태를 유지한다(`unmatched`).
+  - 사전 점검 때 이미 있던 번호이면 `REVIEW`.
+  - 종목·방향(SELL)·수량 1·가격(승인 가격)·계좌(account1)·시각(전송 −1초~+120초. ord_dt는 미국 거래일, ord_time은 KST라 하루 보정 허용)이 모두 일치해야 한다. 하나라도 다르면 `REVIEW`.
+  - 상태와 수량이 맞아야 한다.
+    - FILLED = 체결 1·잔량 0.
+    - CANCELLED·REJECTED = 체결 0·잔량 0.
+    - OPEN = 체결 0·잔량 1. 이 경우 `SUBMITTED`를 유지한다(취소하지 않음).
+    - 그 밖이거나 모순이면 `REVIEW`(잠금 유지). `FILLED` 기록 뒤에 다른 상태가 보이면 `REVIEW`로 바꾸고 다시 잠근다.
+  - `VERIFIED` 조건은 세 가지다. 위 FILLED 확인, 사전 점검 이후 같은 종목의 다른 주문이 없음(있으면 `balance_unattributable`, `FILLED` 유지), 잔고 = 사전 보유수량 − 1. 현재 주문이 OPEN이면 과거 체결 행이나 별도 잔고 감소가 있어도 VERIFIED가 아니다.
+- **긴급 중지와 상태 조회**: `status`는 시도마다 `broker_sent`를 표시한다(전송됨·전송 거부·미전송·전송 여부 불명). 긴급 중지 중에는 새 시도를 만들지 않고, 이미 전송된 시도의 `reconcile`(조회)만 계속한다.
 - **스위치**: `KIWOOM_WEB_ENABLED`, `KIWOOM_TRADING_ENABLED`, `ACCOUNT1_ORDER_ENABLED`가 켜져 있어야 한다. 다른 주문 경로와 같은 기준이다. `AUTO_STOP_US_MODE`와 검증 플래그는 보지도 바꾸지도 않는다. 이 스위치들이 다른 주문 경로도 함께 연다는 점은 runbook `C-3` 표로 확인한다.
-- **CLI 동작**: 제외 종목, 승인 문자열 불일치, 미종결·완료 기록처럼 미리 거부할 수 있는 조건은 토큰을 발급하거나 브로커를 만들기 전에 거부한다.
+- **CLI**: `init` / `preflight` / `execute` / `reconcile` / `status`. 저널 경로 인자는 없다. 다음 조건은 토큰 발급·브로커 생성 전에 거부한다: 제외 종목·형식, 저널 식별·이력, 긴급 중지, 잠금, 미종결·완료 기록, 자동손절·Scanner 경합, 승인 형식·발급·사용 여부, 주문 스위치.
 - **완료 후**: `VERIFIED` 증거를 사람이 확인한 뒤, 별도 승인으로 운영자가 `AUTO_STOP_US_VERIFIED_CONTRACTS`에 `UST20001_SELL`을 추가한다.
 
 ## 백테스트와 실거래 차이
