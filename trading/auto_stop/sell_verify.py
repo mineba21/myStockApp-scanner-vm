@@ -806,9 +806,11 @@ def reconcile(*, broker, journal: VerifyJournal, now, attempt_id=None) -> dict:
 def _own_signature(r):
     """같은 주문으로 귀속한 관측끼리 비교하는 전체 신원·상태: 어느 하나라도 다르면 같은 관측이라고 보지 않는다."""
     try:
-        price = str(Decimal(str(r.get("price"))))
+        price = Decimal(str(r.get("price")))                 # 수치 비교 (49.75 == 49.750)
+        if not price.is_finite():
+            raise InvalidOperation
     except (InvalidOperation, ValueError):
-        price = repr(r.get("price"))
+        price = ("unparseable", repr(r.get("price")))        # 해석 불가 값은 어떤 유효 가격과도 같지 않다
     try:
         at = float(r.get("ordered_at"))
     except (TypeError, ValueError):
@@ -855,15 +857,24 @@ def _judge_rows(broker, a, pre, us_day, report, now):
         partial["day_orders"] = broker.day_orders(ticker)
         return {d: partial[d] for d in days}, partial["day_orders"]
 
+    key, new = None, (lambda r: tuple(_order_key(r)) not in pre)          # noqa: E731
+    partial = {}
     try:
         number = normalize_order_number(a["order_number"])
-        history, recent = read()
+        key = (us_day, number)
+        history, recent = read(partial)
     except Exception as exc:
         report["lookup_error"] = str(exc)[:200]
+        if a["state"] == "FILLED" and key is not None:
+            # 이미 FILLED(잠금 해제)인 시도: 중간 실패 전에 읽은 원주문 번호 행이 전량 체결과 충돌하면 조회 실패와 무관하게
+            # REVIEW 로 다시 잠근다. SUBMITTED 는 잠금이 유지되므로 상태를 바꾸지 않는다.
+            bad = [r for rows in partial.values() for r in rows if r.get("order_number") == number and (
+                (tuple(_order_key(r)) != key and new(r)) or (tuple(_order_key(r)) == key and (
+                    _identity_problem(r, a) or OC.classify(r)[0] != OC.CLOSED or str(r.get("state")) != "FILLED")))]
+            if bad:
+                return review("FILLED 기록 뒤 조회(일부)에서 전량 체결과 충돌하는 관측이 있습니다", bad)
         return None, "unmatched", None
     report["history_days"] = days
-    key = (us_day, number)
-    new = lambda r: tuple(_order_key(r)) not in pre                       # noqa: E731
 
     def own(history, recent):
         """원주문 관측: (주 조회 행, 같은 키 다른 조회 행, 다른 거래일 같은 번호 행, 전체 행)."""

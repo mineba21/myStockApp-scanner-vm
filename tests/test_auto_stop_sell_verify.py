@@ -1495,3 +1495,54 @@ def test_codex_cr2_mirror_time_differs_in_first_read_is_review(env):
     env.broker.external = [dict(row, ordered_at=row["ordered_at"] + 30)]
     out = env.reconcile()
     assert out["verdict"] == "review" and env.lock()["state"] == "REVIEW"
+
+
+# ── Codex 코드 리뷰 3회차(2748719) 지적 반영 ──────────────────────────────────────────────
+def _filled_with_balance_mismatch(env):
+    a = env.execute()
+    env.broker.fill(a["order_number"], 1)
+    env.broker.holding["T"]["qty"] += 1                         # 잔고 미반영 → FILLED(잠금 해제), VERIFIED 아님
+    out = env.reconcile()
+    assert out["verdict"] == "balance_mismatch" and out["attempt"]["state"] == "FILLED" and env.lock() is None
+    return a
+
+
+def test_codex_cr3_filled_attempt_partial_read_with_open_row_relocks(env):
+    a = _filled_with_balance_mismatch(env)
+    env.broker.rows[a["order_number"]].update(state="OPEN", filled_quantity=0, remaining_quantity=1)
+
+    def day_orders(ticker):
+        raise KiwoomError("timeout")
+    env.broker.day_orders = day_orders
+    out = env.reconcile()
+    assert out["verdict"] == "review" and out["attempt"]["state"] == "REVIEW" and env.lock()["state"] == "REVIEW"
+
+
+def test_codex_cr3_filled_attempt_partial_read_consistent_stays_filled(env):
+    a = _filled_with_balance_mismatch(env)
+
+    def day_orders(ticker):
+        raise KiwoomError("timeout")
+    env.broker.day_orders = day_orders
+    out = env.reconcile()
+    assert out["verdict"] == "unmatched" and out["attempt"]["state"] == "FILLED"
+
+
+def test_codex_cr3_submitted_partial_read_keeps_lock(env):
+    a = env.execute()
+    env.broker.day_orders = lambda ticker: (_ for _ in ()).throw(KiwoomError("timeout"))
+    out = env.reconcile()
+    assert out["verdict"] == "unmatched" and env.lock()["state"] == "SUBMITTED"
+
+
+def test_codex_cr3_equivalent_price_notation_still_verifies(env):
+    a, out = _reread_changes(env, lambda r: r.update(price=str(r["price"]) + "0"))
+    assert out["verdict"] == "verified" and out["attempt"]["state"] == "VERIFIED"
+
+
+def test_codex_cr3_unparseable_price_never_matches():
+    base = {"order_number": "1", "ticker": "T", "side": "SELL", "account": "account1", "ordered_at": 1.0,
+            "state": "FILLED", "quantity": 1, "filled_quantity": 1, "remaining_quantity": 0}
+    assert V._own_signature({**base, "price": "49.75"}) == V._own_signature({**base, "price": "49.750"})
+    assert V._own_signature({**base, "price": "x"}) != V._own_signature({**base, "price": "49.75"})
+    assert V._own_signature({**base, "price": "NaN"}) != V._own_signature({**base, "price": "49.75"})
