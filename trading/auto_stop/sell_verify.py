@@ -803,6 +803,20 @@ def reconcile(*, broker, journal: VerifyJournal, now, attempt_id=None) -> dict:
     return report
 
 
+def _own_signature(r):
+    """같은 주문으로 귀속한 관측끼리 비교하는 전체 신원·상태: 어느 하나라도 다르면 같은 관측이라고 보지 않는다."""
+    try:
+        price = str(Decimal(str(r.get("price"))))
+    except (InvalidOperation, ValueError):
+        price = repr(r.get("price"))
+    try:
+        at = float(r.get("ordered_at"))
+    except (TypeError, ValueError):
+        at = repr(r.get("ordered_at"))
+    return (str(r.get("order_number")), str(r.get("ticker")), str(r.get("side")), str(r.get("account")), price, at,
+            str(r.get("state")), OC.quantities(r))
+
+
 def _ticker_signature(rows, ticker):
     return sorted((tuple(_order_key(r)), str(r.get("side")), str(r.get("state")), OC.quantities(r))
                   for r in rows if r.get("ticker") == ticker)
@@ -833,8 +847,13 @@ def _judge_rows(broker, a, pre, us_day, report, now):
     # 조회 기간: 전송 시각과 대조 시각 각각의 미국 거래일·KST 날짜 (날짜 계약이 어느 쪽이든 그 사이 주문을 모두 포함).
     days = sorted(set(_history_days(a["sent_at"])) | set(_history_days(t)))
 
-    def read():
-        return {d: broker.order_history(d) for d in days}, broker.day_orders(ticker)
+    def read(partial=None):
+        """조회별 결과를 partial 에 쌓으며 읽는다 (중간 실패 시 이미 읽은 행을 버리지 않기 위함)."""
+        partial = {} if partial is None else partial
+        for d in days:
+            partial[d] = broker.order_history(d)
+        partial["day_orders"] = broker.day_orders(ticker)
+        return {d: partial[d] for d in days}, partial["day_orders"]
 
     try:
         number = normalize_order_number(a["order_number"])
@@ -868,8 +887,8 @@ def _judge_rows(broker, a, pre, us_day, report, now):
             problem = _identity_problem(r, a)
             if problem:
                 return f"주문 식별 불일치: {problem}", [r]
-        if len({(str(r.get("state")), OC.quantities(r)) for r in primary + mirror}) > 1:
-            return "같은 거래일·주문번호의 조회 결과가 서로 다릅니다", primary + mirror
+        if len({_own_signature(r) for r in primary + mirror}) > 1:
+            return "같은 거래일·주문번호의 조회 결과(상태·수량·가격·계좌·시각)가 서로 다릅니다", primary + mirror
         return None
 
     primary, mirror, other_date, everything = own(history, recent)
@@ -903,17 +922,27 @@ def _judge_rows(broker, a, pre, us_day, report, now):
             return "FILLED", bal["verdict"], fill
         # 잔고 조회 뒤 주문내역을 다시 읽는다. 원주문은 첫 조회와 같은 판정(귀속·식별·관측 일치)을 다시 통과하고 여전히
         # 같은 전량 체결이어야 한다. 아니면 체결 증거가 흔들린 것이므로 REVIEW (잠금 유지).
+        partial = {}
         try:
-            history2, recent2 = read()
+            history2, recent2 = read(partial)
         except Exception as exc:
-            report.update(lookup_error=str(exc)[:200], note="잔고 확인 뒤 주문내역 재조회 실패 — VERIFIED 보류.")
-            return "FILLED", "balance_unattributable", fill
+            # 재조회가 불완전하면 체결 증거와 충돌하는지 판단할 수 없다. 이미 읽은 원주문 행이 충돌하면 REVIEW, 아니면
+            # 상태를 바꾸지 않는다 (잠금 유지, 다시 대조).
+            seen = [r for k, rows in partial.items() for r in rows if r.get("order_number") == number]
+            bad = [r for r in seen if _own_signature(r) != _own_signature(row)]
+            if bad:
+                return review("잔고 확인 뒤 재조회(일부)에서 검증 주문 관측이 첫 조회와 다릅니다", bad)
+            report.update(lookup_error=str(exc)[:200],
+                          note="잔고 확인 뒤 주문내역 재조회가 끝나지 않아 체결 증거를 확정하지 않습니다. 상태·잠금 유지, 다시 대조하세요.")
+            return None, "reread_incomplete", None
         primary2, mirror2, other2, after = own(history2, recent2)
         found = own_problem(primary2, mirror2, other2)
         if found:
             return review(f"잔고 확인 뒤 재조회: {found[0]}", found[1])
-        if (str(primary2[0].get("state")), OC.quantities(primary2[0])) != (state, OC.quantities(row)):
-            return review("잔고 확인 뒤 재조회에서 검증 주문 상태·수량이 바뀌었습니다", primary2 + mirror2)
+        changed = [r for r in primary2 + mirror2 if _own_signature(r) != _own_signature(row)]
+        if changed:
+            return review("잔고 확인 뒤 재조회에서 검증 주문 관측(상태·수량·가격·계좌·시각)이 첫 조회와 다릅니다",
+                          [row] + changed)
         # 대조가 길어져 거래일·조회 기간이 바뀌었으면 마지막 조회 시각 기준으로 다시 판단한다.
         t_end = now()
         if _us_day(t_end) != us_day:

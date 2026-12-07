@@ -1435,3 +1435,63 @@ def test_codex_cr1_reconcile_crossing_kst_midnight_needs_rerun(env):
     env.broker.holdings = holdings
     out = env.reconcile()
     assert out["verdict"] == "balance_unattributable" and out["attempt"]["state"] == "FILLED"
+
+
+# ── Codex 코드 리뷰 2회차(a0d2d9b) 지적 반영 ──────────────────────────────────────────────
+def test_codex_cr2_reread_partial_failure_after_open_row_is_review(env):
+    """재조회: order_history 가 OPEN 을 돌려준 뒤 day_orders 가 실패. 이미 읽은 OPEN 행을 버리고 FILLED 로 잠금 해제하면 안 된다."""
+    a = env.execute()
+    n = a["order_number"]
+    env.broker.fill(n, 1)
+    orig_h, orig_d, calls = env.broker.holdings, env.broker.day_orders, {"bal": 0}
+
+    def holdings():
+        calls["bal"] += 1
+        res = orig_h()
+        env.broker.rows[n].update(state="OPEN", filled_quantity=0, remaining_quantity=1)
+        return res
+
+    def day_orders(ticker):
+        if calls["bal"]:
+            raise KiwoomError("timeout")
+        return orig_d(ticker)
+    env.broker.holdings, env.broker.day_orders = holdings, day_orders
+    out = env.reconcile()
+    assert out["verdict"] == "review" and out["attempt"]["state"] == "REVIEW" and env.lock()["state"] == "REVIEW"
+
+
+def test_codex_cr2_reread_failure_keeps_state_and_lock(env):
+    a = env.execute()
+    env.broker.fill(a["order_number"], 1)
+    orig_h, orig_d, calls = env.broker.holdings, env.broker.day_orders, {"bal": 0}
+
+    def holdings():
+        calls["bal"] += 1
+        return orig_h()
+
+    def day_orders(ticker):
+        if calls["bal"]:
+            raise KiwoomError("timeout")
+        return orig_d(ticker)
+    env.broker.holdings, env.broker.day_orders = holdings, day_orders
+    out = env.reconcile()
+    assert out["verdict"] == "reread_incomplete" and out["attempt"]["state"] == "SUBMITTED"
+    assert env.lock()["state"] == "SUBMITTED"
+    env.broker.day_orders = orig_d                              # 조회 회복 후 다시 대조하면 정상 검증
+    assert env.reconcile()["verdict"] == "verified" and env.lock() is None
+
+
+@pytest.mark.parametrize("delta", [60, 30, -0.5])
+def test_codex_cr2_reread_order_time_shift_inside_window_is_review(env, delta):
+    """두 시각이 모두 전송 허용 범위 안이어도, 같은 주문의 관측 시각이 바뀌면 같은 관측이 아니다."""
+    a, out = _reread_changes(env, lambda r: r.update(ordered_at=r["ordered_at"] + delta))
+    assert out["verdict"] == "review" and out["attempt"]["state"] == "REVIEW" and env.lock()["state"] == "REVIEW"
+
+
+def test_codex_cr2_mirror_time_differs_in_first_read_is_review(env):
+    a = env.execute()
+    env.broker.fill(a["order_number"], 1)
+    row = env.broker.rows[a["order_number"]]
+    env.broker.external = [dict(row, ordered_at=row["ordered_at"] + 30)]
+    out = env.reconcile()
+    assert out["verdict"] == "review" and env.lock()["state"] == "REVIEW"
