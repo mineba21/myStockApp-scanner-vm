@@ -207,3 +207,93 @@ def test_classify_unit():
                 r("PARTIAL", 2, 0, 2), r("OPEN", 0, 0, 0), r("FILLED", 1, 2, 0), r("OPEN", 1, 0, -1),
                 {**r("FILLED", filled=1), "quantity": True}, {**r("FILLED", filled=1), "quantity": "1.0"}):
         assert classify(bad)[0] == CONTRADICTION, bad
+
+
+# ── 2026-12-08 Codex 재리뷰(d1908a4) P1: 자기 주문으로 귀속돼도 상태·수량 검사를 건너뛰지 않는다 ─────────────
+def _padded(h):
+    """실어댑터처럼 9자리 주문번호를 돌려주는 모의 매도."""
+    raw_sell = h.broker.sell
+
+    def sell(*args):
+        number = raw_sell(*args)["order_number"]
+        padded = number.zfill(9)
+        h.broker.rows[padded] = h.broker.rows.pop(number)
+        h.broker.rows[padded]["order_number"] = padded
+        return {"order_number": padded}
+    h.broker.sell = sell
+
+
+def _sold_then_new_position(tmp_path, monkeypatch):
+    h = Harness(tmp_path, monkeypatch, replace_enabled=False)
+    _padded(h)
+    first = h.add()
+    trigger(h)
+    n = h.orders()[0]["order_number"]
+    h.broker.fill(n, 10)
+    h.tick()
+    assert h.pos(first)["state"] == "SOLD" and h.orders()[0]["state"] == "FILLED"
+    h.broker.holding["T"].update(qty=10, sellable=10)
+    return h, n, h.add()
+
+
+def _alert_text(h):
+    return " ".join(str(a) for a in h.store.recent_alerts(50))
+
+
+@pytest.mark.parametrize("state,filled,remaining,block", [
+    ("OPEN", 0, 10, "own_state_conflict"),          # 저널 FILLED / 브로커 OPEN·잔여 10
+    ("REJECTED", 0, 1, "own_contradiction"),        # REJECTED 인데 잔여 1 (상태·수량 모순)
+    ("REJECTED", 0, 0, "own_state_conflict"),       # 종결끼리라도 저널 FILLED ≠ 브로커 REJECTED
+    ("CANCELLED", 0, 0, "own_state_conflict"),
+    ("PARTIAL", 4, 6, "own_state_conflict"),
+    ("UNKNOWN", 0, 10, "own_state_conflict"),
+    ("FILLED", 9, 0, "own_contradiction"),          # FILLED 인데 체결 9/10
+])
+def test_own_terminal_order_conflicting_with_broker_blocks_new_sell(tmp_path, monkeypatch, state, filled,
+                                                                      remaining, block):
+    """수정 전: 앞선 내부 매도가 FILLED 로 종결된 뒤 같은 번호가 브로커에서 OPEN·잔여 10 또는 REJECTED·잔여 1 로
+    보여도 내부 주문이라는 이유로 건너뛰고 새 10주 매도를 보냈다."""
+    h, n, second = _sold_then_new_position(tmp_path, monkeypatch)
+    h.broker.external = [row(n, state, qty=10, filled=filled, remaining=remaining)]
+    trigger(h, "40.00")
+    assert [s["qty"] for s in h.broker.sells] == [10], "충돌 시 신규 브로커 매도 0회"
+    assert h.event(second)["state"] == "NEEDS_REVIEW"
+    assert block in _alert_text(h)
+    assert h.orders()[0]["state"] == "FILLED"           # 저널 상태를 임의로 고치지 않는다
+
+
+def test_own_terminal_order_consistent_with_broker_allows_new_sell(tmp_path, monkeypatch):
+    h, n, second = _sold_then_new_position(tmp_path, monkeypatch)
+    h.broker.external = [row(n, "FILLED", qty=10, filled=10, remaining=0)]
+    trigger(h, "40.00")
+    assert [s["qty"] for s in h.broker.sells] == [10, 10]
+
+
+def test_own_order_quantity_mismatch_blocks(tmp_path, monkeypatch):
+    h, n, second = _sold_then_new_position(tmp_path, monkeypatch)
+    h.broker.external = [row(n, "FILLED", qty=12, filled=12, remaining=0)]
+    trigger(h, "40.00")
+    assert [s["qty"] for s in h.broker.sells] == [10] and "own_state_conflict" in _alert_text(h)
+
+
+def test_own_order_same_number_other_day_is_external(tmp_path, monkeypatch):
+    """다른 거래일의 같은 번호는 자기 주문이 아니다: 외부 규칙(종결이면 통과, 살아 있으면 차단)으로 판정."""
+    h, n, second = _sold_then_new_position(tmp_path, monkeypatch)
+    h.broker.external = [row(n, "OPEN", qty=10, day="20261120")]
+    trigger(h, "40.00")
+    assert [s["qty"] for s in h.broker.sells] == [10] and "external_live" in _alert_text(h)
+
+
+def test_own_conflict_unit():
+    from trading.auto_stop.engine import Engine
+    from trading.auto_stop import order_consistency as OC
+    mine = {"state": "SUBMITTED", "requested_qty": 10, "filled_qty": 0}
+    live = {"state": "OPEN", "quantity": 10, "filled_quantity": 0, "remaining_quantity": 10}
+    assert Engine._own_order_conflict(mine, live, OC.classify(live)[0]) is None          # 정상 추적 중
+    part = {"state": "PARTIAL", "quantity": 10, "filled_quantity": 3, "remaining_quantity": 7}
+    assert Engine._own_order_conflict({**mine, "state": "CANCEL_PENDING"}, part, OC.classify(part)[0]) is None
+    done = {"state": "CANCELLED", "quantity": 10, "filled_quantity": 3, "remaining_quantity": 0}
+    ok = {"state": "CANCELLED", "requested_qty": 10, "filled_qty": 3}
+    assert Engine._own_order_conflict(ok, done, OC.classify(done)[0]) is None             # 부분체결 후 취소 확정
+    assert "체결 수량" in Engine._own_order_conflict({**ok, "filled_qty": 2}, done, OC.classify(done)[0])
+    assert "NOT_SENT" in Engine._own_order_conflict({**ok, "state": "NOT_SENT"}, done, OC.classify(done)[0])
