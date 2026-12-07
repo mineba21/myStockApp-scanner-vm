@@ -286,7 +286,7 @@ LIVE 전송에는 `KIWOOM_TRADING_ENABLED=true`와 `ACCOUNT1_ORDER_ENABLED=true`
    - 먼저 `status`를 실행해 다음을 확인한다: `identity=null`, 시도 0건, 증거 디렉터리 `<저널 파일명>.ust20001_verify/`가 없거나 비어 있다.
    - 승인 후 `init`을 실행한다.
    - `init`이 거부되면(식별자·기록·증거 파일이 이미 있음) 멈추고 보고한다. 지우거나 우회하지 않는다.
-2. **F-2 `preflight --ticker <T>`** (읽기 전용)
+2. **F-2 `preflight --ticker <T>`** (증권사 조회 전용·주문 없음. 운영 저널에는 일회용 승인 `verify:issued:<번호>`를 기록한다)
    - 지정가와 일회용 승인 문자열을 받는다: `SELL:<T>:1@<P>:account1:J<8자>:N<8자>`.
    - 승인은 발급 후 3600초 안에, 같은 정규장 세션에서만 유효하다.
 3. **F-3 ⛔ G9 `execute --ticker <T> --price <P> --confirm "<승인 문자열>"`**
@@ -294,10 +294,11 @@ LIVE 전송에는 `KIWOOM_TRADING_ENABLED=true`와 `ACCOUNT1_ORDER_ENABLED=true`
    - 실행은 정확히 한 번이다. 결과가 무엇이든 재실행하지 않는다.
    - 같은 승인 문자열은 다시 쓸 수 없다. 다시 시도하려면 F-2부터 새로 승인받는다(최대 3회).
    - 거부 메시지가 나오면 그대로 보고한다. 거부 사유: 긴급 중지, 권한 꺼짐, cutoff 경과, 시세나 사전 점검이 낡음, 금액 상한 초과, 자동손절·Scanner와 경합.
-4. **F-4 `reconcile`과 `status`** (읽기 전용, 반복 실행 가능)
+4. **F-4 `reconcile`과 `status`** (반복 실행 가능. 둘 다 증권사에 주문·취소를 보내지 않는다. `reconcile`은 운영 저널에 시도 상태 전이·대조 증거를, 증거 디렉터리에 시도별 증거 파일을 쓴다. `status`는 저널을 읽기만 한다)
    - `open`: 미체결이다. 스크립트는 취소하지 않는다. 필요하면 사용자가 키움 앱에서 취소한 뒤 다시 대조한다.
    - `FILLED`인데 `balance_mismatch`나 `balance_unattributable`이면 VERIFIED가 아니다. 잔고 반영을 기다리거나, 다른 주문이 있었는지 보고한다.
    - `UNKNOWN`이나 `REVIEW`는 잠금이 유지된다. `candidates`와 키움 앱 주문내역을 대조해 보고한다. 해제는 별도 승인 절차다.
+   - `concurrent_change`: 다른 대조가 먼저 상태를 바꿔 이번 판정은 기록되지 않았다. 보고된 `attempt.state`(저널 확정 상태)를 기준으로 다시 `reconcile`한다.
    - 주문번호는 끝 3자리만 보고한다.
 5. **F-5 ⛔ G10 검증 플래그**
    - `VERIFIED` 증거 JSON과 키움 앱 대조를 사용자가 확인한 뒤에만 진행한다.
