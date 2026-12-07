@@ -9,9 +9,27 @@
 2. PR #17 병합과 SHADOW 배포·운영 검증 (B)
 3. LIVE 전 운영 확인: 알림 전달, 외부 heartbeat, 주문 권한 영향, 조회 전용 계약 (C)
 4. 긴급 대응 절차 확보 (D)
+5. UST20001 1주 실매도 검증 실행 절차 (F, 실행 자체는 별도 승인)
+
+### 최종 통합 대상과 병합 순서 (2026-12-07 Codex 통합 리뷰 FAIL 반영 후)
+
+초기 LIVE 전에 아래 6개가 모두 병합·배포되어 있어야 한다. 병합은 PR마다 별도 승인(⛔ G4)이다. 순서를 바꾸지 않는다.
+
+| 순서 | PR | 내용 | 검토 기준 head |
+|---|---|---|---|
+| 1 | #17 | Scanner 매수 ↔ 자동손절 교차 선점(`buy_guard`) | `db07bab` |
+| 2 | #18 | 이 runbook (문서만) | 이 PR head |
+| 3 | #19 | cutoff 이후 트리거 재확인 + 손절가 불일치 방어 | `c661e61` |
+| 4 | #20 | UST20001 1주 검증 스크립트 — 운영 저널 공통 선점 재설계. **#17 위에 쌓여 있음 (#17 다음에만 병합)** | `83fcb12` |
+| 5 | #21 | Scanner 미국 수동 매수 전용 스위치 `SCANNER_US_BUY_ENABLED` | `d2079ac` |
+| 6 | #22 | 외부 주문 판정(거래일·방향·UNKNOWN·MODIFIED 잔량) | `257a158` |
+
+- 통합 검증 브랜치는 `claude/integration-pr17-21`이다. 위 순서로 하나씩 병합한 결과에서 전체 테스트를 실행한다. 이 브랜치는 병합 대상이 아니다.
+- 병합 직전에 PR head가 위 SHA와 다르면 멈추고 보고한다. 문서만 바뀐 커밋은 예외다.
+- #20·#22는 운영 DB나 저널 스키마를 바꾸지 않는다. Migration 없이 코드 갱신과 재시작으로 배포한다. #20은 운영 저널 `auto_stop_runtime`에 `verify:*` 키만 쓰며, 이 키도 F의 `init` 이후에만 생긴다.
 
 이 문서 범위 밖 (각각 별도 승인): 실주문·실취소, `AUTO_STOP_US_MODE=LIVE`, `AUTO_STOP_US_VERIFIED_CONTRACTS` 변경,
-UST20001 1주 실매도 검증 실행, `AUTO_STOP_US_REPLACE_ENABLED=true`. 자동매수(AUTO BUY) 브랜치는 건드리지 않는다.
+UST20001 1주 실매도 검증 실행(절차는 F에 있고 G8·G9·G10 승인 후에만 실행), `AUTO_STOP_US_REPLACE_ENABLED=true`. 자동매수(AUTO BUY) 브랜치는 건드리지 않는다.
 
 ### 승인 지점
 
@@ -24,6 +42,9 @@ UST20001 1주 실매도 검증 실행, `AUTO_STOP_US_REPLACE_ENABLED=true`. 자�
 | ⛔ G5 | B-4 운영 재시작 | 대상 커밋, pytest 결과, Alembic current, 백업 파일명, 진행 중 스캔 없음 |
 | ⛔ G6 | C-1 알림 시험 메시지 전송 | 보낼 문구 |
 | ⛔ G7 | C-4 계약 기록 커밋·push | 문서 diff (env는 바꾸지 않음) |
+| ⛔ G8 | F-1 검증 `init` | 운영 저널 경로, `status` 출력(식별자 없음·검증 기록 없음·증거 디렉터리 없음) |
+| ⛔ G9 | F-3 검증 `execute` | F-2 `preflight` 출력 전체(종목·1주·지정가·기준가·보유·매도가능·`preexisting_orders`)와 승인 문자열 |
+| ⛔ G10 | F-5 `UST20001_SELL` 검증 플래그 추가 | `VERIFIED` 증거 JSON, 키움 앱 주문내역·잔고 대조 결과 |
 
 ### 공통 금지
 
@@ -32,6 +53,11 @@ UST20001 1주 실매도 검증 실행, `AUTO_STOP_US_REPLACE_ENABLED=true`. 자�
 - `.env` 값 출력. 다음 키만 이름=값으로 읽는다: `AUTO_STOP_US_*`, `KIWOOM_WEB_ENABLED`, `KIWOOM_TRADING_ENABLED`, `ACCOUNT1_ORDER_ENABLED`, `ACCOUNT4_ORDER_ENABLED`, `ALLOCATION_EXECUTION_MODE`, `SCANNER_ORDER_JOURNAL_PATH`.
 - 계좌번호·토큰·원 응답 전문 출력. 주문번호는 끝 3자리만 보고한다.
 - 강제 push, `git reset --hard`, 작업 트리 덮어쓰기.
+- 검증 스크립트 관련 금지 사항:
+  - `verify:*` 키와 증거 디렉터리를 직접 수정하거나 삭제하지 않는다.
+  - 승인 문자열을 임의로 만들거나 다시 쓰지 않는다.
+  - 거부(`REJECTED`) 뒤에 새 `preflight`와 새 승인 없이 재실행하지 않는다.
+  - 운영 저널을 다른 경로로 복사해 실행하지 않는다.
 
 ### 즉시 중단하고 보고할 조건
 
@@ -200,6 +226,7 @@ LIVE 전송에는 `KIWOOM_TRADING_ENABLED=true`와 `ACCOUNT1_ORDER_ENABLED=true`
 | `KIWOOM_TRADING_ENABLED` | account4 Scanner 수동 매수(`ACCOUNT4_ORDER_ENABLED`), account2 리밸런싱 실행(`ALLOCATION_EXECUTION_MODE=mock/real`), account1 Scanner 수동 매수(`ACCOUNT1_ORDER_ENABLED`와 `SCANNER_US_BUY_ENABLED`) |
 | `ACCOUNT1_ORDER_ENABLED` | PR #21 배포 후: 이것만으로는 수동 매수가 열리지 않는다 (`SCANNER_US_BUY_ENABLED`도 필요). PR #21 배포 전: account1 Scanner 수동 매수가 열린다 |
 
+- UST20001 1주 검증 스크립트(F)도 `KIWOOM_WEB_ENABLED`·`KIWOOM_TRADING_ENABLED`·`ACCOUNT1_ORDER_ENABLED`를 실행 선점 트랜잭션에서 다시 확인한다. 실행 도중 하나라도 꺼지면 보내지 않는다. `AUTO_STOP_US_MODE`와는 무관하다.
 - 현재 값 7개를 보고한다: `KIWOOM_WEB_ENABLED`, `KIWOOM_TRADING_ENABLED`, `ACCOUNT1_ORDER_ENABLED`, `ACCOUNT4_ORDER_ENABLED`, `SCANNER_US_BUY_ENABLED`, `ALLOCATION_EXECUTION_MODE`, `AUTO_STOP_US_REPLACE_ENABLED`.
 - PR #21 배포 확인 방법: 앱의 `GET /api/scanner-orders/capabilities?market=US` 응답 `reason`에 `SCANNER_US_BUY_ENABLED`가 들어 있는지 본다.
 - **LIVE 전환 전 조건**: PR #21이 배포되어 있어야 한다. `SCANNER_US_BUY_ENABLED`는 사용자가 미국 수동 매수를 쓰기로 정한 경우에만 true다. 값이 없거나 false면 LIVE를 켜도 수동 매수는 닫혀 있다.
@@ -229,12 +256,57 @@ LIVE 전송에는 `KIWOOM_TRADING_ENABLED=true`와 `ACCOUNT1_ORDER_ENABLED=true`
 | 장 마감 후 미체결 소멸 | 자동 재주문 없음 (`POST_CLOSE_EXPIRY` 미검증 → 다음 정규장 NEEDS_REVIEW, `무효주문` 표기면 즉시 NEEDS_REVIEW) | 잔여는 키움 앱에서 직접 판단 |
 | 부분체결 | 체결분 반영, 잔여 재주문 없음 (재주문 OFF → NEEDS_REVIEW) | 잔여는 키움 앱에서 직접 판단 |
 | UNKNOWN / CANCEL_UNKNOWN | 키움 앱 주문내역에서 주문번호 확인 → 화면 `대조`(증거 해제) | 해제 후에도 NEEDS_REVIEW. 자동 재개·재전송 없음 |
+| 같은 종목 외부 매도가 UNKNOWN, 잔량 있는 MODIFIED, 방향 불명이거나, 자기 주문번호 행의 종목·방향이 다름 (#22) | 엔진이 신규 매도·재주문 취소를 보내지 않고 청산 이벤트를 NEEDS_REVIEW로 바꾸며 알림을 보낸다. 키움 앱에서 그 주문의 실제 상태를 확인하고, 살아 있으면 직접 취소한다. 종결이 확인되면 `NEEDS_REVIEW 정리` 절차를 따른다 | 전일의 같은 주문번호는 다른 주문이다. 실제로 종결된 외부 주문(FILLED·CANCELLED·REJECTED·잔량 0 MODIFIED)이면 차단하지 않는다 |
+| 손절가 불일치 `stop_mismatch` (#19) | 청산 이벤트와 포지션의 손절가가 다르다. 매도도, 감시 복귀도 하지 않는다(NEEDS_REVIEW + 알림). Scanner 신호의 손절가를 확인한 뒤 `NEEDS_REVIEW 정리` 절차를 따른다 | 어느 손절가도 직접 고치지 않는다 |
+| 검증 잠금 때문에 손절이 보류됨 `verify_in_flight`·`verify_lock_unreadable` | 같은 종목 1주 검증 주문이 SENDING·SUBMITTED·UNKNOWN·REVIEW 상태다. URGENT 알림이 온다. F-4 `reconcile`·`status`로 상태를 확인하고 보고한다 | 잠금은 시간 경과나 재시작으로 풀리지 않는다. UNKNOWN·REVIEW 해제 명령은 없으므로 사람이 확인한 뒤 별도 승인 절차로 처리한다. 검증 중인 종목은 자동손절에 등록하지 않는다 |
+| 긴급 중지 중 검증 | 새 검증 시도는 만들어지지 않는다(전송 0). 이미 전송된 시도는 `status`의 `broker_sent`로 구분하고 `reconcile`(조회)만 계속한다 | 긴급 중지가 접수된 검증 주문을 취소하지는 않는다. 필요하면 키움 앱에서 직접 취소한다 |
 | NEEDS_REVIEW 정리 | 키움 잔고·주문내역과 화면 대조 → `해제` → 필요하면 재등록 → `RESUME` | 저널 직접 수정 금지 |
 | 앱이 뜨지 않음 | `journalctl` 확인 → 보고 → 지시에 따라 직전 배포 커밋으로 코드만 되돌림 | 저널은 그대로 |
+
+## F. UST20001 1주 실매도 검증 (별도 승인 후, 미국 정규장 중)
+
+`docs/auto_stop_sell.md` "1주 실매도 검증 스크립트"를 먼저 읽는다. 저널은 `SCANNER_ORDER_JOURNAL_PATH`만 쓴다. 경로 인자는 없다.
+
+**전제 조건**
+- 위 6개 PR이 배포되어 있다.
+- 조회 전용 3개 계약이 확인되어 있다(C-4).
+- 긴급 중지가 꺼져 있다.
+- `AUTO_STOP_US_REPLACE_ENABLED=false`다.
+
+**종목 선정**
+- 사용자가 정한다. 검증만을 위해 아무 종목이나 팔지 않는다.
+- CINF·EVRG는 제외한다.
+- 자동손절 관리 종목, 그리고 당일·전일에 같은 종목 매도 이력이 있는 종목은 거부된다.
+
+**스위치**: `KIWOOM_WEB_ENABLED`·`KIWOOM_TRADING_ENABLED`·`ACCOUNT1_ORDER_ENABLED`가 true여야 한다. C-3 영향표를 다시 확인한다.
+
+명령은 env 서브셸로 실행한다: `( set -a; . ./.env; set +a; .venv/bin/python -m scripts.auto_stop_ust20001_verify <명령> )`
+
+1. **F-1 ⛔ G8 `init`** (최초 1회, 주문·조회 없음)
+   - 먼저 `status`를 실행해 다음을 확인한다: `identity=null`, 시도 0건, 증거 디렉터리 `<저널 파일명>.ust20001_verify/`가 없거나 비어 있다.
+   - 승인 후 `init`을 실행한다.
+   - `init`이 거부되면(식별자·기록·증거 파일이 이미 있음) 멈추고 보고한다. 지우거나 우회하지 않는다.
+2. **F-2 `preflight --ticker <T>`** (읽기 전용)
+   - 지정가와 일회용 승인 문자열을 받는다: `SELL:<T>:1@<P>:account1:J<8자>:N<8자>`.
+   - 승인은 발급 후 3600초 안에, 같은 정규장 세션에서만 유효하다.
+3. **F-3 ⛔ G9 `execute --ticker <T> --price <P> --confirm "<승인 문자열>"`**
+   - 사용자가 승인 문자열을 그대로 돌려준 경우에만 실행한다.
+   - 실행은 정확히 한 번이다. 결과가 무엇이든 재실행하지 않는다.
+   - 같은 승인 문자열은 다시 쓸 수 없다. 다시 시도하려면 F-2부터 새로 승인받는다(최대 3회).
+   - 거부 메시지가 나오면 그대로 보고한다. 거부 사유: 긴급 중지, 권한 꺼짐, cutoff 경과, 시세나 사전 점검이 낡음, 금액 상한 초과, 자동손절·Scanner와 경합.
+4. **F-4 `reconcile`과 `status`** (읽기 전용, 반복 실행 가능)
+   - `open`: 미체결이다. 스크립트는 취소하지 않는다. 필요하면 사용자가 키움 앱에서 취소한 뒤 다시 대조한다.
+   - `FILLED`인데 `balance_mismatch`나 `balance_unattributable`이면 VERIFIED가 아니다. 잔고 반영을 기다리거나, 다른 주문이 있었는지 보고한다.
+   - `UNKNOWN`이나 `REVIEW`는 잠금이 유지된다. `candidates`와 키움 앱 주문내역을 대조해 보고한다. 해제는 별도 승인 절차다.
+   - 주문번호는 끝 3자리만 보고한다.
+5. **F-5 ⛔ G10 검증 플래그**
+   - `VERIFIED` 증거 JSON과 키움 앱 대조를 사용자가 확인한 뒤에만 진행한다.
+   - 별도 승인으로 운영자가 `AUTO_STOP_US_VERIFIED_CONTRACTS`에 `UST20001_SELL`을 추가한다. 스크립트는 플래그를 바꾸지 않는다.
 
 ## E. 보고 형식
 
 - A: 백업 파일명, 종목별 A-3 결과(원본 상태·`cncl_qty`·정규화), 갱신 전후 표, 차단 여부 변화.
 - B: PR #17 병합 커밋, 배포 SHA, 재시작 시각, health 요약, env 허용 키 불변 여부, 포지션·저널 불변 여부, Scanner 확인, 다음 정규장 감시 시작·일일 보고 요약.
 - C: 알림 시험 결과, 최근 7일 알림 전달 상태, heartbeat 설치·판정·모니터 확인, 주문 스위치 6개 값과 권한 확대 여부, 계약별 확인 결과.
+- F: 매 단계 `status` 요약(식별자 앞 8자, 시도 상태, `broker_sent`, 잠금), `preflight` 계획, `execute` 결과 상태, `reconcile` 판정과 근거(주문번호 끝 3자리, 상태·체결·잔량, 잔고 전후).
 - 남은 LIVE_BLOCKER와 다음 승인 지점.
