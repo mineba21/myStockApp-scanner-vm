@@ -36,6 +36,15 @@ def kst_ordered_at(t, us_day):
     return datetime.strptime(us_day + " " + hhmmss, "%Y%m%d %H:%M:%S").replace(tzinfo=KST).timestamp()
 
 
+SEND_OK = ts(2026, 11, 23, 9, 45)
+
+
+@pytest.fixture
+def any_send_window(monkeypatch):
+    """전송 시각 제한(KST 날짜 = 미국 거래일)만 끈다. 대조의 귀속 판정은 그대로 둔다 (cutoff·세션 경계 등 다른 조건 시험용)."""
+    monkeypatch.setattr(V, "send_window_problem", lambda t: None)
+
+
 class VerifyBroker(FakeBroker):
     """FakeBroker + 미국 거래일 주문내역(order_history). 전송 행은 FakeBroker.rows 와 같은 객체라 fill() 이 반영된다."""
 
@@ -74,7 +83,8 @@ class Env:
                 monkeypatch.setenv(k, v)
             else:
                 monkeypatch.delenv(k, raising=False)
-        self.clock = clock or Clock()
+        # 기본 시각: 월요일 09:45 ET = KST 23:45 (미국 거래일 = KST 날짜, 주문 귀속이 날짜 계약과 무관한 전송 구간).
+        self.clock = clock or Clock(SEND_OK)
         self.st = st or replace(make_settings(tmp_path), mode="OFF")
         monkeypatch.setenv("SCANNER_ORDER_JOURNAL_PATH", self.st.journal_path)
         migrated_journal(self.st.journal_path)
@@ -122,7 +132,7 @@ def test_preflight_plans_one_share_limit_without_side_effects(env):
     assert plan["ref_price"] == "50.00" and plan["limit_price"] == "49.75"     # 50bps 슬리피지, 엔진과 같은 계산
     assert plan["held"] == 3 and plan["sellable"] == 3 and plan["preexisting_orders"] == []
     assert plan["journal_id"] == env.journal.identity["id"] and plan["us_day"] == "20261123"
-    assert env.broker.history_calls == ["20261123", "20261124"]   # 미국 거래일 + (KST 자정 이후) KST 날짜
+    assert env.broker.history_calls == ["20261123"]               # 전송 구간에서는 미국 거래일 = KST 날짜
     assert env.broker.sells == [] and env.journal.attempts() == [] and env.lock() is None
 
 
@@ -344,7 +354,7 @@ def test_R8_same_approval_never_reused_after_explicit_reject(env):
     assert len(calls) == 2
 
 
-def test_approval_expiry_and_session_bound(env, monkeypatch):
+def test_approval_expiry_and_session_bound(env, monkeypatch, any_send_window):
     plan, approval = env.approve()
     env.clock.advance(V.APPROVAL_MAX_AGE_SEC + 1)
     with pytest.raises(V.VerifyRefused, match="지났습니다"):
@@ -508,7 +518,7 @@ def test_R4b_permission_revoked_before_claim(env, monkeypatch):
     assert env.journal.attempts() == []
 
 
-def test_R5_cutoff_passed_before_claim(env):
+def test_R5_cutoff_passed_before_claim(env, any_send_window):
     """R5: 사전 점검 이후 마감 cutoff 이 지나도 수정 전에는 전송됐다."""
     env.clock.set(ts(2026, 11, 23, 15, 54, 50))
     plan, approval = env.approve()
@@ -552,7 +562,7 @@ def live(tmp_path, monkeypatch):
     return SimpleNamespace(h=h, e=e, broker=broker)
 
 
-def test_R1_engine_triggers_between_preflight_and_claim(live):
+def test_R1_engine_triggers_between_preflight_and_claim(live, any_send_window):
     """R1 (수정 전 재현 조건 그대로): 검증 사전 점검 뒤 같은 종목이 자동손절 등록·트리거·전송되면 수정 전에는
     일반 10주 매도와 검증 1주 매도가 모두 나갔다."""
     plan, approval = live.e.approve()
@@ -574,7 +584,7 @@ def test_R1_engine_triggers_between_preflight_and_claim(live):
     assert [s["qty"] for s in live.broker.sells] == [10]   # 일반 손절만, 검증 매도 0회
 
 
-def test_R1_verify_first_blocks_engine_sell_with_alert(live):
+def test_R1_verify_first_blocks_engine_sell_with_alert(live, any_send_window):
     a = live.e.execute()
     assert a["state"] == "SUBMITTED" and live.e.lock()["ticker"] == "T"
     pid = live.h.add(qty=10, broker_qty=12)
@@ -740,7 +750,7 @@ def test_processes_scanner_vs_verify_never_both(tmp_path, monkeypatch):
     print("process race outcomes (verify, buys):", outcomes)
 
 
-def test_processes_engine_vs_verify_never_both(tmp_path, monkeypatch):
+def test_processes_engine_vs_verify_never_both(tmp_path, monkeypatch, any_send_window):
     ctx = multiprocessing.get_context("fork")
     outcomes = {}
     for i in range(16):
@@ -856,7 +866,7 @@ def test_R6_previous_day_same_number_fill_never_verified(env):
     env.broker.holding["T"]["qty"] = 2                 # 다른 이유로 잔고 1주 감소
     r = env.reconcile()
     assert r["verdict"] == "unmatched" and env.journal.attempt(a["id"])["state"] == "SUBMITTED"
-    assert env.broker.history_calls[-2:] == ["20261123", "20261124"]   # 미국 거래일 + KST 날짜만, 3일 전은 조회 안 함
+    assert env.broker.history_calls[-1:] == ["20261123"]               # 전송 거래일만, 3일 전은 조회 안 함
     assert prev["order_date"] not in env.broker.history_calls
 
 
@@ -1031,11 +1041,11 @@ def test_codex_r2_oldest_observation_age_blocks_send(env):
 def test_codex_r2_observed_times_recorded_per_source(env):
     plan = env.preflight()
     obs = plan["observed_at"]
-    assert {"holdings", "day_orders", "order_history:20261123", "order_history:20261124"} <= set(obs)
+    assert {"holdings", "day_orders", "order_history:20261123"} <= set(obs)
     assert plan["oldest_observed_at"] == min(obs.values()) == obs["holdings"]
 
 
-def test_codex_r2_final_time_read_after_journal_and_file_checks(env):
+def test_codex_r2_final_time_read_after_journal_and_file_checks(env, any_send_window):
     """수정 전: 최종 시각을 저널·증거 파일 확인 전에 읽어 그 사이 cutoff 이 지나도 전송됐다."""
     env.clock.set(ts(2026, 11, 23, 15, 54, 58))
     plan, approval = env.approve()
@@ -1085,7 +1095,9 @@ def test_codex_r2_concurrent_reconcile_reports_actual_journal_state(env):
         return orig()
     env.broker.holdings = holdings
     out = env.reconcile()
-    assert out["verdict"] == "concurrent_change" and out["intended"] == "verified"
+    # 다른 대조가 먼저 REVIEW 로 바꿨다. 이 호출은 잔고 확인 뒤 재조회에서 변화를 보고 VERIFIED 를 보류했고(의도 판정),
+    # 그 전이도 저널 상태가 바뀌어 기록되지 않았다.
+    assert out["verdict"] == "concurrent_change" and out["intended"] in ("verified", "balance_unattributable")
     assert out["attempt"]["state"] == "REVIEW" and env.lock()["state"] == "REVIEW"
     last = env.journal.attempt(a["id"])["details"]["reconcile"][-1]
     assert last["verdict"] == "concurrent_change"            # 증거도 확정 상태와 일치
@@ -1103,7 +1115,7 @@ def test_codex_r2_same_number_on_other_trading_day_is_review(env):
     assert env.lock()["state"] == "REVIEW"
 
 
-def test_codex_r2_kst_indexed_prior_fill_with_open_current_is_review(env):
+def test_codex_r2_kst_indexed_prior_fill_with_open_current_is_review(env, any_send_window):
     """주문내역이 KST 날짜로 색인될 때: 조회한 미국 거래일의 FILLED 행은 전날 체결, 현재 주문은 OPEN.
     수정 전에는 잔고 감소와 합쳐 VERIFIED 가 됐다."""
     env.clock.set(ts(2026, 11, 24, 11, 30))                  # KST 11-25 01:30
@@ -1140,3 +1152,191 @@ def test_codex_r2_normal_fill_still_verifies_and_releases_lock(env):
     env.broker.fill(a["order_number"], 1)                   # 가짜 브로커가 잔고도 1주 줄인다
     out = env.reconcile()
     assert out["verdict"] == "verified" and out["attempt"]["state"] == "VERIFIED" and env.lock() is None
+
+
+# ── 2026-12-08 Codex 재리뷰(d1908a4) P1·P2: 주문 귀속·조회 기간·잔고 귀속 공통 원칙 ─────────────────────────
+# 귀속 불명 → 차단 / 상태 충돌 → 차단 / 수량 불일치 → 차단 / 조회 기간 누락 → 차단 / 체결 증거 부족 → 검증 보류 /
+# 결과 불명 → 재전송 금지. 빈 응답·반영 지연은 종결 증거가 아니다.
+KST_AFTER_MIDNIGHT = ts(2026, 11, 24, 11, 30)                     # KST 11-25 01:30, 미국 거래일 11-24
+
+
+def _older_only_visible(env, old_state):
+    """Codex 반례: KST 색인 가정 조회에서 현재 주문(OPEN)은 아직 미노출, 전날 같은 번호·시각·종목·방향·가격·수량 행만 늦게 보임."""
+    a = env.execute()
+    actual = env.broker.rows[a["order_number"]]
+    old = dict(actual, state=old_state, filled_quantity=int(old_state == "FILLED"), remaining_quantity=0)
+    assert old["ordered_at"] == a["sent_at"] - 86400
+    actual.update(order_date="20261125", ordered_at=a["sent_at"])
+    env.broker.history = {"20261124": [old], "20261125": []}
+    env.broker.external = [old]
+    if old_state == "FILLED":
+        env.broker.holding["T"]["qty"] -= 1
+    return a, actual
+
+
+@pytest.mark.parametrize("old_state", ["FILLED", "CANCELLED"])
+def test_codex_r3_send_refused_where_attribution_depends_on_date_contract(env, old_state):
+    """수정 전: 이 시각에 보낸 뒤 전날 행 하나로 CANCELLED·VERIFIED·잠금 해제, 새 승인으로 두 번째 매도. 이제 전송 자체를 하지 않는다."""
+    env.clock.set(KST_AFTER_MIDNIGHT)
+    with pytest.raises(V.VerifyRefused, match="KST 날짜"):
+        env.execute()
+    no_send(env)
+    assert env.lock() is None and env.journal.attempts() == []
+
+
+@pytest.mark.parametrize("old_state", ["FILLED", "CANCELLED"])
+def test_codex_r3_older_same_number_row_never_attributed(env, any_send_window, old_state):
+    """방어 겹: 날짜 경계 구간에 보낸 기록이 있더라도 대조는 어느 날짜 행도 현재 주문으로 귀속하지 않는다."""
+    env.clock.set(KST_AFTER_MIDNIGHT)
+    a, actual = _older_only_visible(env, old_state)
+    out = env.reconcile()
+    assert actual["state"] == "OPEN"
+    assert out["verdict"] == "review" and out["attempt"]["state"] == "REVIEW" and env.lock()["state"] == "REVIEW"
+    assert out["intended"] in ("verified", "cancelled_unfilled")
+    with pytest.raises(V.VerifyRefused, match="검증 잠금"):    # 새 승인 문자열을 받아도 추가 매도 없음
+        env.execute()
+    no_send(env, 1)
+
+
+def test_codex_r3_intervening_session_never_verified(env):
+    """수정 전: 월요일 체결, 수요일 같은 종목 별도 매수·매도, 다음 월요일 대조에서 수요일을 조회하지 않고 VERIFIED."""
+    a = env.execute()
+    env.broker.fill(a["order_number"], 1)
+    for n, side in [("000002001", "BUY"), ("000002002", "SELL")]:
+        env.broker.add_history("20261125", order_number=n, side=side, state="FILLED",
+                               filled_quantity=1, remaining_quantity=0)
+    env.clock.set(ts(2026, 11, 30, 9, 45))
+    out = env.reconcile()
+    assert out["verdict"] == "verify_window_passed" and out["attempt"]["state"] == "FILLED"
+    assert env.journal.block_reason(env.journal.attempts()) is not None      # FILLED 는 재실행 불가
+
+
+def test_codex_r3_next_day_reconcile_never_verifies_even_without_other_orders(env):
+    a = env.execute()
+    env.broker.fill(a["order_number"], 1)
+    env.clock.set(ts(2026, 11, 24, 9, 45))
+    assert env.reconcile()["verdict"] == "verify_window_passed"
+    assert env.journal.attempt(a["id"])["state"] == "FILLED"
+
+
+@pytest.mark.parametrize("when,ok", [
+    (ts(2026, 11, 23, 9, 30), True),                  # EST 개장 = KST 23:30
+    (ts(2026, 11, 23, 9, 57, 59), True),              # +120초도 KST 23:59:59
+    (ts(2026, 11, 23, 9, 58, 1), False),              # +120초가 KST 자정을 넘음
+    (ts(2026, 11, 23, 10, 0), False),                 # KST 00:00
+    (ts(2026, 11, 23, 15, 0), False),                 # KST 05:00
+    (ts(2026, 7, 13, 10, 0), True),                   # EDT: KST 23:00
+    (ts(2026, 7, 13, 10, 59), False),                 # EDT: +120초가 KST 자정을 넘음
+])
+def test_codex_r3_date_boundary_window(when, ok):
+    assert (V.attribution_window_problem(when) is None) is ok
+
+
+def test_codex_r3_window_rechecked_at_final_claim_time(env):
+    env.clock.set(ts(2026, 11, 23, 9, 57, 50))
+    plan, approval = env.approve()
+    orig, calls = env.journal.gate_db, []
+
+    def slow_gate(db, ticker):
+        calls.append(1)
+        result = orig(db, ticker)
+        if len(calls) == 2:
+            env.clock.advance(20)                          # 최종 확인 직전 구간을 벗어남
+        return result
+    env.journal.gate_db = slow_gate
+    with pytest.raises(V.VerifyRefused, match="KST 날짜"):
+        env.execute(price=plan["limit_price"], approval=approval)
+    no_send(env)
+
+
+def test_codex_r3_empty_or_delayed_history_is_not_termination(env):
+    a = env.execute()
+    env.broker.history["20261123"].clear()
+    for _ in range(3):                                      # 빈 응답 반복: 상태·잠금 불변
+        assert env.reconcile()["verdict"] == "unmatched"
+    assert env.journal.attempt(a["id"])["state"] == "SUBMITTED" and env.lock()["state"] == "SUBMITTED"
+    env.broker.history["20261123"].append(env.broker.rows[a["order_number"]])   # 늦게 반영
+    env.broker.fill(a["order_number"], 1)
+    out = env.reconcile()
+    assert out["verdict"] == "verified" and out["attempt"]["state"] == "VERIFIED" and env.lock() is None
+
+
+def test_codex_r3_same_number_same_day_other_time_is_review(env):
+    a = env.execute()
+    env.broker.history["20261123"].clear()
+    env.broker.add_history("20261123", order_number=a["order_number"].zfill(9), state="CANCELLED",
+                           remaining_quantity=0, ordered_at=kst_ordered_at(a["sent_at"] - 3600, "20261123"))
+    out = env.reconcile()
+    assert out["verdict"] == "review" and out["attempt"]["state"] == "REVIEW"
+
+
+def _cancelled_attempt(env):
+    a = env.execute()
+    env.broker.rows[a["order_number"]].update(state="CANCELLED", remaining_quantity=0)
+    assert env.reconcile()["attempt"]["state"] == "CANCELLED" and env.lock() is None
+    return a
+
+
+def test_codex_r3_retry_requires_broker_evidence_prior_attempt_closed(env):
+    a = _cancelled_attempt(env)
+    env.broker.history["20261123"].clear()                  # 이전 주문 행이 보이지 않음 (반영 지연·빈 응답)
+    with pytest.raises(V.VerifyRefused, match="이전 검증 시도"):
+        env.execute()
+    no_send(env, 1)
+
+
+@pytest.mark.parametrize("row", [
+    {"state": "FILLED", "filled_quantity": 1, "remaining_quantity": 0},   # 저널 CANCELLED 와 충돌 (체결)
+    {"state": "REJECTED", "filled_quantity": 0, "remaining_quantity": 0}, # 종결끼리라도 저널 상태와 다름
+    {"price": "49.70"},                                                   # 귀속 불명 (가격)
+])
+def test_codex_r3_retry_refused_when_prior_attempt_conflicts(env, row):
+    a = _cancelled_attempt(env)
+    env.broker.rows[a["order_number"]].update(row)
+    with pytest.raises(V.VerifyRefused):
+        env.execute()
+    no_send(env, 1)
+
+
+def test_codex_r3_retry_allowed_when_prior_cancel_confirmed(env):
+    _cancelled_attempt(env)
+    b = env.execute()
+    assert b["state"] == "SUBMITTED" and len(env.broker.sells) == 2
+
+
+def test_codex_r3_order_between_balance_and_reread_blocks_verified(env):
+    a = env.execute()
+    env.broker.fill(a["order_number"], 1)
+    orig = env.broker.holdings
+
+    def holdings():
+        res = orig()
+        env.broker.add_history("20261123", order_number="000003001", side="BUY", state="FILLED",
+                               filled_quantity=1, remaining_quantity=0)
+        return res
+    env.broker.holdings = holdings
+    out = env.reconcile()
+    assert out["verdict"] == "balance_unattributable" and out["attempt"]["state"] == "FILLED"
+
+
+def test_codex_r3_same_day_after_kst_midnight_checks_kst_day_too(env):
+    """같은 미국 거래일에 KST 자정 이후 대조: KST 날짜 내역도 조회 기간에 포함 (KST 계약이면 자정 이후 주문이 거기 있다)."""
+    a = env.execute()
+    env.broker.fill(a["order_number"], 1)
+    env.clock.set(ts(2026, 11, 23, 11, 0))                  # KST 11-24 01:00
+    env.broker.add_history("20261124", order_number="000004001", side="BUY", state="FILLED",
+                           filled_quantity=1, remaining_quantity=0)
+    out = env.reconcile()
+    assert "20261124" in out["history_days"]
+    assert out["verdict"] == "balance_unattributable" and out["attempt"]["state"] == "FILLED"
+
+
+def test_codex_r3_unknown_send_never_resent(env):
+    from trading.kiwoom_orders import OrderUnknown as OU
+    env.broker.sell_exc = OU("timeout")
+    a = env.execute()
+    assert a["state"] == "UNKNOWN"
+    env.broker.sell_exc = None
+    with pytest.raises(V.VerifyRefused):
+        env.execute()
+    assert env.reconcile()["verdict"] == "manual_review" and env.lock()["state"] == "UNKNOWN"
