@@ -74,7 +74,8 @@ class ExecutionEvidence:
                 self.sleeper(self.rate_limit_delays[attempt])
         return response
 
-    def rows(self, api_id, payload):
+    def rows(self, api_id, payload, on_page=None):
+        """on_page(items): 성공한 페이지 행을 받는 즉시 호출 (뒤 페이지가 실패해도 호출자가 이미 받은 증거를 보존)."""
         if api_id not in {'ust21150', 'ust21050', 'ust21110', 'ust31490'}:
             raise KiwoomError('허용되지 않은 조회 API')
         rows, seen = [], set()
@@ -101,6 +102,9 @@ class ExecutionEvidence:
                     and empty_phrase in str(raw.get('return_msg') or '')):
                 if response.headers.get('cont-yn') not in (None, '', 'N'):
                     raise KiwoomError('무자료 응답에 잘못된 연속조회 표시가 있습니다.')
+                if page or rows:
+                    # 연속조회 중 무자료: 앞 페이지 행을 버리고 빈 결과로 끝내지 않는다 (불완전 조회, fail closed).
+                    raise KiwoomError('연속조회 중 무자료 응답 — 전체 결과를 확정할 수 없습니다.')
                 return []
             data = self.client._parse_response(response, '주문 검증 조회')
             code = data.get('return_code')
@@ -114,6 +118,8 @@ class ExecutionEvidence:
             if not isinstance(items, list) or any(not isinstance(row, dict) for row in items):
                 raise KiwoomError('전체 결과 목록을 확인할 수 없습니다.')
             rows.extend(items)
+            if on_page is not None:
+                on_page(items)
             continuation = response.headers.get('cont-yn', '')
             if continuation in ('', 'N', None):
                 return rows
@@ -154,10 +160,14 @@ class ExecutionEvidence:
                 'valid_until': started + 60, 'execution_enabled': False,
                 'note': '개별 주문 조회 한도입니다. 종목별 한도를 합산하지 마세요. 전체 주문 예산 검증은 별도입니다.'}
 
-    def history(self, day):
+    def history(self, day, sink=None):
+        """sink(list): 페이지마다 정규화한 행을 즉시 덧붙인다 (반환값과 별개, 중간 실패 시에도 남음)."""
         day = order_date(day)
+        on_page = None if sink is None else (
+            lambda items: sink.extend({**self.normalize(r, day), 'account': self.account} for r in items))
         rows = self.rows('ust21150', {'ord_dt': day, 'query_tp': '1', 'slby_tp': '0',
-                                    'stex_tp': '', 'stk_cd': '', 'oppo_trde_tp': '%', 'fr_ord_no': ''})
+                                    'stex_tp': '', 'stk_cd': '', 'oppo_trde_tp': '%', 'fr_ord_no': ''},
+                         on_page=on_page)
         normalized = [{**self.normalize(row, day), 'account': self.account} for row in rows]
         ids = [row['order_number'] for row in normalized]
         if len(ids) != len(set(ids)):

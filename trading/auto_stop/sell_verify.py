@@ -853,8 +853,10 @@ def _judge_rows(broker, a, pre, us_day, report, now):
     def read(partial=None):
         """조회별 결과를 partial 에 쌓으며 읽는다 (중간 실패 시 이미 읽은 행을 버리지 않기 위함)."""
         partial = {} if partial is None else partial
+        paged = "sink" in inspect.signature(broker.order_history).parameters
         for d in days:
-            partial[d] = broker.order_history(d)
+            page_sink = partial.setdefault(f"{d}:partial", [])  # 페이지 단위로 받은 행 (중간 실패 시에도 남음)
+            partial[d] = broker.order_history(d, sink=page_sink) if paged else broker.order_history(d)
         sink = partial.setdefault("day_orders:partial", [])
         if "sink" in inspect.signature(broker.day_orders).parameters:
             recent = broker.day_orders(ticker, sink=sink)       # 날짜별 결과를 받는 즉시 sink 에 남긴다

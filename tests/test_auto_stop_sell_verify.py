@@ -1593,3 +1593,39 @@ def test_codex_cr4_filled_reconcile_same_evidence_verifies(env):
     env.broker.holding["T"]["qty"] -= 1                         # 잔고 반영
     out = env.reconcile()
     assert out["verdict"] == "verified" and out["attempt"]["state"] == "VERIFIED" and env.lock() is None
+
+
+# ── Codex 코드 리뷰 5회차(6371d2f) 지적 반영: 페이지 단위 증거 보존 ─────────────────────────────
+def _paged_evidence(pages_by_day):
+    """day -> 페이지 목록(각 원소는 정규화 행 리스트 또는 예외). ExecutionEvidence.history(day, sink) 처럼 동작."""
+    def history(day, sink=None):
+        out = []
+        for page in pages_by_day.get(day, [[]]):
+            if isinstance(page, Exception):
+                raise page
+            out += page
+            if sink is not None:
+                sink.extend(page)
+        return out
+    return SimpleNamespace(history=history)
+
+
+def test_codex_cr5_day_orders_second_page_failure_keeps_first_page_open_row(env):
+    a = _filled_with_balance_mismatch(env)
+    open_row = dict(env.broker.rows[a["order_number"]], state="OPEN", filled_quantity=0, remaining_quantity=1)
+    kst_today = datetime.fromtimestamp(env.clock(), KST).strftime("%Y%m%d")
+    ev = _paged_evidence({kst_today: [[open_row], KiwoomError("timeout")]})
+    adapter = SimpleNamespace(clock=env.clock, evidence=ev)
+    env.broker.day_orders = lambda ticker, sink=None: LiveStopSellBroker._day_orders_once(adapter, ticker, sink)
+    out = env.reconcile()
+    assert out["verdict"] == "review" and out["attempt"]["state"] == "REVIEW" and env.lock()["state"] == "REVIEW"
+
+
+def test_codex_cr5_order_history_second_page_failure_keeps_first_page_open_row(env):
+    a = _filled_with_balance_mismatch(env)
+    open_row = dict(env.broker.rows[a["order_number"]], state="OPEN", filled_quantity=0, remaining_quantity=1)
+    ev = _paged_evidence({"20261123": [[open_row], KiwoomError("timeout")]})
+    adapter = SimpleNamespace(evidence=ev, _auth_read=lambda where, call, target=None: call())
+    env.broker.order_history = lambda day, sink=None: LiveStopSellBroker.order_history(adapter, day, sink)
+    out = env.reconcile()
+    assert out["verdict"] == "review" and out["attempt"]["state"] == "REVIEW" and env.lock()["state"] == "REVIEW"

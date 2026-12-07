@@ -208,3 +208,32 @@ def test_resumed_intent_matches_broker_history_by_actual_send_time():
     assert service(response([sent_row])).lookup(resumed)['matched_intent_id'] == 'intent'
     # Without the send time, the 120-second identity window rejects the match.
     assert service(response([sent_row]), response([])).lookup(intent()) is None
+
+
+# 2026-12-08 Codex 코드 리뷰 5회차: 연속조회 중 무자료·뒤 페이지 실패 시 앞 페이지 증거 보존
+def _no_data(**headers):
+    return Response({'return_code': 20, 'return_msg': '체결내역이 없습니다'}, headers)
+
+
+def test_no_data_after_rows_page_is_incomplete_not_empty():
+    s = service(response([row()], **{'cont-yn': 'Y', 'next-key': 'k1'}), _no_data())
+    with pytest.raises(KiwoomError, match='연속조회 중 무자료'):
+        s.history('20260911')
+
+
+def test_no_data_on_first_page_is_still_empty():
+    assert service(_no_data()).history('20260911') == []
+
+
+def test_history_sink_keeps_pages_before_failure():
+    s = service(response([row()], **{'cont-yn': 'Y', 'next-key': 'k1'}), requests.Timeout())
+    sink = []
+    with pytest.raises(requests.Timeout):
+        s.history('20260911', sink=sink)
+    assert [r['order_number'] for r in sink] == ['000000123'] and sink[0]['state'] == 'FILLED'
+
+
+def test_history_sink_matches_return_value():
+    s = service(response([row()]))
+    sink = []
+    assert s.history('20260911', sink=sink) == sink
