@@ -419,6 +419,10 @@ class LiveStopSellBroker:
             rows += [r for r in self.evidence.history(day) if r["ticker"] == ticker]
         return rows
 
+    def order_history(self, day) -> list:
+        """주문내역(ust21150) 하루치 전체 (읽기 전용). day=YYYYMMDD 는 ord_dt (미국 거래일)."""
+        return self._auth_read("orders", lambda: self.evidence.history(day), f"orders:{day}")
+
     def sell(self, ticker, exchange, qty, price: Decimal):
         if self.orders is None:
             raise KiwoomError("조회 전용 어댑터로는 주문할 수 없습니다.")
