@@ -78,6 +78,15 @@ SCANNER_IN_FLIGHT_SQL = ("SELECT 1 FROM main.scanner_buy_orders WHERE account_pr
                          "COALESCE(broker_state,'') NOT IN ('FILLED','CANCELLED','REJECTED'))) LIMIT 1")
 
 
+def stops_match(a, b) -> bool:
+    """이벤트·포지션 손절가 일치 (수치 비교, 표기 차이 '45' == '45.00' 허용). 해석 불가·비어 있음은 불일치."""
+    try:
+        x, y = Decimal(str(a)), Decimal(str(b))
+    except Exception:
+        return False
+    return x.is_finite() and y.is_finite() and x > 0 and x == y
+
+
 def _row(r):
     return dict(r) if r is not None else None
 
@@ -333,7 +342,7 @@ class AutoStopStore:
             if (not pos or pos["state"] != "EXITING" or pos["auto_paused"] or pos["mode"] != ev["mode"]
                     or int(pos["total_filled_qty"]) != 0 or int(pos["remaining_managed_qty"]) < 1):
                 raise ClaimRefused("recheck_position_state: 포지션 상태가 재확인 조건과 다릅니다")
-            if str(pos["stop_price"]) != str(ev["stop_price"]):
+            if not stops_match(pos["stop_price"], ev["stop_price"]):
                 raise ClaimRefused("recheck_stop_mismatch: 이벤트·포지션 손절가가 다릅니다")
             reason = (f"다음 정규장 손절 재확인: 현재가 {quote_price} > 손절가 {pos['stop_price']} — 매도하지 않고 감시 재개")
             db.execute(f"UPDATE auto_stop_exit_events SET state='DONE', review_reason=?, updated_at=? "
@@ -462,6 +471,9 @@ class AutoStopStore:
             pos = db.execute("SELECT * FROM auto_stop_positions WHERE id=?", (ev["position_id"],)).fetchone()
             if pos["state"] != "EXITING" or pos["auto_paused"]:
                 raise ClaimRefused("포지션이 청산 진행 상태가 아니거나 일시중지되었습니다.")
+            if not stops_match(ev["stop_price"], pos["stop_price"]):
+                # 무결성 오류: 어느 손절가로 판단했는지 확정할 수 없으므로 매도하지 않는다 (엔진 사전 검사가 NEEDS_REVIEW)
+                raise ClaimRefused(f"stop_mismatch: 이벤트 손절가 {ev['stop_price']} ≠ 포지션 손절가 {pos['stop_price']}")
             if qty < 1 or qty > pos["remaining_managed_qty"]:
                 raise ClaimRefused("주문 수량이 관리 잔여 수량과 맞지 않습니다.")
             if pos["initial_managed_qty"] != pos["remaining_managed_qty"] + pos["total_filled_qty"]:

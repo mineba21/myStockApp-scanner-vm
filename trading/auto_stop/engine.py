@@ -30,7 +30,7 @@ from trading.auto_stop import settings as S
 from trading.auto_stop.brokers import BalanceUnavailable
 from trading.auto_stop.quotes import (MIN_AUTO_PRICE, consistent, is_jump,
                                       limit_price, reference_price, validate_detail)
-from trading.auto_stop.store import (UNRESOLVED, ClaimRefused, LeaseLost, ScannerJournalUnreadable, dec,
+from trading.auto_stop.store import (UNRESOLVED, ClaimRefused, LeaseLost, ScannerJournalUnreadable, dec, stops_match,
                                      final_evidence)
 from trading.auto_stop.us_calendar import market_clock, ny_date, session_for
 from trading.kiwoom_orders import OrderRejected, OrderUnknown
@@ -1749,6 +1749,13 @@ class Engine:
 
     def _send(self, mc, ev, pos):
         mode, now = ev["mode"], self.now()
+        fresh_ev, fresh_pos = self.store.event(ev["id"]), self.store.position(pos["id"])
+        if fresh_ev and fresh_pos and not stops_match(fresh_ev["stop_price"], fresh_pos["stop_price"]):
+            # 무결성 오류 (Codex 통합 리뷰 2026-12-07): 어느 손절가가 맞는지 정하지 않는다. 매도·감시 복귀 모두 하지 않음.
+            self._stat("stop_mismatch", pos["ticker"])
+            self._review_event(fresh_ev, f"손절가 불일치: 청산 이벤트 {fresh_ev['stop_price']} ≠ 포지션 "
+                                         f"{fresh_pos['stop_price']} — 매도·감시 복귀를 하지 않습니다")
+            return "review", "stop_mismatch"
         recheck = self._needs_first_sell_recheck(ev, mc)
         if not self._ticker_ok(pos):
             # 이 종목 시세가 장애·회복 확인 중이면 신규 주문을 하지 않는다 (회복 조회는 _watch 가 계속).
