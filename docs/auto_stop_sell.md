@@ -457,6 +457,11 @@ LIVE 최초·이월 매도 전(`_send`)과 재주문 목적 취소 전(`_replace
 - **내부 주문 귀속**: `(거래일, 주문번호)`로 찾는다. 저널 `order_date`(뉴욕 거래일)와 주문내역 `ord_dt`를 숫자만 남겨 비교한다. 취소 주문번호도 같은 거래일로 귀속한다.
   - 같은 주문번호라도 거래일이 다르면 별도 주문이다. 과거 내부 주문번호로 외부 미체결을 가리지 않는다.
   - 귀속된 행인데 종목이나 방향(SELL)이 다르면 귀속을 확정할 수 없으므로 막는다(`attribution_conflict`).
+  - **자기 주문도 상태·수량 검사를 거친다 (2026-12-08 Codex 재리뷰 d1908a4 P1)**: 수정 전에는 자기 주문으로 귀속되면 바로 건너뛰어, 저널 FILLED(포지션 SOLD)인 앞선 매도가 브로커에서 OPEN·잔여 10 또는 REJECTED·잔여 1로 보여도 새 매도를 보냈다.
+    - 원 주문번호·취소 주문번호 행 모두: contradiction이면 막는다(`own_contradiction`).
+    - 원 주문번호 행은 저널 기록과 비교한다(`Engine._own_order_conflict`). 브로커 주문 수량 ≠ 저널 요청 수량, 저널이 확정(FILLED·CANCELLED·REJECTED)인데 브로커가 같은 이름의 closed가 아니거나 체결 수량이 다름, 저널 NOT_SENT인데 브로커 행이 있음 → 막는다(`own_state_conflict`).
+    - 저널이 미확정(SUBMITTED·PARTIAL_FILLED·CANCEL_*·UNKNOWN)이면 브로커가 live·closed·unresolved 어느 쪽이든 주문 대조가 따라잡으므로 막지 않는다(정상 추적·취소 흐름 유지).
+    - 막을 때 저널 상태를 고치거나 잠금을 풀지 않는다. 신규 브로커 매도 0회, NEEDS_REVIEW·URGENT 알림.
 - **상태·수량 공통 판정** (`trading/auto_stop/order_consistency.classify`, 2026-12-07 Codex 재리뷰 6d7b83e P1): 상태 이름만 믿지 않고 주문·체결·잔여 수량과 함께 본다. UST20001 검증 매도도 같은 함수를 쓴다. `ExecutionEvidence.normalize`(account2 공용)는 바꾸지 않는다.
 
   | 판정 | 조건 |
