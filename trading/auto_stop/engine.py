@@ -1714,6 +1714,50 @@ class Engine:
                         f"[자동손절 매도 보류] {pos['ticker']} Scanner 매수 저널을 읽을 수 없어 매도를 보내지 않습니다 — "
                         f"{reason}. 청산 이벤트는 유지되며 저널이 정상화되면 모든 안전 조건을 다시 확인해 매도합니다.")
 
+    @staticmethod
+    def _order_day(value) -> str:
+        """거래일 비교 키 (YYYYMMDD). 저널은 'YYYY-MM-DD'(뉴욕 거래일), 주문내역은 조회 ord_dt 'YYYYMMDD'."""
+        return "".join(ch for ch in str(value or "") if ch.isdigit())
+
+    def _external_blockers(self, mode, pos) -> list:
+        """신규 매도·재주문 취소를 막는 같은 종목 주문 (Codex 통합 리뷰 LIVE_BLOCKER 2026-12-07).
+
+        내부 주문 귀속은 (거래일, 주문번호)로 찾고 종목·방향(SELL)까지 일치해야 한다. 같은 번호라도 거래일이 다르면 별도
+        주문이다. 귀속 행인데 종목·방향이 다르면 확정할 수 없으므로 막는다. 외부 행은 다음이면 막는다:
+          - 방향과 무관하게 OPEN·PARTIAL (기존 기준)
+          - 매도(또는 방향 불명)이고 UNKNOWN (잔여와 무관, 상태를 확정할 수 없음)
+          - 매도(또는 방향 불명)이고 MODIFIED 인데 잔여가 있거나 잔여를 알 수 없음
+        FILLED·CANCELLED·REJECTED, 잔여 0 MODIFIED 는 실제로 종료된 주문이라 막지 않는다."""
+        ticker = str(pos["ticker"]).upper()
+        ours = {}
+        for o in self.store.orders(mode="LIVE"):
+            day = self._order_day(o.get("order_date"))
+            for number in (o.get("order_number"), o.get("cancel_order_number")):
+                if number and day:
+                    ours[(day, str(number))] = o
+        blockers = []
+        for r in self._broker(mode).day_orders(pos["ticker"]):
+            key = (self._order_day(r.get("order_date")), str(r.get("order_number") or ""))
+            side = str(r.get("side") or "").upper()
+            mine = ours.get(key)
+            if mine is not None:
+                if str(r.get("ticker") or "").upper() != ticker or str(mine["ticker"]).upper() != ticker \
+                        or side != "SELL":
+                    blockers.append({**r, "block": "attribution_conflict"})
+                continue
+            state = r.get("state")
+            try:
+                remaining = int(r.get("remaining_quantity"))
+            except (TypeError, ValueError):
+                remaining = None
+            if state in ("OPEN", "PARTIAL"):
+                blockers.append({**r, "block": "external_live"})
+            elif side != "BUY" and state == "UNKNOWN":
+                blockers.append({**r, "block": "external_unknown"})
+            elif side != "BUY" and state == "MODIFIED" and (remaining is None or remaining > 0):
+                blockers.append({**r, "block": "external_modified_remaining"})
+        return blockers
+
     def _send(self, mc, ev, pos):
         mode, now = ev["mode"], self.now()
         if not self._ticker_ok(pos):
@@ -1750,9 +1794,7 @@ class Engine:
         if mode == "LIVE":
             try:
                 self._renew()
-                ours = {o["order_number"] for o in self.store.orders(mode="LIVE") if o["order_number"]}
-                external = [r for r in self._broker(mode).day_orders(pos["ticker"])
-                            if r["state"] in ("OPEN", "PARTIAL") and r["order_number"] not in ours]
+                external = self._external_blockers(mode, pos)
                 self._renew()
                 self._api_ok("orders")
             except LeaseLost:
@@ -1761,7 +1803,8 @@ class Engine:
                 self._api_error("orders", f"주문내역 {pos['ticker']}", exc)
                 return "blocked", "orders_unavailable: 주문내역 확인 실패"
             if external:
-                self._review_event(ev, f"같은 종목의 외부 미체결 주문 {len(external)}건이 있습니다")
+                kinds = ", ".join(sorted({r["block"] for r in external}))
+                self._review_event(ev, f"같은 종목의 외부 미체결·상태 불명 주문 {len(external)}건이 있습니다 ({kinds})")
                 return "review", "external_orders"
         qty = min(pos["remaining_managed_qty"], h["sellable"])
         if qty <= 0:
@@ -1961,9 +2004,7 @@ class Engine:
                 return block, None
             try:
                 self._renew()
-                ours = {x["order_number"] for x in self.store.orders(mode="LIVE") if x["order_number"]}
-                external = [r for r in self._broker(mode).day_orders(pos["ticker"])
-                            if r["state"] in ("OPEN", "PARTIAL") and r["order_number"] not in ours]
+                external = self._external_blockers(mode, pos)
                 self._renew()
                 self._api_ok("orders")
             except LeaseLost:
