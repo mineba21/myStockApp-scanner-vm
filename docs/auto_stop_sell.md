@@ -489,9 +489,11 @@ RECOVERING ──(오류)──> FAULT          RECOVERING ──(같은·더 �
 
 LIVE 최초·이월 매도 전(`_send`)과 재주문 목적 취소 전(`_replace_precheck`)에 같은 함수 `Engine._external_blockers`로 같은 종목의 당일·전일 주문내역을 판정한다.
 
-- **내부 주문 귀속**: `(거래일, 주문번호)`로 찾는다. 저널 `order_date`(뉴욕 거래일)와 주문내역 `ord_dt`를 숫자만 남겨 비교한다. 취소 주문번호도 같은 거래일로 귀속한다.
+- **내부 주문 귀속**: `(거래일, 정규화 주문번호)`로 찾는다. 저널 `order_date`(뉴욕 거래일)와 주문내역 `ord_dt`를 숫자만 남겨 비교한다. 취소 주문번호도 같은 거래일로 귀속한다.
+  - **주문번호 정규화 (2026-12-08 Codex 재리뷰 89c7744 P1)**: 주문 클라이언트는 접수 번호를 받은 그대로(`1000`) 저널에 남기고, 주문내역 조회는 9자리(`000001000`)로 정규화한다. 수정 전에는 문자열 그대로 비교해, 저널 FILLED 10주와 브로커 CANCELLED·체결 0주의 충돌이 '다른 외부 종결 주문'으로 분류되고 새 10주 매도가 전송됐다. 이제 저널·주문내역의 원주문·취소 번호를 모두 `order_consistency.canonical_order_number`(= `kiwoom_execution_evidence.order_number` 규칙, UST20001 검증 스크립트와 공통)로 정규화한 값으로만 비교한다. 저장된 원본 번호는 고치지 않는다(증거 보존, 기존 운영 저널도 비교 시점에만 정규화).
+  - 번호를 해석할 수 없으면 귀속 불명으로 막는다: 브로커 행 `attribution_unknown`, 저널 LIVE 주문 `journal_number_unparseable`(모든 종목). 저널의 여러 주문(또는 원주문·취소 번호)이 정규화 후 같은 키면 그 키의 행을 `attribution_conflict`로 막는다.
   - 같은 주문번호라도 거래일이 다르면 별도 주문이다. 과거 내부 주문번호로 외부 미체결을 가리지 않는다.
-  - 귀속된 행인데 종목이나 방향(SELL)이 다르면 귀속을 확정할 수 없으므로 막는다(`attribution_conflict`).
+  - 귀속된 행인데 종목·방향(SELL)·계좌(account1, 값이 있을 때)가 다르면 귀속을 확정할 수 없으므로 막는다(`attribution_conflict`).
   - **자기 주문도 상태·수량 검사를 거친다 (2026-12-08 Codex 재리뷰 d1908a4 P1)**: 수정 전에는 자기 주문으로 귀속되면 바로 건너뛰어, 저널 FILLED(포지션 SOLD)인 앞선 매도가 브로커에서 OPEN·잔여 10 또는 REJECTED·잔여 1로 보여도 새 매도를 보냈다.
     - 원 주문번호·취소 주문번호 행 모두: contradiction이면 막는다(`own_contradiction`).
     - 원 주문번호 행은 저널 기록과 비교한다(`Engine._own_order_conflict`). 브로커 주문 수량 ≠ 저널 요청 수량, 저널이 확정(FILLED·CANCELLED·REJECTED)인데 브로커가 같은 이름의 closed가 아니거나 체결 수량이 다름, 저널 NOT_SENT인데 브로커 행이 있음 → 막는다(`own_state_conflict`).

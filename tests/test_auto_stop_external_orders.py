@@ -297,3 +297,119 @@ def test_own_conflict_unit():
     assert Engine._own_order_conflict(ok, done, OC.classify(done)[0]) is None             # 부분체결 후 취소 확정
     assert "체결 수량" in Engine._own_order_conflict({**ok, "filled_qty": 2}, done, OC.classify(done)[0])
     assert "NOT_SENT" in Engine._own_order_conflict({**ok, "state": "NOT_SENT"}, done, OC.classify(done)[0])
+
+
+# ── 2026-12-08 Codex 재리뷰(89c7744) P1: 주문번호 표기 차이 ('1000' 저널 / '000001000' 주문내역) ─────────────
+def _sold_raw_number(tmp_path, monkeypatch):
+    """실제 주문 클라이언트처럼 접수 번호를 받은 그대로('1000') 저널에 남긴다 (_padded 없음)."""
+    from trading.kiwoom_orders import KiwoomOrderClient
+    h = Harness(tmp_path, monkeypatch, replace_enabled=False)
+    first = h.add()
+    trigger(h)
+    n = h.orders()[0]["order_number"]
+    assert n == KiwoomOrderClient._accepted_order_number({"ord_no": 1000}, action="주문") == "1000"
+    h.broker.fill(n, 10)
+    h.tick()
+    assert h.pos(first)["state"] == "SOLD" and h.orders()[0]["state"] == "FILLED"
+    h.broker.holding["T"].update(qty=10, sellable=10)
+    return h, n, h.add()
+
+
+def _real_rows(*raws):
+    """실제 ExecutionEvidence 정규화 경로(ust21150 → 9자리 주문번호)."""
+    from tests.test_kiwoom_execution_evidence import response, service
+    return service(response(list(raws)), account="account1").history("20261123")
+
+
+def _raw(number, *, stat, qty="10", filled="0", remaining="0", cancelled="0", side="매도", ticker="T"):
+    """ust21150 응답 행 (ExecutionEvidence.normalize 입력)."""
+    return dict(ord_no=str(number), crnc_code="USD", stk_cd=ticker, slby_tp_nm=side, ord_qty=qty, cntr_qty=filled,
+                ord_remnq=remaining, cncl_qty=cancelled, mdfy_qty="0", ord_uv="44.0000", ord_time="23:45:00",
+                ord_stat_nm=stat)
+
+
+def test_codex_r4_normalized_number_conflict_blocks_new_sell(tmp_path, monkeypatch):
+    """Codex 반례: 저널 FILLED 10주('1000') / 실제 조회 CANCELLED 체결 0('000001000'). 수정 전에는 다른 외부 종결 주문으로
+    분류돼 새 포지션 10주 매도가 전송됐다. 이제 같은 주문으로 귀속해 충돌 차단, 신규 매도 0회, 저널 그대로."""
+    h, n, second = _sold_raw_number(tmp_path, monkeypatch)
+    h.broker.external = _real_rows(_raw(n, stat="취소완료", cancelled="10"))
+    assert h.broker.external[0]["order_number"] == "000001000"
+    trigger(h, "40.00")
+    assert [s["qty"] for s in h.broker.sells] == [10], "충돌 시 신규 브로커 매도 0회"
+    assert h.event(second)["state"] == "NEEDS_REVIEW" and "own_state_conflict" in _alert_text(h)
+    assert h.orders()[0]["state"] == "FILLED" and h.orders()[0]["order_number"] == "1000"   # 원본 번호·상태 보존
+
+
+@pytest.mark.parametrize("journal_padded", [False, True])
+@pytest.mark.parametrize("row_number", ["1000", "000001000", "01000"])
+@pytest.mark.parametrize("state,filled,remaining,ok", [
+    ("FILLED", 10, 0, True),                       # 저널과 일치 → 정상 매도
+    ("CANCELLED", 0, 0, False),
+    ("OPEN", 0, 10, False),
+    ("REJECTED", 0, 1, False),
+])
+def test_codex_r4_order_number_notation_never_splits_one_order(tmp_path, monkeypatch, journal_padded, row_number,
+                                                                state, filled, remaining, ok):
+    if journal_padded:
+        h, n, second = _sold_then_new_position(tmp_path, monkeypatch)
+    else:
+        h, n, second = _sold_raw_number(tmp_path, monkeypatch)
+    h.broker.external = [row(row_number, state, qty=10, filled=filled, remaining=remaining)]
+    trigger(h, "40.00")
+    if ok:
+        assert [s["qty"] for s in h.broker.sells] == [10, 10]
+    else:
+        assert [s["qty"] for s in h.broker.sells] == [10] and h.event(second)["state"] == "NEEDS_REVIEW"
+
+
+@pytest.mark.parametrize("bad", ["", "abc", "0", None, "1234567890", True])
+def test_codex_r4_unparseable_broker_number_fails_closed(tmp_path, monkeypatch, bad):
+    h, n, second = _sold_raw_number(tmp_path, monkeypatch)
+    h.broker.external = [row(bad, "FILLED", qty=10, filled=10, remaining=0)]
+    trigger(h, "40.00")
+    assert [s["qty"] for s in h.broker.sells] == [10] and "attribution_unknown" in _alert_text(h)
+
+
+@pytest.mark.parametrize("change,block", [
+    ({"ticker": "OTHER"}, None),                   # 다른 종목 행은 이 종목 조회에 섞이면 귀속 충돌
+    ({"side": "BUY"}, "attribution_conflict"),
+    ({"account": "account2"}, "attribution_conflict"),
+])
+def test_codex_r4_same_number_other_identity_is_not_merged(tmp_path, monkeypatch, change, block):
+    h, n, second = _sold_raw_number(tmp_path, monkeypatch)
+    h.broker.external = [{**row("000001000", "FILLED", qty=10, filled=10, remaining=0), **change}]
+    trigger(h, "40.00")
+    assert [s["qty"] for s in h.broker.sells] == [10]
+    assert (block or "attribution_conflict") in _alert_text(h)
+
+
+def test_codex_r4_same_number_other_day_other_notation_is_external(tmp_path, monkeypatch):
+    h, n, second = _sold_raw_number(tmp_path, monkeypatch)
+    h.broker.external = [row("000001000", "OPEN", qty=10, day="20261120")]
+    trigger(h, "40.00")
+    assert [s["qty"] for s in h.broker.sells] == [10] and "external_live" in _alert_text(h)
+
+
+def test_codex_r4_unparseable_journal_number_fails_closed(tmp_path, monkeypatch):
+    h, n, second = _sold_raw_number(tmp_path, monkeypatch)
+    h.store.set_order_fields(h.orders()[0]["id"], h.clock(), order_number="A-1000")   # 테스트 저널만 (운영 저널 아님)
+    h.broker.external = []
+    trigger(h, "40.00")
+    assert [s["qty"] for s in h.broker.sells] == [10] and "journal_number_unparseable" in _alert_text(h)
+
+
+def test_codex_r4_journal_numbers_colliding_after_normalization_fail_closed(tmp_path, monkeypatch):
+    h, n, second = _sold_raw_number(tmp_path, monkeypatch)
+    first = h.orders()[0]
+    h.store.set_order_fields(first["id"], h.clock(), cancel_order_number="000001000")    # 같은 키를 두 역할이 가리킴
+    h.broker.external = [row("1000", "FILLED", qty=10, filled=10, remaining=0)]
+    trigger(h, "40.00")
+    assert [s["qty"] for s in h.broker.sells] == [10] and "attribution_conflict" in _alert_text(h)
+
+
+def test_codex_r4_normal_new_sell_with_raw_number_still_works(tmp_path, monkeypatch):
+    """정상 경로: 표기만 다른 자기 주문(저널 FILLED = 브로커 FILLED 10/10)은 새 포지션 매도를 막지 않는다."""
+    h, n, second = _sold_raw_number(tmp_path, monkeypatch)
+    h.broker.external = _real_rows(_raw(n, stat="체결완료", filled="10"))
+    trigger(h, "40.00")
+    assert [s["qty"] for s in h.broker.sells] == [10, 10]
