@@ -605,6 +605,36 @@ def test_R1_verify_first_blocks_engine_sell_with_alert(live, any_send_window):
     assert all(o["requested_qty"] != 10 for o in live.h.orders())
 
 
+@pytest.mark.parametrize("outcome", ["REJECTED", "NOT_SENT", "UNKNOWN", "CANCELLED", "LOOKUP_FAIL"])
+def test_failed_verify_keeps_engine_and_scanner_blocked(live, any_send_window, outcome):
+    """일회성: 검증 실패(거부·미전송·응답 불명·취소·조회 실패)는 잠금을 풀지 않는다 → 같은 종목 엔진 매도 0회, 재전송 0회."""
+    orig = live.broker.sell
+    exc = {"REJECTED": OrderRejected("거부"), "NOT_SENT": KiwoomError("입력 검증"), "UNKNOWN": OrderUnknown("timeout")}
+    if outcome in exc:
+        def once(*a):
+            live.broker.sell = orig
+            raise exc[outcome]
+        live.broker.sell = once
+    a = live.e.execute()
+    if outcome == "CANCELLED":
+        live.broker.rows[a["order_number"]].update(state="CANCELLED", remaining_quantity=0)
+        assert live.e.reconcile()["attempt"]["state"] == "REVIEW"
+    if outcome == "LOOKUP_FAIL":
+        saved = live.broker.order_history
+        live.broker.order_history = lambda d: (_ for _ in ()).throw(KiwoomError("HTTP 오류: 503"))
+        assert live.e.reconcile()["attempt"]["state"] == "REVIEW"
+        live.broker.order_history = saved
+    assert live.e.lock()["ticker"] == "T"
+    before = len(live.broker.sells)
+    pid = live.h.add(qty=10, broker_qty=12)
+    live.broker.price = Decimal("44.00")
+    live.h.tick(2)
+    assert len(live.broker.sells) == before and live.h.event(pid)["state"] == "OPEN"     # 엔진 매도 0회
+    with pytest.raises(V.VerifyRefused, match="이미 선점"):
+        live.e.execute()
+    assert len(live.broker.sells) == before
+
+
 def test_engine_gate_blocks_when_lock_lands_after_precheck(live):
     """엔진 사전 검사 이후·선점 직전에 검증 잠금이 커밋되면 최종 선점 게이트가 막는다 (같은 트랜잭션 판단)."""
     pid = live.h.add(qty=10, broker_qty=13)
