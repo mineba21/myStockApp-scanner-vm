@@ -4,6 +4,10 @@
 저널은 환경변수 SCANNER_ORDER_JOURNAL_PATH 의 운영 저널만 쓴다 (경로 인자 없음). 모든 기록은 그 저널의 auto_stop_runtime
 'verify:*' 키와 <저널>.ust20001_verify/ 증거 디렉터리에 남는다 (docs/auto_stop_sell.md "1주 실매도 검증 스크립트").
 
+일회성: 실거래 전송 권한은 한 번만 선점한다. 선점 기록은 저널과 별도로 고정 위치
+~/.mystockapp/ust20001_verify_send_claimed.json 에도 남아(경로 인자·환경변수로 바꿀 수 없음), 결과(체결·거부·취소·
+응답 불명·검증 실패)와 무관하게, 새 승인·저널 삭제·초기화·경로 변경·재시작으로도 다시 매도하지 않는다.
+
 절차:
   0) python -m scripts.auto_stop_ust20001_verify init
        최초 1회. 검증 식별자와 증거 디렉터리(0700)를 만든다. 기존 식별자·검증 기록·증거 파일이 있으면 거부한다.
@@ -15,10 +19,10 @@
   2) 사용자가 종목·수량(1)·가격·계좌를 확인하고 승인 문자열을 그대로 돌려준다.
   3) python -m scripts.auto_stop_ust20001_verify execute --ticker XYZ --price P --confirm "<승인 문자열>"
        사전 점검을 다시 하고, 운영 저널 선점 트랜잭션에서 모든 안전 조건을 재확인한 뒤 ust20001 을 정확히 한 번 보낸다.
-       재시도하지 않는다. 같은 승인 문자열은 결과와 무관하게 다시 쓸 수 없다.
-  4) python -m scripts.auto_stop_ust20001_verify reconcile [--attempt N]
-       주문내역·잔고로 접수·체결·잔고 변화를 대조하고 증거 JSON 을 저장한다 (반복 실행 가능, 주문·취소 없음).
-       운영 저널에 시도 상태 전이·대조 증거를 기록한다.
+       재시도·재실행하지 않는다. 이후 execute 는 항상 거부된다.
+  4) python -m scripts.auto_stop_ust20001_verify reconcile
+       주문내역·잔고로 접수·체결·잔고 변화를 대조하고 증거 JSON 을 저장한다 (주문·취소 없음). 결과는 VERIFIED(잠금
+       해제), 대기(미반영·미체결·잔고 미반영: 상태 그대로, 다시 대조), REVIEW(그 밖 전부: 사람 확인, 잠금 유지) 중 하나.
   5) python -m scripts.auto_stop_ust20001_verify status
 
 검증 플래그(AUTO_STOP_US_VERIFIED_CONTRACTS)는 이 스크립트가 바꾸지 않는다.
@@ -29,15 +33,20 @@ import argparse
 import json
 import sys
 import time
+from pathlib import Path
 
 import config  # noqa: F401  (.env 로드)
 from trading.auto_stop import settings as S
 from trading.auto_stop import sell_verify as V
 
 
+# 전송 선점 파일: 저널 경로와 무관한 고정 위치 (인자·환경변수로 바꾸지 않는다).
+SEND_MARKER = Path.home() / ".mystockapp" / "ust20001_verify_send_claimed.json"
+
+
 def _journal(require_identity=True):
     path = S.Settings.from_env().journal_path
-    return V.VerifyJournal(path, expected_path=path, require_identity=require_identity)
+    return V.VerifyJournal(path, expected_path=path, send_marker=SEND_MARKER, require_identity=require_identity)
 
 
 def _broker(allow_orders):
@@ -59,8 +68,7 @@ def main(argv=None):
     se.add_argument("--ticker", required=True)
     se.add_argument("--price", required=True)
     se.add_argument("--confirm", required=True)
-    sr = sub.add_parser("reconcile")
-    sr.add_argument("--attempt", type=int)
+    sub.add_parser("reconcile")
     sub.add_parser("status")
     args = p.parse_args(argv)
     settings = S.Settings.from_env()
@@ -99,9 +107,9 @@ def main(argv=None):
             attempt = V.execute(broker=_broker(True), journal=journal, settings=settings,
                                 ticker=args.ticker, price=args.price, approval=args.confirm, now=time.time)
             _print(attempt)
-            print(f"\n결과: {attempt['state']}. 재시도하지 않습니다. reconcile 로 접수·체결·잔고를 대조하세요.")
+            print(f"\n결과: {attempt['state']}. 일회성 도구라 다시 보내지 않습니다. reconcile 로 접수·체결·잔고를 대조하세요.")
         elif args.cmd == "reconcile":
-            _print(V.reconcile(broker=_broker(False), journal=journal, now=time.time, attempt_id=args.attempt))
+            _print(V.reconcile(broker=_broker(False), journal=journal, now=time.time))
     except V.VerifyRefused as exc:
         print(f"거부: {exc}", file=sys.stderr)
         return 2

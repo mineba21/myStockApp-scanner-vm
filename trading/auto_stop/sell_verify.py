@@ -1,28 +1,35 @@
-"""UST20001_SELL 1주 실매도 계약 검증 (일회성). docs/auto_stop_sell.md "1주 실매도 검증 스크립트".
+"""UST20001_SELL 1주 실매도 계약 검증 — **일회성 도구**. docs/auto_stop_sell.md "1주 실매도 검증 스크립트".
 
 자동 손절 LIVE 와 같은 매도 경로(LiveStopSellBroker.sell → KiwoomOrderClient.sell_us_limit, ust20001)로 account1
-미국 지정가 1주 매도를 한 번 보내고, 접수·체결·잔고 변화를 대조해 증거를 남긴다. 검증 플래그
+미국 지정가 1주 매도를 **한 번만** 보내고, 접수·체결·잔고 변화를 대조해 증거를 남긴다. 검증 플래그
 (AUTO_STOP_US_VERIFIED_CONTRACTS)는 이 모듈이 바꾸지 않는다. 결과를 사람이 확인한 뒤 별도 승인으로 운영자가 추가한다.
 
-저장 위치 (2026-12-07 Codex 통합 리뷰 반영: 별도 검증 저널 폐지)
-- 모든 검증 상태는 **운영 저널**(SCANNER_ORDER_JOURNAL_PATH)의 auto_stop_runtime 키에 둔다 (DDL 없음, 저널 전용 Migration 그대로).
+일회성 정책 (2026-12-08 Codex 재리뷰 89c7744 반영, 재시도·자동 복구 제거)
+- 실거래 전송 권한은 전체 수명에 **한 번** 선점한다. 선점 뒤에는 결과(체결·거부·취소·응답 불명·미전송·검증 실패)와
+  무관하게, 새 승인 문자열이 있어도 다시 보내지 않는다. 자동 재시도·재실행·잠금 자동 해제 없음.
+- 선점 기록은 두 곳: 운영 저널 시도 기록과, 저널 경로와 무관한 고정 위치의 전송 선점 파일(O_EXCL, 스크립트가 지정).
+  저널 삭제·초기화·경로 변경·재시작으로 다시 보낼 수 없다.
+- 종목 잠금(verify:lock:account1)은 VERIFIED 에서만 풀린다. 그 밖의 모든 상태는 잠금을 유지한다 (사람 확인).
+- reconcile 은 조회·대조·기록만 한다 (주문·취소 없음). 판정은 셋뿐이다:
+    VERIFIED  주문 귀속·전량 체결·잔고 1주 감소·전후 재조회 일치가 같은 미국 거래일에 모두 확인됨 (잠금 해제)
+    대기      조회는 완전하고 충돌이 없지만 아직 진행 중 (미반영·미체결·잔고 미반영) — 상태·잠금 그대로
+    REVIEW    그 밖 전부: 조회 실패·불완전·모순 응답, 귀속 불명, 상태·수량 충돌, 취소·거부, 다른 주문, 기간 경과 (잠금 유지)
+
+저장 위치 (운영 저널 SCANNER_ORDER_JOURNAL_PATH 의 auto_stop_runtime 키, DDL 없음)
     verify:journal_identity      init 이 한 번만 만든 저널 식별자 {id, path, created_at}
     verify:issued:<nonce>        preflight 가 발급한 승인 (일회용, 실행 선점 때 소진)
-    verify:approval:<approval>   사용된 승인 문자열 (PRIMARY KEY 로 재사용 거부)
-    verify:attempt:<n>           시도 기록
-    verify:lock:account1         계좌 단위 영속 선점 (trading/auto_stop/verify_lock.py) — 엔진·Scanner 매수와 공유
-- 증거 디렉터리(<저널>.ust20001_verify/, 0700)의 identity.json 이 저널 식별자와 같아야 한다. 저널이 바뀌거나 지워져 다시
-  만들어지면 식별자가 달라 실행하지 않는다. 증거 파일과 저널 기록이 어긋나도 실행하지 않는다.
+    verify:approval:<approval>   사용된 승인 문자열
+    verify:attempt:1             유일한 시도 기록
+    verify:lock:account1         종목 영속 선점 (trading/auto_stop/verify_lock.py) — 엔진·Scanner 매수와 공유
+- 증거 디렉터리(<저널>.ust20001_verify/, 0700)의 identity.json 이 저널 식별자와 같아야 한다.
 
 안전 규칙
-- 수량 1주 고정, account1 실계좌, 미국 지정가 매도만. 취소·정정·재주문 API 는 부르지 않는다. 자동 재전송 없음.
-- 실행 선점은 운영 저널 BEGIN IMMEDIATE 한 트랜잭션에서 (잠금 획득 후 시각으로) 저널 식별·긴급 중지·주문 스위치·잠금·
-  시도 이력·승인(발급·미사용)·자동손절 관리/미확정/이벤트·Scanner 미확정·정규장 cutoff·시세 유효·사전 점검 신선도·
-  전송 가격(기준가 이하, 계산 지정가 1% 이내, 금액 상한)·보유/매도가능을 모두 다시 확인한 뒤 시도·승인·잠금을 함께 쓴다.
+- 수량 1주 고정, account1 실계좌, 미국 지정가 매도만. 취소·정정·재주문 API 는 부르지 않는다.
+- 실행 선점은 운영 저널 BEGIN IMMEDIATE 한 트랜잭션에서 (잠금 획득 후 시각으로) 전송 선점 파일·저널 식별·긴급 중지·
+  주문 스위치·잠금·시도 이력·승인·자동손절 관리/미확정/이벤트·Scanner 미확정·정규장 cutoff·전송 허용 시각·시세 유효·
+  사전 점검 신선도·전송 가격·보유/매도가능을 모두 다시 확인한 뒤 전송 선점 파일과 시도·승인·잠금을 함께 쓴다.
   커밋 직후 다른 DB·API 작업 없이 전송한다.
-- 응답 불명(OrderUnknown·예외·주문번호 없음)은 UNKNOWN 으로 두고 잠금을 유지한다. 사람이 증권사 주문내역으로 확인한다.
-- 대조는 전송 시각의 미국 거래일 주문내역에서 주문번호가 정확히 하나, 사전 점검 때 없던 번호, 종목·방향·수량·가격·계좌·
-  시각이 모두 일치해야 하며, 최종 상태와 체결·잔량 수량이 모순되면 REVIEW 다.
+- 응답 불명(OrderUnknown·예외·주문번호 없음)은 UNKNOWN 으로 두고 잠금을 유지한다. 재전송하지 않는다.
 """
 from __future__ import annotations
 
@@ -37,7 +44,6 @@ from contextlib import contextmanager
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
-import inspect
 from datetime import datetime
 
 from trading.auto_stop import order_consistency as OC
@@ -50,7 +56,6 @@ from trading.auto_stop.store import (EVENT_OPEN_STATES, POSITION_LIVE_STATES, UN
 from trading.auto_stop.us_calendar import market_clock, ny_date
 from trading.auto_stop.verify_lock import VERIFY_LOCK_KEY, VerifyLockUnreadable, verify_lock_db
 from trading.kiwoom_execution_evidence import KST
-from trading.kiwoom_execution_evidence import order_number as normalize_order_number
 from trading.kiwoom_orders import OrderRejected, OrderUnknown
 from trading.kiwoom_readonly import KiwoomError
 
@@ -59,15 +64,13 @@ ACCOUNT = "account1"
 VERIFY_QTY = 1
 EXCLUDED_TICKERS = frozenset({"CINF", "EVRG"})       # 사용자 지정: 관리 중 종목은 검증 대상에서 제외
 PRICE_TOLERANCE_PCT = Decimal("1")                    # 승인 가격과 전송 직전 계산 지정가의 허용 차이
-MAX_ATTEMPTS = 3
 SNAPSHOT_MAX_AGE_SEC = 30                             # 잔고·주문내역의 가장 오래된 관측 시각 → 최종 확인 시각 허용 차이
 APPROVAL_MAX_AGE_SEC = 3600                           # preflight 발급 승인의 유효 시간 (같은 정규장 세션 안)
 SEND_WINDOW = (-1, 120)                               # 대조: 주문내역 시각 - sent_at 허용 범위 (초)
-# 증권사에 살아 있는 주문이 없음이 확정된 종료 상태: 이것만 있을 때 새 승인으로 다시 시도할 수 있다.
-RETRYABLE = ("NOT_SENT", "REJECTED", "CANCELLED")
-# 잠금 유지: 검증 주문이 증권사에 살아 있거나 결과를 확정할 수 없음. 잠금 해제: 그 밖의 종결 상태.
-LOCK_HELD = ("SENDING", "SUBMITTED", "UNKNOWN", "REVIEW")
-LOCK_RELEASED = RETRYABLE + ("FILLED", "VERIFIED")
+ATTEMPT_ID = 1                                        # 일회성: 시도는 하나뿐
+# 종목 잠금은 VERIFIED 에서만 풀린다. 실패·취소·거부·응답 불명·미전송·검증 보류는 모두 잠금 유지 (사람 확인).
+LOCK_RELEASED = ("VERIFIED",)
+LOCK_HELD = ("SENDING", "SUBMITTED", "UNKNOWN", "REJECTED", "NOT_SENT", "REVIEW")
 STATES = LOCK_HELD + LOCK_RELEASED
 TICKER_RE = re.compile(r"^[A-Z][A-Z0-9.\-]{0,9}$")
 CENT = Decimal("0.01")
@@ -172,14 +175,57 @@ def write_evidence(path, payload) -> Path:
     return path
 
 
+def send_marker_problem(path) -> str | None:
+    """전송 선점 파일이 있으면(또는 확인할 수 없으면) 거부 사유. 저널과 무관한 고정 위치라 저널 삭제·초기화·경로 변경·
+    재시작으로 지워지지 않는다."""
+    p = Path(path)
+    try:
+        exists = p.exists() or p.is_symlink()
+    except OSError as exc:
+        return f"실거래 전송 선점 기록을 확인할 수 없습니다 ({p}): {exc}"
+    if exists:
+        return (f"UST20001 검증 매도의 실거래 전송 권한이 이미 선점되었습니다 ({p}). 이 스크립트는 결과와 무관하게 다시 "
+                "매도하지 않습니다 (새 승인·저널 삭제·초기화·경로 변경·재시작 모두 해당). 추가 매도가 필요하면 증권사 "
+                "주문내역·잔고를 직접 확인한 뒤 별도 승인 절차로 처리하세요.")
+    return None
+
+
+def _write_send_marker(path, payload) -> None:
+    """전송 선점 파일을 O_EXCL 로 만든다 (0600, fsync). 이미 있으면 거부. 쓰기 도중 실패해도 지우지 않는다 (fail closed)."""
+    p = Path(path)
+    try:
+        p.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        fd = os.open(str(p), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError as exc:
+        raise VerifyRefused(send_marker_problem(p) or f"전송 선점 기록이 이미 있습니다 ({p}).") from exc
+    except OSError as exc:
+        raise VerifyRefused(f"실거래 전송 선점 기록을 만들 수 없어 보내지 않습니다 ({p}): {exc}") from exc
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, ensure_ascii=False, indent=2, default=str)
+            fh.flush()
+            os.fsync(fh.fileno())
+        dfd = os.open(str(p.parent), os.O_RDONLY)
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
+    except OSError as exc:
+        raise VerifyRefused(f"실거래 전송 선점 기록 쓰기에 실패해 보내지 않습니다 ({p}): {exc}") from exc
+
+
 class VerifyJournal:
     """운영 저널(SCANNER_ORDER_JOURNAL_PATH) 위의 검증 기록. 파일을 만들지 않고(mode=rw), DDL 을 실행하지 않는다.
 
-    expected_path: 설정상 운영 저널 경로. 다르면 거부한다. require_identity=False 는 init·status 용."""
+    expected_path: 설정상 운영 저널 경로. 다르면 거부한다. require_identity=False 는 init·status 용.
+    send_marker: 전송 선점 파일 경로 (필수, 기본값 없음 — 스크립트가 저널과 무관한 고정 위치를 지정한다)."""
 
-    def __init__(self, path, *, expected_path, require_identity=True):
+    def __init__(self, path, *, expected_path, send_marker, require_identity=True):
         if not path or not expected_path:
             raise VerifyRefused("SCANNER_ORDER_JOURNAL_PATH가 설정되지 않았습니다.")
+        if not send_marker:
+            raise VerifyRefused("전송 선점 기록 경로가 지정되지 않았습니다.")
+        self.send_marker = Path(send_marker).expanduser()
         self.path = Path(path).expanduser().resolve()
         if self.path != Path(expected_path).expanduser().resolve():
             raise VerifyRefused("검증은 설정된 운영 저널(SCANNER_ORDER_JOURNAL_PATH)에서만 합니다.")
@@ -235,6 +281,9 @@ class VerifyJournal:
 
     def init(self, now) -> dict:
         """검증 식별자 생성 (한 번만). 기존 식별자·시도·승인 기록이나 비어 있지 않은 증거 디렉터리가 있으면 거부."""
+        problem = send_marker_problem(self.send_marker)
+        if problem:
+            raise VerifyRefused(problem)
         with self.tx() as db:
             if _rt(db, IDENTITY_KEY) is not None:
                 raise VerifyRefused("검증 식별자가 이미 있습니다. 다시 만들지 않습니다.")
@@ -314,19 +363,20 @@ class VerifyJournal:
         return attempts
 
     @staticmethod
-    def block_reason(attempts, lock=None) -> str | None:
+    def block_reason(attempts, lock=None, marker_problem=None) -> str | None:
+        """일회성: 전송 선점 파일·시도 기록·잠금 중 하나라도 있으면 새 매도를 보내지 않는다 (상태와 무관)."""
+        if marker_problem:
+            return marker_problem
         if any(a["state"] == "VERIFIED" for a in attempts):
-            return "UST20001_SELL 검증이 이미 완료되었습니다. 재실행하지 않습니다."
+            return "UST20001_SELL 검증이 이미 완료되었습니다. 이 스크립트는 다시 매도하지 않습니다."
+        if attempts:
+            a = attempts[-1]
+            return (f"검증 시도 #{a['id']} ({a['ticker']}, {a['state']}) 가 이미 실거래 전송 권한을 선점했습니다. 일회성 "
+                    "도구라 새 승인이 있어도 다시 보내지 않습니다. reconcile 로 대조하고, 결과가 VERIFIED 가 아니면 증권사 "
+                    "주문내역·잔고를 사람이 확인하세요.")
         if lock:
-            return (f"검증 잠금: 시도 #{lock.get('attempt')} ({lock.get('ticker')}, {lock.get('state')}) 가 진행 중이거나 "
-                    "결과가 불명입니다. reconcile 로 대조하고, UNKNOWN·REVIEW 는 증권사 주문내역을 사람이 확인하세요.")
-        live = [a for a in attempts if a["state"] not in RETRYABLE]
-        if live:
-            a = live[-1]
-            return (f"검증 시도 #{a['id']} ({a['ticker']}) 상태 {a['state']}: 종결되지 않았거나 결과가 불명이라 새 주문을 "
-                    "보내지 않습니다. reconcile 로 대조하세요.")
-        if len(attempts) >= MAX_ATTEMPTS:
-            return f"검증 시도 한도 {MAX_ATTEMPTS}회를 모두 썼습니다."
+            return (f"검증 잠금: 시도 #{lock.get('attempt')} ({lock.get('ticker')}, {lock.get('state')}) 기록이 남아 "
+                    "있습니다. 새 매도를 보내지 않습니다.")
         return None
 
     def gate_db(self, db, ticker) -> list[dict]:
@@ -339,7 +389,7 @@ class VerifyJournal:
             lock = verify_lock_db(db)
         except VerifyLockUnreadable as exc:
             raise VerifyRefused(f"{exc} (fail closed)") from exc
-        reason = self.block_reason(attempts, lock)
+        reason = self.block_reason(attempts, lock, send_marker_problem(self.send_marker))
         if reason:
             raise VerifyRefused(reason)
         managed = db.execute(f"SELECT id, mode, state FROM auto_stop_positions WHERE upper(trim(ticker))=? AND "
@@ -435,8 +485,15 @@ def _us_day(t) -> str:
     return ny_date(t).strftime("%Y%m%d")
 
 
-def _order_key(row) -> list:
-    return ["".join(ch for ch in str(row.get("order_date") or "") if ch.isdigit()), str(row.get("order_number") or "")]
+def _num(value) -> str | None:
+    """주문번호 비교 키 (저널·주문내역·귀속 판정 공통 규칙, order_consistency.canonical_order_number)."""
+    return OC.canonical_order_number(value)
+
+
+def _order_key(row) -> tuple:
+    """(거래일 YYYYMMDD, 정규화 주문번호). 해석할 수 없는 번호는 원본을 '?' 접두로 남겨 어떤 정상 번호와도 같지 않게 한다."""
+    raw = row.get("order_number")
+    return ("".join(ch for ch in str(row.get("order_date") or "") if ch.isdigit()), _num(raw) or f"?{raw!r}")
 
 
 def _kst_day(t) -> str:
@@ -483,7 +540,7 @@ def _normalized_shift(t, us_day) -> float:
 def preflight(*, broker, journal: VerifyJournal, settings, ticker, now) -> dict:
     """증권사 조회 전용 점검. 통과하면 전송 계획(dict), 아니면 VerifyRefused. 주문·저널 쓰기 없음 (승인 발급은 journal.issue)."""
     ticker = _ticker(ticker)
-    attempts = journal.gate(ticker)
+    journal.gate(ticker)
 
     mc = market_clock(now(), settings)
     if not mc.before_cutoff:
@@ -530,14 +587,17 @@ def preflight(*, broker, journal: VerifyJournal, settings, ticker, now) -> dict:
     if open_rows:
         raise VerifyRefused(f"{ticker}: 미체결·상태 불명·상태 수량 모순 주문이 있습니다 ("
                             + ", ".join(f"{r.get('order_number')} {c[0]}: {c[1]}" for r, c in open_rows) + ").")
-    # 이전 검증 시도: 새 승인이 있어도, 주문번호가 있는 이전 시도는 증권사 주문내역에서 그 주문의 체결 0주 종결을
-    # 다시 확인해야 새로 보낸다 (저널 CANCELLED·REJECTED 만으로 브로커에 살아 있는 주문이 없다고 보지 않는다).
-    own_closed = _prior_attempts_closed(broker, attempts, observed, now, rows)
-    sells = [r for r in rows if r.get("side") != "BUY" and tuple(_order_key(r)) not in own_closed]
+    # 일회성: 이전 시도가 있으면 gate 에서 이미 거부했다. 같은 종목 매도(또는 방향 불명) 이력이 있으면 검증 주문의
+    # 체결·잔고 변화를 구분할 수 없으므로 거부한다. 사전 점검 시점에 있던 주문번호는 대조에서 제외한다.
+    sells = [r for r in rows if r.get("side") != "BUY"]
     if sells:
         raise VerifyRefused(f"{ticker}: 당일·전일 같은 종목 매도(또는 방향 불명) 주문 이력이 있어 검증 주문의 체결·잔고를 "
-                            f"구분할 수 없습니다 ({', '.join(str(r['order_number']) for r in sells)}).")
-    preexisting = sorted({tuple(_order_key(r)) for r in rows})
+                            f"구분할 수 없습니다 ({', '.join(str(r.get('order_number')) for r in sells)}).")
+    unparseable = [r for r in rows if _num(r.get("order_number")) is None]
+    if unparseable:
+        raise VerifyRefused(f"{ticker}: 주문번호를 해석할 수 없는 주문내역 행이 있습니다 "
+                            f"({', '.join(repr(r.get('order_number')) for r in unparseable)}).")
+    preexisting = sorted({_order_key(r) for r in rows})
 
     # 시세: 거래소를 하나로 확정한 응답과 재조회 응답이 모두 유효하고 서로 일치해야 한다
     try:
@@ -567,51 +627,7 @@ def preflight(*, broker, journal: VerifyJournal, settings, ticker, now) -> dict:
         "observed_at": observed, "oldest_observed_at": min(observed.values()),
         "us_day": _us_day(now()), "history_days": days, "preexisting_orders": [list(k) for k in preexisting],
         "journal_id": journal.identity["id"],
-        "attempts_seen": _attempts_snapshot(attempts),
     }
-
-
-def _attempts_snapshot(attempts) -> list:
-    return [[a["id"], a["state"], a.get("order_number")] for a in attempts]
-
-
-def _prior_attempts_closed(broker, attempts, observed, now, seen_rows) -> set:
-    """주문번호가 있는 이전 시도마다 그 거래일 주문내역에서 귀속 행 하나를 찾고, 그 키의 **모든 관측**(그 거래일 내역 +
-    사전 점검의 당일 주문·주문내역 조회)이 식별·저널과 같은 종결 상태·체결 0주를 보여야 한다. 하나라도 확인하지 못하면
-    VerifyRefused (빈 응답·반영 지연을 종결 증거로 쓰지 않고, 한 조회의 취소 행으로 다른 조회의 체결 행을 가리지 않는다).
-    확인된 키 집합."""
-    keys = set()
-    for a in attempts:
-        if not a.get("order_number"):
-            continue                                            # 전송 전 거부·미전송: 증권사 주문 없음
-        try:
-            number = normalize_order_number(a["order_number"])
-            day = _us_day(a["sent_at"])
-            observed.setdefault(f"order_history:{day}", now())
-            rows = [r for r in broker.order_history(day) if r.get("order_number") == number]
-        except Exception as exc:
-            raise VerifyRefused(f"이전 검증 시도 #{a['id']} 주문내역 조회 실패: {exc}") from exc
-        why = None
-        if a["state"] not in ("CANCELLED", "REJECTED"):
-            why = f"저널 상태 {a['state']}"
-        elif attribution_window_problem(a["sent_at"]):
-            why = "날짜 경계 구간 전송이라 귀속 불명"
-        elif len(rows) != 1:
-            why = f"그 거래일 같은 번호 행 {len(rows)}개"
-        else:
-            for r in rows + [r for r in seen_rows if tuple(_order_key(r)) == (day, number)]:
-                kind, detail = OC.classify(r)
-                why = _identity_problem(r, a)
-                if not why and (kind != OC.CLOSED or r.get("state") != a["state"]
-                                or (OC.quantities(r) or (0, 1, 0))[1]):
-                    why = f"저널 {a['state']} 과 다른 브로커 상태: {detail}"
-                if why:
-                    break
-        if why:
-            raise VerifyRefused(f"이전 검증 시도 #{a['id']} 의 체결 0주 종결을 증권사 주문내역으로 다시 확인할 수 없습니다"
-                                f" ({why}). 새 승인이 있어도 추가 매도를 보내지 않습니다.")
-        keys.add((day, number))
-    return keys
 
 
 def _price_problem(approved: Decimal, plan, settings) -> str | None:
@@ -675,10 +691,7 @@ def execute(*, broker, journal: VerifyJournal, settings, ticker, price, approval
 def _claim(journal: VerifyJournal, settings, plan, approved: Decimal, approval, parsed, now) -> dict:
     ticker = plan["ticker"]
     with journal.tx() as db:
-        attempts = journal.gate_db(db, ticker)                      # 식별·이력(파일)·긴급 중지·잠금·한도·경합
-        if _attempts_snapshot(attempts) != plan.get("attempts_seen"):
-            # 사전 점검이 브로커와 대조한 시도 이력과 다르다 (그 사이 다른 실행이 보내거나 대조함). 다시 사전 점검.
-            raise VerifyRefused("사전 점검 이후 검증 시도 이력이 바뀌었습니다. preflight 부터 다시 실행하세요.")
+        journal.gate_db(db, ticker)          # 전송 선점 파일·식별·이력(파일)·긴급 중지·잠금·시도 기록(일회성)·경합
         # 최종 확인 시각: 쓰기 잠금 대기와 저널·증거 파일 확인을 모두 끝낸 뒤 현재 시각을 다시 읽는다. 이 아래의 시각
         # 의존 조건(cutoff·세션·승인 만료·관측 신선도·시세 나이)은 모두 이 시각으로 판단하고, 이후에는 기록·커밋만 한다.
         t = now()
@@ -715,11 +728,16 @@ def _claim(journal: VerifyJournal, settings, plan, approved: Decimal, approval, 
             raise VerifyRefused(problem)
         if int(plan["held"]) < VERIFY_QTY or int(plan["sellable"]) < VERIFY_QTY:
             raise VerifyRefused(f"{ticker}: 보유·매도가능 1주 미만입니다.")
-        n = max((a["id"] for a in attempts), default=0) + 1
+        n = ATTEMPT_ID
         attempt = {"id": n, "contract": CONTRACT, "account_profile": ACCOUNT, "ticker": ticker,
                    "exchange": plan["exchange"], "qty": VERIFY_QTY, "limit_price": str(approved),
                    "approval": approval, "state": "SENDING", "order_number": None, "order_date": None,
                    "created_at": t, "sent_at": t, "updated_at": t, "preflight": plan, "details": {}}
+        # 전송 권한 영속 선점: 저널과 무관한 고정 위치 파일을 먼저 만든다 (이미 있으면 거부). 이 아래에서 저널 쓰기가
+        # 실패해도 파일은 남아 이후 실행을 막는다 (fail closed, 사람 확인).
+        _write_send_marker(journal.send_marker, {"contract": CONTRACT, "journal_id": journal.identity["id"],
+                                                 "journal_path": str(journal.path), "attempt": n, "ticker": ticker,
+                                                 "limit_price": str(approved), "approval": approval, "claimed_at": t})
         try:
             db.execute("INSERT INTO auto_stop_runtime(key,value,updated_at) VALUES(?,?,?)",
                        (APPROVAL_PREFIX + approval, _j({"attempt": n, "at": t}), t))
@@ -757,7 +775,8 @@ def _identity_problem(row, a) -> str | None:
 
 
 def reconcile(*, broker, journal: VerifyJournal, now, attempt_id=None) -> dict:
-    """주문내역(ust21150)·잔고로 접수·체결·잔고 변화를 대조한다. 증권사 조회만(주문·취소 없음), 저널에 상태·증거 기록."""
+    """증거 수집·상태 대조만 한다 (주문·취소 없음). SUBMITTED 만 판정하며 결과는 VERIFIED·REVIEW·대기(상태 그대로) 중
+    하나다. SENDING·UNKNOWN 은 후보만 기록하고, 확정 상태(REJECTED·NOT_SENT·REVIEW·VERIFIED)는 다시 판정하지 않는다."""
     with journal.tx() as db:
         rows = journal.check_history_db(db)
     if not rows:
@@ -766,7 +785,7 @@ def reconcile(*, broker, journal: VerifyJournal, now, attempt_id=None) -> dict:
     if a is None:
         raise VerifyRefused(f"검증 시도 #{attempt_id} 가 없습니다.")
     aid, ticker, t = a["id"], a["ticker"], now()
-    pre = {tuple(k) for k in a["preflight"].get("preexisting_orders", [])}
+    pre = {(str(d), _num(n) or f"?{n!r}") for d, n in a["preflight"].get("preexisting_orders", [])}
     us_day = _us_day(a["sent_at"])
     report = {"phase": "reconcile", "attempt_id": aid, "checked_at": t, "state_before": a["state"], "us_day": us_day}
 
@@ -774,26 +793,26 @@ def reconcile(*, broker, journal: VerifyJournal, now, attempt_id=None) -> dict:
         # 주문번호가 없어 자동 채택하지 않는다. 사람이 확인할 수 있게 후보만 기록한다 (상태·잠금 불변).
         try:
             cands = [r for d in _history_days(a["sent_at"]) for r in broker.order_history(d)
-                     if r.get("ticker") == ticker and r.get("side") != "BUY" and tuple(_order_key(r)) not in pre]
+                     if r.get("ticker") == ticker and r.get("side") != "BUY" and _order_key(r) not in pre]
         except Exception as exc:
             cands, report["lookup_error"] = [], str(exc)[:200]
         report.update(candidates=cands, verdict="manual_review",
                       note="결과 불명 주문은 자동 채택·재전송하지 않습니다. 증권사 앱 주문내역으로 확인하세요.")
         journal.add_evidence(aid, t, "reconcile", {"verdict": "manual_review", "candidates": len(cands)})
-    elif a["state"] in ("SUBMITTED", "FILLED"):
-        target, verdict, extra = _judge(broker, a, pre, us_day, report, now)
+    elif a["state"] == "SUBMITTED":
+        target, verdict, extra = _judge(broker, a, pre, report, now)
         report["verdict"] = verdict
-        if target is not None and target != a["state"]:
-            ok = journal.transition(aid, now(), frm=a["state"], to=target, evidence=extra)
+        if target is not None:
+            ok = journal.transition(aid, now(), frm="SUBMITTED", to=target, evidence=extra)
             if not ok:
-                # 다른 대조가 먼저 상태를 바꿨다. 이 호출의 판정은 확정되지 않았으므로 확정된 저널 상태를 그대로 보고한다.
+                # 다른 대조가 먼저 상태를 바꿨다. 이 호출의 판정은 기록하지 않고 확정된 저널 상태를 그대로 보고한다.
                 final = journal.attempt(aid)
                 report.update(verdict="concurrent_change", intended=verdict,
-                              note=f"다른 대조가 상태를 {final['state']} 로 바꿔 이 판정({verdict})을 기록하지 않았습니다. "
-                                   "저널 상태 기준으로 다시 대조하세요.")
+                              note=f"다른 대조가 상태를 {final['state']} 로 바꿔 이 판정({verdict})을 기록하지 않았습니다.")
         journal.add_evidence(aid, now(), "reconcile", {"verdict": report["verdict"]})
     else:
-        report["verdict"] = {"VERIFIED": "verified"}.get(a["state"], "terminal")
+        report.update(verdict={"VERIFIED": "verified"}.get(a["state"], "manual_review"),
+                      note="확정 상태라 다시 판정하지 않습니다. 추가 주문을 보내지 않습니다.")
     report["attempt"] = journal.attempt(aid)
     if report["verdict"] == "verified" and report["attempt"]["state"] != "VERIFIED":
         report.update(verdict="concurrent_change", note="저널 확정 상태가 VERIFIED 가 아닙니다.")
@@ -816,201 +835,143 @@ def _own_signature(r):
         at = float(r.get("ordered_at"))
     except (TypeError, ValueError):
         at = repr(r.get("ordered_at"))
-    return (str(r.get("order_number")), str(r.get("ticker")), str(r.get("side")), str(r.get("account")), price, at,
+    return (_order_key(r), str(r.get("ticker")), str(r.get("side")), str(r.get("account")), price, at,
             str(r.get("state")), OC.quantities(r))
 
 
 def _ticker_signature(rows, ticker):
-    return sorted((tuple(_order_key(r)), str(r.get("side")), str(r.get("state")), OC.quantities(r))
+    return sorted((_order_key(r), str(r.get("side")), str(r.get("state")), OC.quantities(r))
                   for r in rows if r.get("ticker") == ticker)
 
 
-def _judge(broker, a, pre, us_day, report, now):
-    """대조 판정 (읽기만). 반환 (목표 상태 | None, verdict, 전이 증거). 모든 관측을 모은 뒤 충돌을 확인하고 나서만
-    FILLED·VERIFIED·CANCELLED·REJECTED 같은 잠금 해제 상태를 정한다. 불확실·모순은 REVIEW (잠금 유지).
-
-    공통 원칙 (2026-12-08 Codex 재리뷰 d1908a4): 귀속 불명·상태 충돌·수량 불일치·조회 기간 누락 → 잠금 해제 금지,
-    체결 증거 부족 → 검증 보류, 빈 응답·반영 지연 → 종결 증거 아님."""
-    target, verdict, extra = _judge_rows(broker, a, pre, us_day, report, now)
-    amb = attribution_window_problem(a["sent_at"])
-    if amb and target is not None and target != "REVIEW":
-        # 날짜 경계 구간에 보낸 주문: 어느 날짜 행도 현재 주문으로 귀속할 수 없다 (하루 전 같은 시각·번호 주문과 구분 불가).
-        report.update(intended=verdict, note=f"{amb} — 사람이 증권사 주문내역을 확인해야 합니다. 잠금을 유지합니다.")
-        return "REVIEW", "review", [("review", {"reason": "attribution_window", "intended": verdict})]
-    return target, verdict, extra
+def _read(broker, ticker, days) -> dict:
+    """주문내역(조회 날짜 전체)과 당일·전일 같은 종목 주문. 하나라도 실패하면 예외 — 부분 결과로 판정하지 않는다."""
+    return {"history": {d: list(broker.order_history(d)) for d in days}, "recent": list(broker.day_orders(ticker))}
 
 
-def _judge_rows(broker, a, pre, us_day, report, now):
+def _everything(read) -> list:
+    return [r for rows in read["history"].values() for r in rows] + read["recent"]
+
+
+def _own(read, key, pre, a):
+    """원주문 귀속 (행 순서와 무관: 모든 행을 모은 뒤 집합으로 판단). 반환 (행 | None, 문제 | None, 같은 번호 행)."""
+    us_day, number = key
+    everything = _everything(read)
+    unparseable = [r for r in everything if _num(r.get("order_number")) is None]
+    if unparseable:
+        return None, "주문번호를 해석할 수 없는 행이 있어 귀속을 확정할 수 없습니다", unparseable
+    mine = [r for r in everything if _num(r.get("order_number")) == number]
+    same = [r for r in mine if _order_key(r) == key]
+    primary = [r for r in read["history"][us_day] if _order_key(r) == key]
+    other = [r for r in mine if _order_key(r) != key and _order_key(r) not in pre]
+    if key in pre:
+        return None, "사전 점검 때 이미 있던 거래일·주문번호입니다", mine
+    if not primary:
+        if same or other:
+            return None, "미국 거래일 주문내역에는 없는 주문번호가 다른 조회에서 보입니다", mine
+        return None, None, []                                   # 빈 응답·반영 지연: 종결 증거가 아니다 (대기)
+    if len(primary) > 1:
+        return None, "같은 거래일·주문번호 행이 여러 개입니다", primary
+    if other:
+        return None, "같은 주문번호가 다른 거래일 행으로도 보입니다 (주문내역 거래일 계약 불명확)", mine
+    for r in same:
+        problem = _identity_problem(r, a)
+        if problem:
+            return None, f"주문 식별 불일치: {problem}", same
+    if len({_own_signature(r) for r in same}) > 1:
+        return None, "같은 거래일·주문번호의 조회 결과(상태·수량·가격·계좌·시각)가 서로 다릅니다", same
+    return primary[0], None, same
+
+
+def _judge(broker, a, pre, report, now):
+    """SUBMITTED 시도 판정 (읽기만). 반환 (목표 상태 | None, verdict, 전이 증거). 목표는 VERIFIED·REVIEW·None(대기)뿐.
+
+    불변 조건 (2026-12-08 Codex 재리뷰 89c7744): 조회 실패·불완전·모순 응답은 '주문 없음'이 아니고, 모순은 '종결'이
+    아니다 → REVIEW. 행 순서와 무관하다 (모든 행을 모은 뒤 판단, 한 행이라도 해석 불가면 조회 전체가 실패). 귀속·체결
+    증거가 하나라도 불명확하면 VERIFIED 가 아니다."""
     ticker, t = a["ticker"], report["checked_at"]
+    us_day = _us_day(a["sent_at"])
 
     def review(why, rows=None):
-        report["note"] = f"{why} — 사람이 증권사 주문내역을 확인해야 합니다. 잠금을 유지합니다."
+        report["note"] = (f"{why} — VERIFIED 로 확정하지 않습니다. 사람이 증권사 주문내역·잔고를 확인하세요 "
+                          "(종목 잠금 유지, 추가 주문 없음).")
         return "REVIEW", "review", [("review", {"reason": why, "rows": rows})]
 
+    amb = attribution_window_problem(a["sent_at"])
+    if amb:
+        return review(amb)
+    number = _num(a.get("order_number"))
+    if number is None:
+        return review(f"저널 주문번호({a.get('order_number')!r})를 해석할 수 없습니다")
+    key = (us_day, number)
     # 조회 기간: 전송 시각과 대조 시각 각각의 미국 거래일·KST 날짜 (날짜 계약이 어느 쪽이든 그 사이 주문을 모두 포함).
     days = sorted(set(_history_days(a["sent_at"])) | set(_history_days(t)))
-
-    def read(partial=None):
-        """조회별 결과를 partial 에 쌓으며 읽는다 (중간 실패 시 이미 읽은 행을 버리지 않기 위함)."""
-        partial = {} if partial is None else partial
-        paged = "sink" in inspect.signature(broker.order_history).parameters
-        for d in days:
-            page_sink = partial.setdefault(f"{d}:partial", [])  # 페이지 단위로 받은 행 (중간 실패 시에도 남음)
-            partial[d] = broker.order_history(d, sink=page_sink) if paged else broker.order_history(d)
-        sink = partial.setdefault("day_orders:partial", [])
-        if "sink" in inspect.signature(broker.day_orders).parameters:
-            recent = broker.day_orders(ticker, sink=sink)       # 날짜별 결과를 받는 즉시 sink 에 남긴다
-        else:
-            recent = broker.day_orders(ticker)                  # sink 미지원 조회기 (모의)
-        partial["day_orders"] = recent
-        return {d: partial[d] for d in days}, recent
-
-    key, new = None, (lambda r: tuple(_order_key(r)) not in pre)          # noqa: E731
-    # 이미 FILLED 인 시도: 저널에 저장한 체결 근거 행이 기준이다. 새 관측은 그 서명(접수 시각 포함)과 같아야 한다.
-    stored = {_own_signature(f["row"]) for f in (a.get("details") or {}).get("fill", []) if f.get("row")}
-    anchor = next(iter(stored)) if len(stored) == 1 else None
-    partial = {}
+    report["history_days"] = days
     try:
-        number = normalize_order_number(a["order_number"])
-        key = (us_day, number)
-        history, recent = read(partial)
+        first = _read(broker, ticker, days)
     except Exception as exc:
         report["lookup_error"] = str(exc)[:200]
-        if a["state"] == "FILLED" and key is not None:
-            # 이미 FILLED(잠금 해제)인 시도: 중간 실패 전에 읽은 원주문 번호 행이 전량 체결과 충돌하면 조회 실패와 무관하게
-            # REVIEW 로 다시 잠근다. SUBMITTED 는 잠금이 유지되므로 상태를 바꾸지 않는다.
-            bad = [r for rows in partial.values() for r in rows if r.get("order_number") == number and (
-                (tuple(_order_key(r)) != key and new(r)) or (tuple(_order_key(r)) == key and (
-                    _identity_problem(r, a) or OC.classify(r)[0] != OC.CLOSED or str(r.get("state")) != "FILLED"
-                    or anchor is None or _own_signature(r) != anchor)))]
-            if bad:
-                return review("FILLED 기록 뒤 조회(일부)에서 전량 체결과 충돌하는 관측이 있습니다", bad)
+        return review("주문내역 조회 실패 (HTTP 오류·불완전 페이지·모순 응답·해석 불가 행 포함)")
+    row, problem, rows = _own(first, key, pre, a)
+    report["order_rows"] = rows
+    if problem:
+        return review(problem, rows)
+    if _us_day(t) != us_day:
+        return review(f"대조일({_us_day(t)})이 전송 거래일({us_day})과 달라 그 사이 거래 전체로 잔고 변화를 귀속할 수 "
+                      "없습니다", rows)
+    if row is None:
+        report["note"] = "주문내역에 아직 보이지 않습니다 (빈 응답·반영 지연은 종결 증거가 아님). 상태·잠금 유지, 다시 대조하세요."
         return None, "unmatched", None
-    report["history_days"] = days
-
-    def own(history, recent):
-        """원주문 관측: (주 조회 행, 같은 키 다른 조회 행, 다른 거래일 같은 번호 행, 전체 행)."""
-        everything = [r for rows in history.values() for r in rows] + list(recent)
-        primary = [r for r in history[us_day] if r.get("order_number") == number]
-        mirror = [r for r in recent if tuple(_order_key(r)) == key]
-        other = [r for r in everything if r.get("order_number") == number and tuple(_order_key(r)) != key and new(r)]
-        return primary, mirror, other, everything
-
-    def own_problem(primary, mirror, other):
-        """원주문 귀속·식별·관측 일치 문제 (없으면 None). 첫 조회와 잔고 확인 뒤 재조회에 같은 판정을 쓴다."""
-        if not primary:
-            return "미국 거래일 주문내역에는 없는 주문번호가 다른 조회에서 보입니다", mirror + other
-        if len(primary) > 1:
-            return "같은 거래일·주문번호 행이 여러 개입니다", primary
-        if key in pre:
-            return "사전 점검 때 이미 있던 거래일·주문번호입니다", primary
-        if other:
-            return "같은 주문번호가 다른 거래일 행으로도 보입니다 (주문내역 거래일 계약 불명확)", other
-        for r in primary + mirror:
-            problem = _identity_problem(r, a)
-            if problem:
-                return f"주문 식별 불일치: {problem}", [r]
-        if len({_own_signature(r) for r in primary + mirror}) > 1:
-            return "같은 거래일·주문번호의 조회 결과(상태·수량·가격·계좌·시각)가 서로 다릅니다", primary + mirror
-        return None
-
-    primary, mirror, other_date, everything = own(history, recent)
-    report.update(order_rows=primary, mirror_rows=mirror, other_date_rows=other_date)
-    if not primary and not mirror and not other_date:
-        return None, "unmatched", None                                     # 빈 응답은 종결 증거가 아니다
-    found = own_problem(primary, mirror, other_date)
-    if found:
-        return review(*found)
-    row = primary[0]
-    if a["state"] == "FILLED" and (anchor is None or _own_signature(row) != anchor):
-        return review("FILLED 로 기록한 체결 근거 행과 지금 관측(상태·수량·가격·계좌·접수 시각)이 다릅니다",
-                      [row] + [f.get("row") for f in (a.get("details") or {}).get("fill", [])])
     kind, why = OC.classify(row)
-    state = str(row.get("state"))
-    if kind in (OC.CONTRADICTION, OC.UNRESOLVED):
-        return review(f"주문 상태를 확정할 수 없습니다: {why}", [row])
-    if state == "FILLED":
-        fill = [("fill", {"row": row})]
-        if _us_day(t) != us_day:
-            # 검증 완료 가능 기간: 전송과 같은 미국 거래일. 그 뒤에는 중간 거래일 전체의 주문·체결을 확정해 잔고 변화를
-            # 귀속할 수 없으므로 VERIFIED 로 만들지 않는다 (체결 자체는 FILLED 로 기록, 사람이 증거 확인).
-            report["note"] = (f"체결은 확인됐지만 대조일({_us_day(t)})이 전송 거래일({us_day})과 달라 그 사이 거래 전체로 "
-                              "잔고 변화를 귀속할 수 없습니다. VERIFIED 로 만들지 않습니다 (FILLED 유지, 사람이 증거 확인).")
-            return "FILLED", "verify_window_passed", fill
-        others = [r for r in everything if r.get("ticker") == ticker and tuple(_order_key(r)) != key and new(r)]
-        if others:
-            report.update(other_orders=others,
-                          note="검증 주문 외 같은 종목 주문이 있어 잔고 변화를 검증 주문으로 귀속할 수 없습니다.")
-            return "FILLED", "balance_unattributable", fill
-        bal = _balance_check(broker, a)
-        report.update(bal)
-        if bal["verdict"] != "verified":
-            return "FILLED", bal["verdict"], fill
-        # 잔고 조회 뒤 주문내역을 다시 읽는다. 원주문은 첫 조회와 같은 판정(귀속·식별·관측 일치)을 다시 통과하고 여전히
-        # 같은 전량 체결이어야 한다. 아니면 체결 증거가 흔들린 것이므로 REVIEW (잠금 유지).
-        partial = {}
-        try:
-            history2, recent2 = read(partial)
-        except Exception as exc:
-            # 재조회가 불완전하면 체결 증거와 충돌하는지 판단할 수 없다. 이미 읽은 원주문 행이 충돌하면 REVIEW, 아니면
-            # 상태를 바꾸지 않는다 (잠금 유지, 다시 대조).
-            seen = [r for k, rows in partial.items() for r in rows if r.get("order_number") == number]
-            bad = [r for r in seen if _own_signature(r) != _own_signature(row)]
-            if bad:
-                return review("잔고 확인 뒤 재조회(일부)에서 검증 주문 관측이 첫 조회와 다릅니다", bad)
-            report.update(lookup_error=str(exc)[:200],
-                          note="잔고 확인 뒤 주문내역 재조회가 끝나지 않아 체결 증거를 확정하지 않습니다. 상태·잠금 유지, 다시 대조하세요.")
-            return None, "reread_incomplete", None
-        primary2, mirror2, other2, after = own(history2, recent2)
-        found = own_problem(primary2, mirror2, other2)
-        if found:
-            return review(f"잔고 확인 뒤 재조회: {found[0]}", found[1])
-        changed = [r for r in primary2 + mirror2 if _own_signature(r) != _own_signature(row)]
-        if changed:
-            return review("잔고 확인 뒤 재조회에서 검증 주문 관측(상태·수량·가격·계좌·시각)이 첫 조회와 다릅니다",
-                          [row] + changed)
-        # 대조가 길어져 거래일·조회 기간이 바뀌었으면 마지막 조회 시각 기준으로 다시 판단한다.
-        t_end = now()
-        if _us_day(t_end) != us_day:
-            report["note"] = "대조 중 미국 거래일이 바뀌어 잔고를 전송 거래일에 귀속할 수 없습니다 — VERIFIED 보류."
-            return "FILLED", "verify_window_passed", fill
-        if not set(_history_days(t_end)) <= set(days):
-            report["note"] = "대조 중 조회해야 할 날짜가 늘었습니다 — VERIFIED 보류, 다시 대조하세요."
-            return "FILLED", "balance_unattributable", fill
-        if _ticker_signature(after, ticker) != _ticker_signature(everything, ticker):
-            report.update(note="잔고 확인 전후 같은 종목 주문내역이 달라 잔고 변화를 귀속할 수 없습니다 — VERIFIED 보류.")
-            return "FILLED", "balance_unattributable", fill
-        return "VERIFIED", "verified", fill + [("verified", {"balance": bal["balance"], "history_days": days})]
-    if a["state"] == "FILLED":
-        return review(f"FILLED 기록과 다른 주문 상태: {why}", [row])
     if kind == OC.LIVE:
-        report["note"] = "미체결입니다. 스크립트는 취소하지 않습니다. 필요하면 증권사 앱에서 수동 취소 후 다시 대조하세요. 잠금을 유지합니다."
+        report["note"] = "미체결입니다. 스크립트는 취소하지 않습니다. 상태·잠금 유지, 다시 대조하세요."
         return None, "open", None
-    if state == "CANCELLED":
-        return "CANCELLED", "cancelled_unfilled", [("cancelled", {"row": row})]
-    if state == "REJECTED":
-        return "REJECTED", "rejected", [("rejected", {"row": row})]
-    return review(f"검증 주문에 예상하지 못한 상태: {why}", [row])
+    if kind != OC.CLOSED or row.get("state") != "FILLED":
+        return review(f"검증 주문이 전량 체결로 끝나지 않았습니다: {why}", [row])
+    others = [r for r in _everything(first) if r.get("ticker") == ticker and _order_key(r) != key
+              and _order_key(r) not in pre]
+    if others:
+        return review("검증 주문 외 같은 종목 주문이 있어 잔고 변화를 검증 주문으로 귀속할 수 없습니다", others)
+    bal = _balance_check(broker, a)
+    report.update(balance=bal["balance"], balance_verdict=bal["verdict"])
+    if bal["verdict"] == "pending":
+        report["note"] = "체결은 확인됐지만 잔고가 아직 사전 보유와 같습니다 (반영 지연). 상태·잠금 유지, 다시 대조하세요."
+        return None, "balance_pending", None
+    if bal["verdict"] != "verified":
+        return review(f"잔고로 1주 감소를 확인할 수 없습니다 ({bal['verdict']})", [row])
+    # 잔고 확인 뒤 다시 읽는다: 원주문은 같은 판정을 다시 통과하고 같은 관측이어야 하며, 같은 종목 내역도 그대로여야 한다.
+    try:
+        second = _read(broker, ticker, days)
+    except Exception as exc:
+        report["lookup_error"] = str(exc)[:200]
+        return review("잔고 확인 뒤 주문내역 재조회 실패", [row])
+    row2, problem2, rows2 = _own(second, key, pre, a)
+    if problem2 or row2 is None or _own_signature(row2) != _own_signature(row):
+        return review(f"잔고 확인 뒤 재조회 결과가 첫 조회와 다릅니다{': ' + problem2 if problem2 else ''}", [row] + rows2)
+    if _ticker_signature(_everything(second), ticker) != _ticker_signature(_everything(first), ticker):
+        return review("잔고 확인 전후 같은 종목 주문내역이 다릅니다", [row])
+    t_end = now()
+    if _us_day(t_end) != us_day or not set(_history_days(t_end)) <= set(days):
+        return review("대조 중 미국 거래일·조회 기간이 바뀌었습니다", [row])
+    return "VERIFIED", "verified", [("verified", {"row": row, "balance": bal["balance"], "history_days": days})]
 
 
 def _balance_check(broker, a) -> dict:
+    """verified: 사전 보유 - 1, pending: 사전 보유 그대로(반영 지연), mismatch: 그 밖, unavailable: 조회 실패."""
     before = int(a["preflight"]["held"])
     try:
-        holdings = broker.holdings()
+        row = broker.holdings().get(a["ticker"])
+        after = int(row["qty"]) if row else 0
     except Exception as exc:
-        return {"verdict": "balance_unavailable", "balance": {"before": before, "error": str(exc)[:200]}}
-    row = holdings.get(a["ticker"])
-    after = int(row["qty"]) if row else 0
+        return {"verdict": "unavailable", "balance": {"before": before, "error": str(exc)[:200]}}
     bal = {"before": before, "after": after, "expected_after": before - VERIFY_QTY}
-    if after == before - VERIFY_QTY:
-        return {"verdict": "verified", "balance": bal}
-    return {"verdict": "balance_mismatch", "balance": bal,
-            "note": "체결은 확인됐지만 잔고가 사전 보유 - 1 과 다릅니다. 잔고 반영 후 다시 대조하세요."}
+    verdict = "verified" if after == before - VERIFY_QTY else "pending" if after == before else "mismatch"
+    return {"verdict": verdict, "balance": bal}
 
 
 SENT_CLASS = {"SENDING": "전송 여부 불명(선점 후 중단 가능)", "UNKNOWN": "전송 여부 불명", "SUBMITTED": "전송됨(접수)",
-              "REVIEW": "전송됨(확인 필요)", "FILLED": "전송됨(체결)", "VERIFIED": "전송됨(검증 완료)",
-              "CANCELLED": "전송됨(취소 확정)", "REJECTED": "전송 거부", "NOT_SENT": "미전송"}
+              "REVIEW": "전송됨 또는 불명(사람 확인)", "VERIFIED": "전송됨(검증 완료)", "REJECTED": "전송 거부",
+              "NOT_SENT": "미전송(입력 검증 실패)"}
 
 
 def status(journal: VerifyJournal) -> dict:
@@ -1023,7 +984,9 @@ def status(journal: VerifyJournal) -> dict:
         except VerifyLockUnreadable as exc:
             lock = {"unreadable": str(exc)}
     problem = journal.history_problem(attempts) if journal.identity else "검증 식별자 없음 (init 필요)"
+    marker = send_marker_problem(journal.send_marker)
     return {"journal": str(journal.path), "identity": journal.identity, "evidence_dir": str(journal.evidence_dir),
+            "send_marker": str(journal.send_marker), "send_claimed": marker is not None,
             "kill_switch": kill, "lock": lock, "history_problem": problem,
             "attempts": [{**a, "broker_sent": SENT_CLASS.get(a["state"])} for a in attempts],
-            "block_reason": VerifyJournal.block_reason(attempts, lock)}
+            "block_reason": VerifyJournal.block_reason(attempts, lock, marker)}

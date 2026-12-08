@@ -6,9 +6,10 @@
   - Scanner 매수: 선점(PREPARED→SENDING) 트랜잭션의 buy_guard 에서 같은 종목 잠금이면 매수하지 않는다.
 세 경로 모두 같은 파일의 BEGIN IMMEDIATE 로 직렬화되므로, 먼저 커밋한 쪽을 나중 쪽이 반드시 본다 (프로세스 무관).
 
-잠금은 검증 주문이 증권사에 살아 있을 수 있는 동안(SENDING·SUBMITTED·UNKNOWN·REVIEW) 유지된다. 시간 경과·프로세스 종료·
-재시작으로 풀리지 않는다. 종결이 확정된 상태(NOT_SENT·REJECTED·CANCELLED·FILLED·VERIFIED)로 바뀌는 같은 트랜잭션에서만
-JSON null 로 해제한다. 해석할 수 없는 값은 잠금으로 본다 (fail closed).
+잠금은 검증이 VERIFIED 로 확정되기 전까지 모든 상태(SENDING·SUBMITTED·UNKNOWN·REJECTED·NOT_SENT·REVIEW)에서 유지된다
+(2026-12-08 일회성 단순화: 실패·취소·응답 불명 후 자동 해제 없음, 사람 확인). 시간 경과·프로세스 종료·재시작으로 풀리지
+않는다. VERIFIED 로 바뀌는 같은 트랜잭션에서만 JSON null 로 해제한다 (검증 스크립트의 재전송 금지 기록은 별도로 남는다).
+해석할 수 없는 값은 잠금으로 본다 (fail closed).
 """
 from __future__ import annotations
 

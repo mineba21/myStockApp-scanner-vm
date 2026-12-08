@@ -10,8 +10,16 @@ classify(row) → (kind, reason)
   unresolved    UNKNOWN, 또는 잔여가 남은 MODIFIED: 종결 여부를 확정할 수 없음
   contradiction 상태와 수량이 모순되거나 수량을 해석할 수 없음 (예: 무효주문·취소완료인데 잔여 1)
 closed 만 '증권사에 살아 있는 주문이 없음'으로 인정한다. 호출하는 쪽은 contradiction 을 fail closed(매도 보류·알림)로 다룬다.
+
+canonical_order_number(value) — 주문번호 비교 키 (2026-12-08 Codex 재리뷰 89c7744 P1). 주문 클라이언트는 접수 번호를 받은
+그대로('1000') 저널에 남기고, 주문내역 조회(ExecutionEvidence.normalize)는 9자리('000001000')로 정규화한다. 비교는 항상 이
+함수로 같은 규칙(kiwoom_execution_evidence.order_number)을 적용한 값끼리 한다. 저장된 원본 번호는 고치지 않는다(증거 보존).
+해석할 수 없으면 None — 호출하는 쪽은 귀속 불명으로 막는다.
 """
 from __future__ import annotations
+
+from trading.kiwoom_execution_evidence import order_number as _broker_order_number
+from trading.kiwoom_readonly import KiwoomError
 
 LIVE, CLOSED, UNRESOLVED, CONTRADICTION = "live", "closed", "unresolved", "contradiction"
 
@@ -60,3 +68,13 @@ def classify(row) -> tuple[str, str]:
     if state == "UNKNOWN":
         return UNRESOLVED, detail
     return CONTRADICTION, f"해석할 수 없는 주문 상태: {detail}"
+
+
+def canonical_order_number(value):
+    """1000 / '1000' / ' 000001000 ' → '000001000'. bool·빈 값·0·숫자 아님·10자리 이상 → None (귀속 불명)."""
+    if type(value) not in (str, int):
+        return None
+    try:
+        return _broker_order_number(value)
+    except KiwoomError:
+        return None
