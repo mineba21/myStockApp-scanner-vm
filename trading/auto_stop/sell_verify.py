@@ -4,31 +4,37 @@
 미국 지정가 1주 매도를 **한 번만** 보내고, 접수·체결·잔고 변화를 대조해 증거를 남긴다. 검증 플래그
 (AUTO_STOP_US_VERIFIED_CONTRACTS)는 이 모듈이 바꾸지 않는다. 결과를 사람이 확인한 뒤 별도 승인으로 운영자가 추가한다.
 
-일회성 정책 (2026-12-08 Codex 재리뷰 89c7744 반영, 재시도·자동 복구 제거)
-- 실거래 전송 권한은 전체 수명에 **한 번** 선점한다. 선점 뒤에는 결과(체결·거부·취소·응답 불명·미전송·검증 실패)와
-  무관하게, 새 승인 문자열이 있어도 다시 보내지 않는다. 자동 재시도·재실행·잠금 자동 해제 없음.
-- 선점 기록은 두 곳: 운영 저널 시도 기록과, 저널 경로와 무관한 고정 위치의 전송 선점 파일(O_EXCL, 스크립트가 지정).
-  저널 삭제·초기화·경로 변경·재시작으로 다시 보낼 수 없다.
-- 종목 잠금(verify:lock:account1)은 VERIFIED 에서만 풀린다. 그 밖의 모든 상태는 잠금을 유지한다 (사람 확인).
-- reconcile 은 조회·대조·기록만 한다 (주문·취소 없음). 판정은 셋뿐이다:
-    VERIFIED  주문 귀속·전량 체결·잔고 1주 감소·전후 재조회 일치가 같은 미국 거래일에 모두 확인됨 (잠금 해제)
+일회성 정책 (2026-12-08 Codex 재리뷰 89c7744, 2026-12-09 통합 1f0efa7 재리뷰 반영)
+- 자동화 범위: 사전 안전성 검사, 명시 승인 확인, 영속 선점, 1주 지정가 매도 1회 전송, 응답·주문번호 기록, 주문내역·잔고
+  조회, 원본 증거·불일치 기록. 그 밖(재시도·재실행·새 승인으로 재전송·미확정 주문 복구·종목 잠금 해제·검증 플래그
+  변경·취소·재주문)은 하지 않는다.
+- 실거래 전송 권한은 전체 수명에 **한 번** 선점한다. 선점 뒤에는 결과와 무관하게, 새 승인 문자열이 있어도 다시 보내지
+  않는다. 선점 기록은 운영 저널 시도 기록과, 저널 경로와 무관한 고정 위치의 전송 선점 파일(O_EXCL, 스크립트가 지정).
+- 선점 커밋 뒤 브로커 호출 직전에 긴급 중지·주문 권한을 읽고, 마지막으로 현재 시각을 읽어 정규장·cutoff·전송 허용
+  시각·세션·승인 만료·관측 신선도·시세·가격·보유를 다시 판단한다. 하나라도 어긋나면 브로커를 부르지 않고 NOT_SENT
+  (선점 기록은 그대로, 재실행 불가).
+- 종목 잠금(verify:lock:account1)은 이 모듈이 **풀지 않는다** (모든 상태에서 유지). 운영자가 키움 주문내역·잔고와 증거를
+  확인한 뒤 별도 승인 절차로 최종 검증을 확정하고 잠금을 해제한다. 해제해도 전송 선점 파일은 남는다.
+- reconcile 은 조회·대조·기록만 한다 (주문·취소·잠금 해제 없음). 판정은 셋뿐이다:
+    MATCHED   주문 귀속·전량 체결·잔고 1주 감소·전후 재조회 일치·기존 주문 불변이 같은 미국 거래일에 모두 확인됨
+              (증거 일치. 최종 검증 확정이 아니다 — 잠금 유지, 운영자 확인 대기)
     대기      조회는 완전하고 충돌이 없지만 아직 진행 중 (미반영·미체결·잔고 미반영) — 상태·잠금 그대로
-    REVIEW    그 밖 전부: 조회 실패·불완전·모순 응답, 귀속 불명, 상태·수량 충돌, 취소·거부, 다른 주문, 기간 경과 (잠금 유지)
+    REVIEW    그 밖 전부: 조회 실패·불완전·모순 응답(주문·잔고), 귀속 불명, 상태·수량 충돌, 기존 주문 변화, 취소·거부,
+              다른 주문, 기간 경과 (잠금 유지)
 
 저장 위치 (운영 저널 SCANNER_ORDER_JOURNAL_PATH 의 auto_stop_runtime 키, DDL 없음)
     verify:journal_identity      init 이 한 번만 만든 저널 식별자 {id, path, created_at}
     verify:issued:<nonce>        preflight 가 발급한 승인 (일회용, 실행 선점 때 소진)
     verify:approval:<approval>   사용된 승인 문자열
     verify:attempt:1             유일한 시도 기록
-    verify:lock:account1         종목 영속 선점 (trading/auto_stop/verify_lock.py) — 엔진·Scanner 매수와 공유
+    verify:lock:account1         종목 영속 선점 (trading/auto_stop/verify_lock.py) — 엔진·Scanner 매수와 공유, 이 모듈은 해제 안 함
 - 증거 디렉터리(<저널>.ust20001_verify/, 0700)의 identity.json 이 저널 식별자와 같아야 한다.
 
 안전 규칙
 - 수량 1주 고정, account1 실계좌, 미국 지정가 매도만. 취소·정정·재주문 API 는 부르지 않는다.
 - 실행 선점은 운영 저널 BEGIN IMMEDIATE 한 트랜잭션에서 (잠금 획득 후 시각으로) 전송 선점 파일·저널 식별·긴급 중지·
-  주문 스위치·잠금·시도 이력·승인·자동손절 관리/미확정/이벤트·Scanner 미확정·정규장 cutoff·전송 허용 시각·시세 유효·
-  사전 점검 신선도·전송 가격·보유/매도가능을 모두 다시 확인한 뒤 전송 선점 파일과 시도·승인·잠금을 함께 쓴다.
-  커밋 직후 다른 DB·API 작업 없이 전송한다.
+  주문 스위치·잠금·시도 이력·승인·자동손절 관리/미확정/이벤트·Scanner 미확정·전송 조건(_send_problem)을 모두 확인한
+  뒤 전송 선점 파일과 시도·승인·잠금을 함께 쓴다. 커밋 뒤 최종 확인(_final_check)을 통과해야만 전송한다.
 - 응답 불명(OrderUnknown·예외·주문번호 없음)은 UNKNOWN 으로 두고 잠금을 유지한다. 재전송하지 않는다.
 """
 from __future__ import annotations
@@ -68,10 +74,9 @@ SNAPSHOT_MAX_AGE_SEC = 30                             # 잔고·주문내역의 
 APPROVAL_MAX_AGE_SEC = 3600                           # preflight 발급 승인의 유효 시간 (같은 정규장 세션 안)
 SEND_WINDOW = (-1, 120)                               # 대조: 주문내역 시각 - sent_at 허용 범위 (초)
 ATTEMPT_ID = 1                                        # 일회성: 시도는 하나뿐
-# 종목 잠금은 VERIFIED 에서만 풀린다. 실패·취소·거부·응답 불명·미전송·검증 보류는 모두 잠금 유지 (사람 확인).
-LOCK_RELEASED = ("VERIFIED",)
-LOCK_HELD = ("SENDING", "SUBMITTED", "UNKNOWN", "REJECTED", "NOT_SENT", "REVIEW")
-STATES = LOCK_HELD + LOCK_RELEASED
+# 모든 상태에서 종목 잠금을 유지한다 (이 모듈은 잠금을 풀지 않는다. 해제는 운영자의 별도 승인 절차).
+# MATCHED = 증거 일치(최종 검증 확정 아님). 확정 상태(REJECTED·NOT_SENT·REVIEW·MATCHED)는 다시 판정하지 않는다.
+STATES = ("SENDING", "SUBMITTED", "UNKNOWN", "REJECTED", "NOT_SENT", "REVIEW", "MATCHED")
 TICKER_RE = re.compile(r"^[A-Z][A-Z0-9.\-]{0,9}$")
 CENT = Decimal("0.01")
 
@@ -148,13 +153,9 @@ def _put(db, key, value, now):
 
 
 def _set_lock(db, now, attempt):
-    if attempt["state"] in LOCK_HELD:
-        _put(db, VERIFY_LOCK_KEY, {"attempt": attempt["id"], "ticker": attempt["ticker"], "state": attempt["state"],
-                                   "at": now}, now)
-    else:
-        cur = verify_lock_db(db)
-        if cur and cur.get("attempt") == attempt["id"]:
-            _put(db, VERIFY_LOCK_KEY, None, now)              # 해제 (JSON null 보존)
+    """종목 잠금에 현재 시도 상태를 기록한다. 해제하지 않는다."""
+    _put(db, VERIFY_LOCK_KEY, {"attempt": attempt["id"], "ticker": attempt["ticker"], "state": attempt["state"],
+                               "at": now}, now)
 
 
 def write_evidence(path, payload) -> Path:
@@ -348,8 +349,6 @@ class VerifyJournal:
                 return f"증거 파일 {f.name} 의 저널 식별자가 현재 저널과 다릅니다"
             if n not in by_id:
                 return f"증거 파일 {f.name} 의 시도 #{n} 가 운영 저널에 없습니다"
-            if (doc.get("attempt") or {}).get("state") == "VERIFIED" and by_id[n]["state"] != "VERIFIED":
-                return f"증거 파일은 시도 #{n} VERIFIED 인데 저널은 {by_id[n]['state']} 입니다"
         return None
 
     def check_history_db(self, db) -> list[dict]:
@@ -367,13 +366,11 @@ class VerifyJournal:
         """일회성: 전송 선점 파일·시도 기록·잠금 중 하나라도 있으면 새 매도를 보내지 않는다 (상태와 무관)."""
         if marker_problem:
             return marker_problem
-        if any(a["state"] == "VERIFIED" for a in attempts):
-            return "UST20001_SELL 검증이 이미 완료되었습니다. 이 스크립트는 다시 매도하지 않습니다."
         if attempts:
             a = attempts[-1]
             return (f"검증 시도 #{a['id']} ({a['ticker']}, {a['state']}) 가 이미 실거래 전송 권한을 선점했습니다. 일회성 "
-                    "도구라 새 승인이 있어도 다시 보내지 않습니다. reconcile 로 대조하고, 결과가 VERIFIED 가 아니면 증권사 "
-                    "주문내역·잔고를 사람이 확인하세요.")
+                    "도구라 새 승인이 있어도 다시 보내지 않습니다. reconcile 로 증거를 모으고, 증권사 주문내역·잔고를 사람이 "
+                    "확인하세요.")
         if lock:
             return (f"검증 잠금: 시도 #{lock.get('attempt')} ({lock.get('ticker')}, {lock.get('state')}) 기록이 남아 "
                     "있습니다. 새 매도를 보내지 않습니다.")
@@ -445,9 +442,7 @@ class VerifyJournal:
             return "preflight 가 발급하지 않았거나 이미 소진된 승인 문자열입니다."
         if session_day is not None and issued.get("session_day") != session_day:
             return "다른 정규장 세션에 발급된 승인 문자열입니다."
-        if not 0 <= now - float(issued.get("issued_at") or 0) <= APPROVAL_MAX_AGE_SEC:
-            return f"승인 문자열 발급 후 {APPROVAL_MAX_AGE_SEC}초가 지났습니다. preflight 로 새 승인을 받으세요."
-        return None
+        return _approval_age_problem(now, issued.get("issued_at"))
 
     def approval_problem(self, approval, parsed, now) -> str | None:
         with self.tx() as db:
@@ -480,6 +475,16 @@ class VerifyJournal:
         return write_evidence(self.evidence_path(attempt_id), {"journal_id": self.identity["id"], **payload})
 
 
+def _approval_age_problem(now, issued_at) -> str | None:
+    try:
+        age = now - float(issued_at)
+    except (TypeError, ValueError):
+        return "승인 발급 시각을 해석할 수 없습니다 (fail closed)."
+    if not 0 <= age <= APPROVAL_MAX_AGE_SEC:
+        return f"승인 문자열 발급 후 {APPROVAL_MAX_AGE_SEC}초가 지났습니다. preflight 로 새 승인을 받으세요."
+    return None
+
+
 # ── 사전 점검 ──────────────────────────────────────────────────────────
 def _us_day(t) -> str:
     return ny_date(t).strftime("%Y%m%d")
@@ -494,6 +499,13 @@ def _order_key(row) -> tuple:
     """(거래일 YYYYMMDD, 정규화 주문번호). 해석할 수 없는 번호는 원본을 '?' 접두로 남겨 어떤 정상 번호와도 같지 않게 한다."""
     raw = row.get("order_number")
     return ("".join(ch for ch in str(row.get("order_date") or "") if ch.isdigit()), _num(raw) or f"?{raw!r}")
+
+
+def _pre_sig(row) -> list:
+    """사전 점검 때 있던 주문의 비교 서명 (종목·방향·계좌·상태·주문/체결/잔여 수량). JSON 왕복 후에도 같은 값."""
+    q = OC.quantities(row)
+    return [str(row.get("ticker")), str(row.get("side")), str(row.get("account")), str(row.get("state")),
+            list(q) if q is not None else None]
 
 
 def _kst_day(t) -> str:
@@ -597,7 +609,12 @@ def preflight(*, broker, journal: VerifyJournal, settings, ticker, now) -> dict:
     if unparseable:
         raise VerifyRefused(f"{ticker}: 주문번호를 해석할 수 없는 주문내역 행이 있습니다 "
                             f"({', '.join(repr(r.get('order_number')) for r in unparseable)}).")
-    preexisting = sorted({_order_key(r) for r in rows})
+    # 기존 주문 스냅샷: 대조 때 같은 거래일·주문번호 행이 이 서명(종목·방향·계좌·상태·수량)과 다르면 REVIEW 다.
+    preexisting = {}
+    for r in rows:
+        k, sig = _order_key(r), _pre_sig(r)
+        if preexisting.setdefault(k, sig) != sig:
+            raise VerifyRefused(f"{ticker}: 같은 주문({k[1]})의 조회 결과가 서로 다릅니다.")
 
     # 시세: 거래소를 하나로 확정한 응답과 재조회 응답이 모두 유효하고 서로 일치해야 한다
     try:
@@ -625,7 +642,7 @@ def preflight(*, broker, journal: VerifyJournal, settings, ticker, now) -> dict:
         "quote_price": str(q2.price), "quote_as_of": q2.as_of, "quote_source": q2.source,
         "held": held, "sellable": sellable, "checked_at": now(), "session_day": mc.session.day.isoformat(),
         "observed_at": observed, "oldest_observed_at": min(observed.values()),
-        "us_day": _us_day(now()), "history_days": days, "preexisting_orders": [list(k) for k in preexisting],
+        "us_day": _us_day(now()), "history_days": days, "preexisting_orders": [[k[0], k[1], sig] for k, sig in sorted(preexisting.items())],
         "journal_id": journal.identity["id"],
     }
 
@@ -643,9 +660,63 @@ def _price_problem(approved: Decimal, plan, settings) -> str | None:
     return None
 
 
+def _send_problem(t, settings, plan, approved: Decimal, issued_at) -> str | None:
+    """시각 t 기준 전송 조건 (순수 계산: DB·파일·외부 조회 없음). 선점 트랜잭션과 브로커 호출 직전 최종 확인이 같이 쓴다."""
+    ticker = plan["ticker"]
+    mc = market_clock(t, settings)
+    if not mc.before_cutoff:
+        return "정규장 개장 중(마감 cutoff 이전)이 아닙니다."
+    problem = send_window_problem(t)
+    if problem:
+        return problem
+    if mc.session.day.isoformat() != plan["session_day"]:
+        return "사전 점검과 다른 정규장 세션입니다."
+    problem = _approval_age_problem(t, issued_at)
+    if problem:
+        return problem
+    observed = plan.get("observed_at") or {}
+    if not {"holdings", "day_orders"} <= set(observed):
+        return "잔고·주문내역 관측 시각 기록이 없습니다 (fail closed)."
+    oldest = min(float(v) for v in observed.values())
+    if not 0 <= t - oldest <= SNAPSHOT_MAX_AGE_SEC:
+        return (f"사전 점검 잔고·주문내역의 가장 오래된 관측({oldest:.0f})이 {t - oldest:.0f}초 전입니다 "
+                f"(한도 {SNAPSHOT_MAX_AGE_SEC}초).")
+    q = Quote(ticker, plan["exchange"], Decimal(plan["quote_price"]), plan["quote_as_of"], plan["quote_source"])
+    found = validate_detail(q, t, mc, settings, expect=(ticker, plan["exchange"]))
+    if found:
+        return f"{ticker}: 전송 직전 시세가 유효하지 않습니다 ({found[0]}: {found[1]})."
+    problem = _price_problem(approved, plan, settings)
+    if problem:
+        return problem
+    if int(plan["held"]) < VERIFY_QTY or int(plan["sellable"]) < VERIFY_QTY:
+        return f"{ticker}: 보유·매도가능 1주 미만입니다."
+    return None
+
+
+def _final_check(journal: VerifyJournal, settings, attempt, approved: Decimal, now) -> tuple:
+    """선점 커밋 뒤 브로커 호출 직전 최종 확인. 반환 (문제 | None, 판단 시각).
+
+    긴급 중지(저널 읽기)·주문 권한을 먼저 확인하고, 마지막으로 현재 시각을 읽어 순수 계산(_send_problem)만 한다. 이
+    함수가 None 을 돌려준 뒤 호출자는 다른 파일·DB·외부 작업 없이 바로 브로커를 부른다."""
+    try:
+        with journal.tx() as db:
+            kill = AutoStopStore._kill(db)
+    except Exception as exc:
+        return f"긴급 중지 상태를 확인할 수 없습니다: {exc}", now()
+    if kill:
+        return f"전체 긴급 중지 중입니다: {kill.get('reason') or ''}", now()
+    reason = order_switch_block_reason()
+    if reason:
+        return reason, now()
+    t = now()
+    return _send_problem(t, settings, attempt["preflight"], approved, attempt.get("approval_issued_at")), t
+
+
 # ── 실행 ───────────────────────────────────────────────────────────────
 def execute(*, broker, journal: VerifyJournal, settings, ticker, price, approval, now) -> dict:
-    """승인 확인 → 사전 점검 재실행 → 선점 트랜잭션에서 전 조건 재확인·시도/승인/잠금 커밋 → ust20001 1회 전송."""
+    """승인 확인 → 사전 점검 재실행 → 선점 트랜잭션에서 전 조건 재확인·시도/승인/잠금 커밋 → 최종 확인 → ust20001 1회 전송.
+
+    최종 확인에서 거부되면 브로커를 부르지 않고 NOT_SENT 로 기록한다. 선점은 소비됐으므로 다시 실행할 수 없다."""
     ticker, price = _ticker(ticker), _price(price)
     parsed = parse_approval(approval, ticker, price)
     problem = journal.approval_problem(approval, parsed, now())
@@ -662,27 +733,34 @@ def execute(*, broker, journal: VerifyJournal, settings, ticker, price, approval
     if problem:
         raise VerifyRefused(problem)
     attempt = _claim(journal, settings, plan, approved, approval, parsed, now)
-    # 선점 커밋 직후 전송한다: 이 사이에 다른 조회·DB 작업을 두지 않는다.
     aid = attempt["id"]
-    try:
+    problem, t_final = _final_check(journal, settings, attempt, approved, now)
+    if problem:
+        journal.transition(aid, now(), frm="SENDING", to="NOT_SENT",
+                           evidence=[("final_check", {"reason": problem, "checked_at": t_final})])
+        attempt = journal.attempt(aid)
+        journal.write_attempt_evidence(aid, {"phase": "execute", "attempt": attempt})
+        return attempt
+    try:      # 최종 확인과 브로커 호출 사이에 다른 파일·DB·외부 작업을 두지 않는다.
         res = broker.sell(ticker, plan["exchange"], VERIFY_QTY, approved)
     except OrderRejected as exc:
-        journal.transition(aid, now(), frm="SENDING", to="REJECTED", evidence=[("reject", str(exc)[:200])])
+        to, fields, ev = "REJECTED", {}, ("reject", str(exc)[:200])
     except OrderUnknown as exc:
-        journal.transition(aid, now(), frm="SENDING", to="UNKNOWN", evidence=[("unknown", str(exc)[:200])])
+        to, fields, ev = "UNKNOWN", {}, ("unknown", str(exc)[:200])
     except KiwoomError as exc:            # 전송 전 입력 검증 실패: 증권사로 나가지 않음
-        journal.transition(aid, now(), frm="SENDING", to="NOT_SENT", evidence=[("not_sent", str(exc)[:200])])
+        to, fields, ev = "NOT_SENT", {}, ("not_sent", str(exc)[:200])
     except Exception as exc:              # 전송 여부 불명
-        journal.transition(aid, now(), frm="SENDING", to="UNKNOWN",
-                           evidence=[("unknown", f"{type(exc).__name__}: {str(exc)[:200]}")])
+        to, fields, ev = "UNKNOWN", {}, ("unknown", f"{type(exc).__name__}: {str(exc)[:200]}")
     else:
         number = str((res or {}).get("order_number") or "").strip()
         if number:
-            journal.transition(aid, now(), frm="SENDING", to="SUBMITTED", order_number=number,
-                               order_date=plan["us_day"], evidence=[("submitted", {"order_number": number})])
+            to, fields = "SUBMITTED", {"order_number": number, "order_date": plan["us_day"]}
+            ev = ("submitted", {"order_number": number})
         else:
-            journal.transition(aid, now(), frm="SENDING", to="UNKNOWN",
-                               evidence=[("unknown", "접수 응답에 주문번호가 없습니다")])
+            to, fields, ev = "UNKNOWN", {}, ("unknown", "접수 응답에 주문번호가 없습니다")
+    # sent_at = 최종 확인 시각 (전송 허용 시각 검사를 통과한 시각, 대조의 주문 시각 귀속 기준). claimed_at = 선점 시각.
+    journal.transition(aid, now(), frm="SENDING", to=to, evidence=[ev], sent_at=t_final,
+                       claimed_at=attempt["sent_at"], **fields)
     attempt = journal.attempt(aid)
     journal.write_attempt_evidence(aid, {"phase": "execute", "attempt": attempt})
     return attempt
@@ -701,38 +779,18 @@ def _claim(journal: VerifyJournal, settings, plan, approved: Decimal, approval, 
         reason = order_switch_block_reason()
         if reason:
             raise VerifyRefused(reason)
-        mc = market_clock(t, settings)
-        if not mc.before_cutoff:
-            raise VerifyRefused("정규장 마감 cutoff 이 지나 검증 매도를 보내지 않습니다.")
-        problem = send_window_problem(t)
-        if problem:
-            raise VerifyRefused(problem)
-        if mc.session.day.isoformat() != plan["session_day"]:
-            raise VerifyRefused("사전 점검과 다른 정규장 세션입니다.")
         problem = journal.approval_problem_db(db, approval, parsed, t, plan["session_day"])
         if problem:
             raise VerifyRefused(problem)
-        observed = plan.get("observed_at") or {}
-        if not {"holdings", "day_orders"} <= set(observed):
-            raise VerifyRefused("잔고·주문내역 관측 시각 기록이 없습니다 (fail closed).")
-        oldest = min(float(v) for v in observed.values())
-        if not 0 <= t - oldest <= SNAPSHOT_MAX_AGE_SEC:
-            raise VerifyRefused(f"사전 점검 잔고·주문내역의 가장 오래된 관측({oldest:.0f})이 {t - oldest:.0f}초 전입니다 "
-                                f"(한도 {SNAPSHOT_MAX_AGE_SEC}초). 다시 실행하세요.")
-        q = Quote(ticker, plan["exchange"], Decimal(plan["quote_price"]), plan["quote_as_of"], plan["quote_source"])
-        found = validate_detail(q, t, mc, settings, expect=(ticker, plan["exchange"]))
-        if found:
-            raise VerifyRefused(f"{ticker}: 전송 직전 시세가 유효하지 않습니다 ({found[0]}: {found[1]}).")
-        problem = _price_problem(approved, plan, settings)
+        issued_at = _rt(db, ISSUED_PREFIX + parsed["nonce"])["issued_at"]
+        problem = _send_problem(t, settings, plan, approved, issued_at)
         if problem:
             raise VerifyRefused(problem)
-        if int(plan["held"]) < VERIFY_QTY or int(plan["sellable"]) < VERIFY_QTY:
-            raise VerifyRefused(f"{ticker}: 보유·매도가능 1주 미만입니다.")
         n = ATTEMPT_ID
         attempt = {"id": n, "contract": CONTRACT, "account_profile": ACCOUNT, "ticker": ticker,
                    "exchange": plan["exchange"], "qty": VERIFY_QTY, "limit_price": str(approved),
-                   "approval": approval, "state": "SENDING", "order_number": None, "order_date": None,
-                   "created_at": t, "sent_at": t, "updated_at": t, "preflight": plan, "details": {}}
+                   "approval": approval, "approval_issued_at": issued_at, "state": "SENDING", "order_number": None,
+                   "order_date": None, "created_at": t, "sent_at": t, "updated_at": t, "preflight": plan, "details": {}}
         # 전송 권한 영속 선점: 저널과 무관한 고정 위치 파일을 먼저 만든다 (이미 있으면 거부). 이 아래에서 저널 쓰기가
         # 실패해도 파일은 남아 이후 실행을 막는다 (fail closed, 사람 확인).
         _write_send_marker(journal.send_marker, {"contract": CONTRACT, "journal_id": journal.identity["id"],
@@ -774,18 +832,28 @@ def _identity_problem(row, a) -> str | None:
     return None
 
 
-def reconcile(*, broker, journal: VerifyJournal, now, attempt_id=None) -> dict:
-    """증거 수집·상태 대조만 한다 (주문·취소 없음). SUBMITTED 만 판정하며 결과는 VERIFIED·REVIEW·대기(상태 그대로) 중
-    하나다. SENDING·UNKNOWN 은 후보만 기록하고, 확정 상태(REJECTED·NOT_SENT·REVIEW·VERIFIED)는 다시 판정하지 않는다."""
+def _preexisting(a) -> dict:
+    """사전 점검 기존 주문 스냅샷 {(거래일, 정규화 번호): 서명}. 형식이 다르면 fail closed."""
+    out = {}
+    for item in a["preflight"].get("preexisting_orders", []):
+        if not isinstance(item, list) or len(item) != 3:
+            raise VerifyRefused("사전 점검 기존 주문 기록 형식이 올바르지 않습니다 (fail closed).")
+        d, n, sig = item
+        out[(str(d), _num(n) or f"?{n!r}")] = sig
+    return out
+
+
+def reconcile(*, broker, journal: VerifyJournal, now) -> dict:
+    """증거 수집·상태 대조만 한다 (주문·취소·잠금 해제 없음). SUBMITTED 만 판정하며 결과는 MATCHED·REVIEW·대기(상태
+    그대로) 중 하나다. SENDING·UNKNOWN 은 후보만 기록하고, 확정 상태(REJECTED·NOT_SENT·REVIEW·MATCHED)는 다시 판정하지
+    않는다."""
     with journal.tx() as db:
         rows = journal.check_history_db(db)
     if not rows:
         raise VerifyRefused("검증 시도 기록이 없습니다.")
-    a = next((r for r in rows if r["id"] == attempt_id), None) if attempt_id else rows[-1]
-    if a is None:
-        raise VerifyRefused(f"검증 시도 #{attempt_id} 가 없습니다.")
+    a = rows[-1]
     aid, ticker, t = a["id"], a["ticker"], now()
-    pre = {(str(d), _num(n) or f"?{n!r}") for d, n in a["preflight"].get("preexisting_orders", [])}
+    pre = _preexisting(a)
     us_day = _us_day(a["sent_at"])
     report = {"phase": "reconcile", "attempt_id": aid, "checked_at": t, "state_before": a["state"], "us_day": us_day}
 
@@ -811,14 +879,15 @@ def reconcile(*, broker, journal: VerifyJournal, now, attempt_id=None) -> dict:
                               note=f"다른 대조가 상태를 {final['state']} 로 바꿔 이 판정({verdict})을 기록하지 않았습니다.")
         journal.add_evidence(aid, now(), "reconcile", {"verdict": report["verdict"]})
     else:
-        report.update(verdict={"VERIFIED": "verified"}.get(a["state"], "manual_review"),
+        report.update(verdict={"MATCHED": "matched"}.get(a["state"], "manual_review"),
                       note="확정 상태라 다시 판정하지 않습니다. 추가 주문을 보내지 않습니다.")
     report["attempt"] = journal.attempt(aid)
-    if report["verdict"] == "verified" and report["attempt"]["state"] != "VERIFIED":
-        report.update(verdict="concurrent_change", note="저널 확정 상태가 VERIFIED 가 아닙니다.")
+    if report["verdict"] == "matched" and report["attempt"]["state"] != "MATCHED":
+        report.update(verdict="concurrent_change", note="저널 확정 상태가 MATCHED 가 아닙니다.")
     report["lock"] = journal.lock()
-    report["contract_flag"] = ("검증 플래그(AUTO_STOP_US_VERIFIED_CONTRACTS 에 UST20001_SELL)는 이 스크립트가 바꾸지 "
-                               "않습니다. 증거 확인 후 별도 승인으로 운영자가 추가합니다.")
+    report["operator"] = ("이 스크립트는 최종 검증을 확정하지 않고, 종목 잠금을 풀지 않으며, 검증 플래그"
+                          "(AUTO_STOP_US_VERIFIED_CONTRACTS 의 UST20001_SELL)를 바꾸지 않습니다. 운영자가 키움 주문내역·잔고와 "
+                          "이 증거를 확인한 뒤 별도 승인 절차로 처리합니다.")
     journal.write_attempt_evidence(aid, report)
     return report
 
@@ -883,17 +952,24 @@ def _own(read, key, pre, a):
     return primary[0], None, same
 
 
-def _judge(broker, a, pre, report, now):
-    """SUBMITTED 시도 판정 (읽기만). 반환 (목표 상태 | None, verdict, 전이 증거). 목표는 VERIFIED·REVIEW·None(대기)뿐.
+def _preexisting_changed(read, pre) -> list:
+    """사전 점검 때 있던 주문(같은 거래일·정규화 번호)이 스냅샷 서명과 다르거나 종결이 아니면 그 행들. 행 순서 무관.
+    기존 주문이라는 이유로 검사를 건너뛰지 않는다 (2026-12-09 통합 1f0efa7 재리뷰 P1)."""
+    return [r for r in _everything(read) if _order_key(r) in pre
+            and (_pre_sig(r) != pre[_order_key(r)] or OC.classify(r)[0] != OC.CLOSED)]
 
-    불변 조건 (2026-12-08 Codex 재리뷰 89c7744): 조회 실패·불완전·모순 응답은 '주문 없음'이 아니고, 모순은 '종결'이
-    아니다 → REVIEW. 행 순서와 무관하다 (모든 행을 모은 뒤 판단, 한 행이라도 해석 불가면 조회 전체가 실패). 귀속·체결
-    증거가 하나라도 불명확하면 VERIFIED 가 아니다."""
+
+def _judge(broker, a, pre, report, now):
+    """SUBMITTED 시도 판정 (읽기만). 반환 (목표 상태 | None, verdict, 전이 증거). 목표는 MATCHED·REVIEW·None(대기)뿐.
+
+    불변 조건: 조회 실패·불완전·모순 응답(주문·잔고)은 '주문 없음'·'0주'가 아니고, 모순은 '종결'이 아니다 → REVIEW. 행
+    순서와 무관하다 (모든 행을 모은 뒤 판단, 한 행이라도 해석 불가면 조회 전체가 실패). 귀속·체결·잔고 증거가 하나라도
+    불명확하거나 기존 주문이 사전 점검과 달라졌으면 MATCHED 가 아니다. MATCHED 도 잠금을 풀지 않는다."""
     ticker, t = a["ticker"], report["checked_at"]
     us_day = _us_day(a["sent_at"])
 
     def review(why, rows=None):
-        report["note"] = (f"{why} — VERIFIED 로 확정하지 않습니다. 사람이 증권사 주문내역·잔고를 확인하세요 "
+        report["note"] = (f"{why} — 증거가 일치하지 않습니다. 사람이 증권사 주문내역·잔고를 확인하세요 "
                           "(종목 잠금 유지, 추가 주문 없음).")
         return "REVIEW", "review", [("review", {"reason": why, "rows": rows})]
 
@@ -916,6 +992,10 @@ def _judge(broker, a, pre, report, now):
     report["order_rows"] = rows
     if problem:
         return review(problem, rows)
+    changed = _preexisting_changed(first, pre)
+    if changed:
+        return review("사전 점검 때 있던 주문의 상태·수량·방향·종목·계좌가 달라졌습니다 (종결 주문이 다시 미체결 등)",
+                      changed)
     if _us_day(t) != us_day:
         return review(f"대조일({_us_day(t)})이 전송 거래일({us_day})과 달라 그 사이 거래 전체로 잔고 변화를 귀속할 수 "
                       "없습니다", rows)
@@ -950,18 +1030,31 @@ def _judge(broker, a, pre, report, now):
         return review(f"잔고 확인 뒤 재조회 결과가 첫 조회와 다릅니다{': ' + problem2 if problem2 else ''}", [row] + rows2)
     if _ticker_signature(_everything(second), ticker) != _ticker_signature(_everything(first), ticker):
         return review("잔고 확인 전후 같은 종목 주문내역이 다릅니다", [row])
+    changed = _preexisting_changed(second, pre)
+    if changed:
+        return review("잔고 확인 뒤 재조회에서 사전 점검 때 있던 주문이 달라졌습니다", changed)
     t_end = now()
     if _us_day(t_end) != us_day or not set(_history_days(t_end)) <= set(days):
         return review("대조 중 미국 거래일·조회 기간이 바뀌었습니다", [row])
-    return "VERIFIED", "verified", [("verified", {"row": row, "balance": bal["balance"], "history_days": days})]
+    report["note"] = ("증거 일치 (최종 검증 확정 아님). 종목 잠금 유지. 운영자가 키움 주문내역·잔고와 증거를 확인한 뒤 별도 "
+                      "승인 절차로 최종 검증 확정·잠금 해제·검증 플래그 변경을 처리합니다.")
+    return "MATCHED", "matched", [("matched", {"row": row, "balance": bal["balance"], "history_days": days})]
+
+
+def _held(value) -> int:
+    """잔고 보유 수량: 0 이상의 정수만 (bool·소수·음수·해석 불가 값은 예외 → 잔고 확인 불가)."""
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"보유 수량을 해석할 수 없습니다: {value!r}")
+    return value
 
 
 def _balance_check(broker, a) -> dict:
-    """verified: 사전 보유 - 1, pending: 사전 보유 그대로(반영 지연), mismatch: 그 밖, unavailable: 조회 실패."""
+    """verified: 사전 보유 - 1, pending: 사전 보유 그대로(반영 지연), mismatch: 그 밖, unavailable: 조회 실패·불완전.
+    행이 없으면 0주다 — 어댑터가 완전한 조회이고 모든 행의 종목을 식별했을 때만 결과를 돌려준다 (아니면 예외)."""
     before = int(a["preflight"]["held"])
     try:
         row = broker.holdings().get(a["ticker"])
-        after = int(row["qty"]) if row else 0
+        after = _held(row["qty"]) if row else 0
     except Exception as exc:
         return {"verdict": "unavailable", "balance": {"before": before, "error": str(exc)[:200]}}
     bal = {"before": before, "after": after, "expected_after": before - VERIFY_QTY}
@@ -970,8 +1063,8 @@ def _balance_check(broker, a) -> dict:
 
 
 SENT_CLASS = {"SENDING": "전송 여부 불명(선점 후 중단 가능)", "UNKNOWN": "전송 여부 불명", "SUBMITTED": "전송됨(접수)",
-              "REVIEW": "전송됨 또는 불명(사람 확인)", "VERIFIED": "전송됨(검증 완료)", "REJECTED": "전송 거부",
-              "NOT_SENT": "미전송(입력 검증 실패)"}
+              "REVIEW": "전송됨 또는 불명(사람 확인)", "MATCHED": "전송됨(증거 일치, 운영자 확인 대기)",
+              "REJECTED": "전송 거부", "NOT_SENT": "미전송(최종 확인 거부 또는 입력 검증 실패)"}
 
 
 def status(journal: VerifyJournal) -> dict:
