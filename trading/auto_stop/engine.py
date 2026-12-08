@@ -1723,8 +1723,10 @@ class Engine:
     def _external_blockers(self, mode, pos) -> list:
         """신규 매도·재주문 취소를 막는 같은 종목 주문 (Codex 통합 리뷰 LIVE_BLOCKER 2026-12-07).
 
-        내부 주문 귀속은 (거래일, 주문번호)로 찾고 종목·방향(SELL)까지 일치해야 한다. 같은 번호라도 거래일이 다르면 별도
-        주문이다. 귀속 행인데 종목·방향이 다르면 확정할 수 없으므로 막는다.
+        내부 주문 귀속은 (거래일, 정규화 주문번호)로 찾고 종목·방향(SELL)·계좌(account1)까지 일치해야 한다. 같은 번호라도
+        거래일이 다르면 별도 주문이다. 귀속 행인데 종목·방향·계좌가 다르면 확정할 수 없으므로 막는다. 주문번호 표기 차이
+        ('1000' / '000001000')는 같은 주문이다 (2026-12-08 Codex 재리뷰 89c7744 P1). 저널·브로커 번호를 해석할 수 없거나
+        저널의 여러 주문이 같은 정규화 번호면 막는다 (journal_number_unparseable · attribution_unknown · attribution_conflict).
         자기 주문 행도 상태·수량 검사를 거친다 (2026-12-08 Codex 재리뷰 d1908a4 P1): 상태·수량 모순이면 own_contradiction,
         원 주문번호 행이 저널 기록(요청 수량, 확정 상태·체결 수량)과 충돌하면 own_state_conflict 로 막는다
         (_own_order_conflict). 저널이 미확정인 정상 추적·취소 흐름은 막지 않는다. 외부 행은 상태·수량 공통 판정
@@ -1734,22 +1736,40 @@ class Engine:
           - 매도(또는 방향 불명)이고 UNKNOWN, 또는 잔여가 남은 MODIFIED
         상태와 수량이 함께 종결을 보이는 행(FILLED 전량, 잔여 0 CANCELLED·REJECTED·MODIFIED)만 막지 않는다."""
         ticker = str(pos["ticker"]).upper()
-        ours = {}
+        # 주문번호는 저널(접수 응답 원본, 예 '1000')과 주문내역(9자리 정규화, 예 '000001000')의 표기가 다르다
+        # (2026-12-08 Codex 재리뷰 89c7744 P1). 양쪽 모두 OC.canonical_order_number 로 정규화한 값으로만 비교한다.
+        # 저장된 원본 번호는 고치지 않는다. 해석할 수 없거나 정규화 후 겹치면 귀속을 확정할 수 없으므로 막는다.
+        ours, ambiguous, blockers = {}, set(), []
         for o in self.store.orders(mode="LIVE"):
             day = self._order_day(o.get("order_date"))
-            for number, role in ((o.get("order_number"), "order"), (o.get("cancel_order_number"), "cancel")):
-                if number and day:
-                    ours[(day, str(number))] = (o, role)
-        blockers = []
+            for raw, role in ((o.get("order_number"), "order"), (o.get("cancel_order_number"), "cancel")):
+                if not raw or not day:
+                    continue
+                number = OC.canonical_order_number(raw)
+                if number is None:
+                    blockers.append({"order_number": raw, "ticker": o["ticker"], "order_id": o["id"],
+                                     "block": "journal_number_unparseable"})
+                    continue
+                key = (day, number)
+                if key in ours and ours[key] != (o, role):
+                    ambiguous.add(key)
+                ours[key] = (o, role)
         for r in self._broker(mode).day_orders(pos["ticker"]):
-            key = (self._order_day(r.get("order_date")), str(r.get("order_number") or ""))
+            number = OC.canonical_order_number(r.get("order_number"))
+            if number is None:
+                blockers.append({**r, "block": "attribution_unknown", "why": "주문번호를 해석할 수 없습니다"})
+                continue
+            key = (self._order_day(r.get("order_date")), number)
             side = str(r.get("side") or "").upper()
             kind, why = OC.classify(r)
+            if key in ambiguous:
+                blockers.append({**r, "block": "attribution_conflict", "why": "저널의 여러 주문이 같은 번호입니다"})
+                continue
             if key in ours:
                 # 자기 주문으로 귀속돼도 상태·수량 검사를 건너뛰지 않는다 (2026-12-08 Codex 재리뷰 d1908a4 P1).
                 mine, role = ours[key]
                 if str(r.get("ticker") or "").upper() != ticker or str(mine["ticker"]).upper() != ticker \
-                        or side != "SELL":
+                        or side != "SELL" or r.get("account") not in (None, "account1"):
                     blockers.append({**r, "block": "attribution_conflict"})
                 elif kind == OC.CONTRADICTION:
                     blockers.append({**r, "block": "own_contradiction", "why": why})
