@@ -10,7 +10,6 @@ ShadowBroker: 시세·잔고는 실계좌에서 읽고, 매도·취소는 가상
 """
 from __future__ import annotations
 
-import inspect
 import json
 import time
 import uuid
@@ -126,13 +125,6 @@ def _parse_orderbook(raw, ticker, exchange) -> Quote:
         raise QuoteUnavailable(f"{ticker}: {exc}", info={"category": "orderbook_field", "field": "orderbook",
                                                          **seen}) from exc
     return Quote(ticker, exchange, price, as_of, "KIWOOM_USA20101", bid)
-
-
-def _history(evidence, day, sink):
-    """evidence.history(day) — sink 를 지원하는 조회기면 페이지 단위 행을 sink 로도 받는다."""
-    if sink is not None and "sink" in inspect.signature(evidence.history).parameters:
-        return evidence.history(day, sink=sink)
-    return evidence.history(day)
 
 
 class LiveStopSellBroker:
@@ -416,33 +408,20 @@ class LiveStopSellBroker:
             out[ticker] = {"qty": held, "sellable": sellable, "avg_cost": avg}
         return out
 
-    def day_orders(self, ticker, sink=None) -> list:
-        """당일·전일 주문내역의 같은 종목 행. sink(list)를 주면 날짜별 성공 결과를 받는 즉시 덧붙인다 — 뒤 날짜 조회가
-        실패해도 호출자가 이미 받은 행을 볼 수 있다 (UST20001 검증 대조, 2026-12-08 Codex 코드 리뷰). 반환값은 기존과 같다."""
-        return self._auth_read("orders", lambda: self._day_orders_once(ticker, sink), f"orders:{ticker}")
+    def day_orders(self, ticker) -> list:
+        return self._auth_read("orders", lambda: self._day_orders_once(ticker), f"orders:{ticker}")
 
-    def _day_orders_once(self, ticker, sink=None) -> list:
+    def _day_orders_once(self, ticker) -> list:
         now = datetime.fromtimestamp(self.clock(), KST)
         rows = []
         for offset in (0, 1):
             day = (now - timedelta(days=offset)).strftime("%Y%m%d")
-            page = []
-            try:
-                got = [r for r in _history(self.evidence, day, page if sink is not None else None)
-                       if r["ticker"] == ticker]
-            except Exception:
-                if sink is not None:                       # 실패 전에 받은 페이지 행은 호출자에게 남긴다
-                    sink.extend(r for r in page if r.get("ticker") == ticker)
-                raise
-            if sink is not None:
-                sink.extend(got)
-            rows += got
+            rows += [r for r in self.evidence.history(day) if r["ticker"] == ticker]
         return rows
 
-    def order_history(self, day, sink=None) -> list:
-        """주문내역(ust21150) 하루치 전체 (읽기 전용). day=YYYYMMDD 는 ord_dt (미국 거래일).
-        sink(list)를 주면 페이지마다 받은 행을 즉시 덧붙인다 (중간 실패 시에도 남음)."""
-        return self._auth_read("orders", lambda: _history(self.evidence, day, sink), f"orders:{day}")
+    def order_history(self, day) -> list:
+        """주문내역(ust21150) 하루치 전체 (읽기 전용). day=YYYYMMDD 는 ord_dt (미국 거래일). 불완전 조회는 예외."""
+        return self._auth_read("orders", lambda: self.evidence.history(day), f"orders:{day}")
 
     def sell(self, ticker, exchange, qty, price: Decimal):
         if self.orders is None:
