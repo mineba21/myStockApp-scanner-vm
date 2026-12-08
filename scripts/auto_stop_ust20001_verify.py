@@ -18,11 +18,14 @@
        전송 허용 시각: KST 날짜 = 미국 거래일인 구간(정규장 시작 ~ KST 자정 2분 전)만. 그 밖에는 거부한다.
   2) 사용자가 종목·수량(1)·가격·계좌를 확인하고 승인 문자열을 그대로 돌려준다.
   3) python -m scripts.auto_stop_ust20001_verify execute --ticker XYZ --price P --confirm "<승인 문자열>"
-       사전 점검을 다시 하고, 운영 저널 선점 트랜잭션에서 모든 안전 조건을 재확인한 뒤 ust20001 을 정확히 한 번 보낸다.
-       재시도·재실행하지 않는다. 이후 execute 는 항상 거부된다.
+       사전 점검을 다시 하고, 운영 저널 선점 트랜잭션에서 모든 안전 조건을 재확인해 전송 권한을 선점한다. 선점 뒤 브로커
+       호출 직전에 긴급 중지·권한·시각·승인·관측·시세 조건을 다시 확인하고, 통과할 때만 ust20001 을 정확히 한 번 보낸다
+       (거부되면 NOT_SENT, 전송 0회). 재시도·재실행하지 않는다. 이후 execute 는 항상 거부된다.
   4) python -m scripts.auto_stop_ust20001_verify reconcile
-       주문내역·잔고로 접수·체결·잔고 변화를 대조하고 증거 JSON 을 저장한다 (주문·취소 없음). 결과는 VERIFIED(잠금
-       해제), 대기(미반영·미체결·잔고 미반영: 상태 그대로, 다시 대조), REVIEW(그 밖 전부: 사람 확인, 잠금 유지) 중 하나.
+       주문내역·잔고로 접수·체결·잔고 변화를 대조하고 증거 JSON 을 저장한다 (주문·취소 없음). 결과는 MATCHED(증거
+       일치 — 최종 검증 확정 아님), 대기(미반영·미체결·잔고 미반영: 상태 그대로, 다시 대조), REVIEW(그 밖 전부) 중 하나.
+       어느 결과든 종목 잠금은 유지된다. 운영자가 키움 주문내역·잔고와 증거를 확인한 뒤 별도 승인 절차로 최종 검증
+       확정·잠금 해제·검증 플래그 변경을 처리한다.
   5) python -m scripts.auto_stop_ust20001_verify status
 
 검증 플래그(AUTO_STOP_US_VERIFIED_CONTRACTS)는 이 스크립트가 바꾸지 않는다.
@@ -107,7 +110,7 @@ def main(argv=None):
             attempt = V.execute(broker=_broker(True), journal=journal, settings=settings,
                                 ticker=args.ticker, price=args.price, approval=args.confirm, now=time.time)
             _print(attempt)
-            print(f"\n결과: {attempt['state']}. 일회성 도구라 다시 보내지 않습니다. reconcile 로 접수·체결·잔고를 대조하세요.")
+            print(f"\n결과: {attempt['state']}. 일회성 도구라 다시 보내지 않습니다 (NOT_SENT 포함). reconcile 로 증거를 모으세요.")
         elif args.cmd == "reconcile":
             _print(V.reconcile(broker=_broker(False), journal=journal, now=time.time))
     except V.VerifyRefused as exc:
