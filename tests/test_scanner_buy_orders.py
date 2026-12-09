@@ -535,6 +535,8 @@ def api_env(tmp_path, monkeypatch):
     monkeypatch.setenv("KIWOOM_TRADING_ENABLED", "true")
     monkeypatch.setenv("ACCOUNT1_ORDER_ENABLED", "false")
     monkeypatch.setenv("ACCOUNT4_ORDER_ENABLED", "false")
+    # Scanner 미국 수동 매수 전용 스위치 (2026-12-06 분리). 기존 테스트는 계좌·공통 스위치 동작을 그대로 검증한다.
+    monkeypatch.setenv("SCANNER_US_BUY_ENABLED", "true")
     monkeypatch.setattr(api, "_broker", lambda market: brokers[market])
     return brokers
 
