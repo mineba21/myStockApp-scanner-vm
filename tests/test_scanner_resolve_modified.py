@@ -169,6 +169,16 @@ OTHER_TICKER_SELL = dict(side="매도", ticker="ZZZZ")
                                            price="190.0000")]}, "모순"),               # 무효주문 with a fill
     ({DAY: [original(), replacement(), raw("0000904", side="매도", modified=5, time_="23:55:00",
                                            price="190.0000")]}, "모순"),               # another modified row
+    ({DAY: [original(), replacement(), raw("0000905", side="매도", cancelled=1, time_="23:56:00",
+                                           status="체결완료", price="190.0000")]}, "모순"),  # 체결완료 but 0 filled
+    ({DAY: [original(), replacement(), raw("0000906", side="매도", filled=4, cancelled=1, time_="23:57:00",
+                                           cntr_time="23:57:01", status="체결완료", price="190.0000")]}, "모순"),
+    ({DAY: [original(), replacement(), raw("0000907", side="매도", cancelled=2, time_="23:58:00",
+                                           status="취소완료", price="190.0000")]}, "모순"),  # partial cancel
+    ({DAY: [original(), replacement(), raw("0000908", side="매도", cancelled=5, time_="23:58:30",
+                                           status="취소완료", price="190.0000")]}, None),   # clean full cancel
+    ({DAY: [original(), replacement(), raw("0000909", side="매도", time_="23:59:00",
+                                           price="190.0000")]}, None),                    # clean reject
     ({DAY: [original(), replacement(fill_price="0.0000")]}, "가격"),
     ({DAY: [original(), replacement(time_="22:00:00")]}, "정확히 1건"),                 # earlier order
     ({DAY: [original(), replacement(), raw("0000901", qty=1, remaining=1, time_="23:10:00", status="접수",
