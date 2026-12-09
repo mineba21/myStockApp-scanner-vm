@@ -131,9 +131,8 @@ def _strict_row(raw) -> None:
 
 
 def fingerprint(order_id, day, same_ticker_raw) -> str:
-    """승인 대상 증거의 지문: 저널 id, 거래일, 같은 종목 원본 행 전체(계좌번호 제외)."""
-    rows = sorted(({k: v for k, v in raw.items() if k != "acnt_no"} for raw in same_ticker_raw),
-                  key=lambda r: r["ord_no"])
+    """승인 대상 증거의 지문: 저널 id, 거래일, 같은 종목 원본 행 전체. 계좌번호는 출력하지 않지만 지문에는 포함한다."""
+    rows = sorted((dict(raw) for raw in same_ticker_raw), key=lambda r: r["ord_no"])
     payload = json.dumps({"id": order_id, "day": day, "rows": rows}, ensure_ascii=False, sort_keys=True)
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:20]
 
@@ -171,6 +170,9 @@ def _day_rows(evidence, day):
     rows = []
     for raw in raw_rows:
         _strict_row(raw)
+        # 행이 거래일을 명시하면 조회일과 같아야 한다.
+        if "ord_dt" in raw and raw["ord_dt"] != day:
+            raise ResolveRefused("주문 행의 거래일이 조회일과 다릅니다.")
         n = ExecutionEvidence.normalize(raw, day)
         rows.append((raw, {**n, "at": _absolute_time(day, raw.get("ord_time"))}))
     numbers = [n["order_number"] for _, n in rows]
@@ -190,7 +192,7 @@ def verify(row: dict, evidence, replacement_suffix: str, replacement_fill_price=
     details = _details(row)
     if (row["currency"] != "USD" or not isinstance(row["sent_at"], (int, float)) or not isinstance(row["price"], str)
             or not _PRICE_RE.fullmatch(row["price"]) or Decimal(row["price"]) <= 0
-            or row["broker_state"] not in (None, "OPEN")
+            or row["broker_state"] not in (None, "OPEN", "MODIFIED")
             or details.get("filled_quantity") not in (None, 0)):
         raise ResolveRefused("저널 행의 통화·전송 시각·가격·기존 체결 증거가 정리 조건과 다릅니다.")
     original_number = order_number(row["order_number"])
@@ -210,7 +212,7 @@ def verify(row: dict, evidence, replacement_suffix: str, replacement_fill_price=
     # 원주문 신원: 이 응답 안에서 종목·방향·수량·지정가·시각·채널·원본 상태를 모두 대조한다.
     if not (o["ticker"] == row["ticker"] and o["side"] == "BUY" and o["quantity"] == qty
             and amount(o["price"]) == amount(row["price"]) and sent_at - 1 <= o["at"] <= sent_at + 120
-            and o_raw.get("comm_ord_tp_nm") == ORIGINAL_CHANNEL):
+            and o_raw.get("comm_ord_tp_nm") == ORIGINAL_CHANNEL and o_raw.get("inpt_chnl_tp") == ORIGINAL_CHANNEL):
         raise ResolveRefused("원주문의 종목·방향·수량·지정가·시각·채널이 저널과 다릅니다.")
     if not (o_raw.get("ord_stat_nm") == "무효주문" and o["state"] == "MODIFIED"
             and quantity(o_raw.get("ord_qty")) == qty and quantity(o_raw.get("mdfy_qty")) == qty
@@ -222,9 +224,12 @@ def verify(row: dict, evidence, replacement_suffix: str, replacement_fill_price=
     if not all(_fill_evidence_consistent(raw) for raw in same_ticker_raw):
         raise ResolveRefused("같은 종목 주문의 체결 수량과 체결가·체결 시각이 서로 맞지 않습니다.")
     same_ticker = [(raw, n) for raw, n in rows if n["ticker"] == row["ticker"]]
+    accounts = {raw.get("acnt_no") for raw, _ in same_ticker}
+    if len(accounts) != 1:
+        raise ResolveRefused("같은 종목 주문의 계좌 식별값이 서로 다릅니다.")
     for raw, n in same_ticker:
-        if raw["frgn_trde_tp"] != "지정가":
-            raise ResolveRefused("같은 종목에 지정가가 아닌 주문이 있습니다.")
+        if raw["frgn_trde_tp"] != "지정가" or Decimal(raw["ord_uv"]) <= 0:
+            raise ResolveRefused("같은 종목에 지정가가 아니거나 지정가가 0인 주문이 있습니다.")
         if n["filled_quantity"]:
             filled = _absolute_time(day, raw["cntr_time"])
             price, limit = Decimal(raw["cntr_uv"]), Decimal(raw["ord_uv"])
@@ -254,7 +259,7 @@ def verify(row: dict, evidence, replacement_suffix: str, replacement_fill_price=
     if r["order_number"][-3:] != suffix:
         raise ResolveRefused("지정한 정정 주문번호 끝자리가 키움 주문내역과 다릅니다.")
     if not (r["quantity"] == qty and r["at"] - o["at"] <= MAX_REPLACEMENT_GAP_SECONDS
-            and r_raw.get("comm_ord_tp_nm") == REPLACEMENT_CHANNEL):
+            and r_raw.get("comm_ord_tp_nm") == REPLACEMENT_CHANNEL and r_raw.get("inpt_chnl_tp") == REPLACEMENT_CHANNEL):
         raise ResolveRefused("정정 주문의 수량·접수 시각·채널이 정정 조건과 다릅니다.")
     fill_price = _price(r_raw.get("cntr_uv"))
     if not (r_raw.get("ord_stat_nm") == "체결완료" and r["state"] == "FILLED" and r["filled_quantity"] == qty
@@ -392,6 +397,7 @@ def main(argv=None) -> int:
     if not path or not Path(path).is_file():
         print("SCANNER_ORDER_JOURNAL_PATH 저널 파일이 없습니다.", file=sys.stderr)
         return 2
+    committed = False
     try:
         row = read_row(path, args.order_id)
         evidence = _evidence_client()
@@ -403,6 +409,7 @@ def main(argv=None) -> int:
             out = apply(path, evidence, args.order_id, args.replacement_suffix, args.replacement_fill_price,
                         args.confirm_ticker, args.note, Path(args.record_dir),
                         expected_fingerprint=args.evidence_fingerprint)
+            committed = True
             print(json.dumps({"result": "RESOLVED", "before": _summary(out["before"]),
                               "after": _summary(out["after"]), "evidence": out["evidence"],
                               "records": out["records"]}, ensure_ascii=False, indent=2))
@@ -410,7 +417,12 @@ def main(argv=None) -> int:
         print(json.dumps({"result": "RESOLVED_RECORD_INCOMPLETE", "reason": str(exc), "journal_changed": True},
                          ensure_ascii=False), file=sys.stderr)
         return 3
-    except Exception as exc:  # 커밋 전 단계의 모든 실패(조회·DB 잠금·파일 생성 포함): 저널은 바뀌지 않았다.
+    except Exception as exc:
+        if committed:  # 커밋 뒤 출력 실패: 변경 없음으로 보고하지 않는다.
+            print(json.dumps({"result": "RESOLVED_RECORD_INCOMPLETE", "reason": f"{type(exc).__name__}: {exc}",
+                              "journal_changed": True}, ensure_ascii=False), file=sys.stderr)
+            return 3
+        # 커밋 전 단계의 모든 실패(조회·DB 잠금·파일 생성 포함): 저널은 바뀌지 않았다.
         print(json.dumps({"result": "REFUSED", "reason": f"{type(exc).__name__}: {exc}", "journal_changed": False},
                          ensure_ascii=False), file=sys.stderr)
         return 1
