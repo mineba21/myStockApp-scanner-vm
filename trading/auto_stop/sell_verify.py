@@ -959,12 +959,27 @@ def _preexisting_changed(read, pre) -> list:
             and (_pre_sig(r) != pre[_order_key(r)] or OC.classify(r)[0] != OC.CLOSED)]
 
 
+def _preexisting_missing(read, pre) -> list:
+    """사전 점검 때 있던 주문 중 이번에 거래일 전체를 다시 조회한 날짜의 주문이 그 날짜 내역에 같은 거래일·번호·서명으로
+    보이지 않으면 그 [거래일, 번호, 사유]. 반환된 행만 비교하면 사라진 기존 주문을 놓친다 (2026-12-09 통합 11015cd 재리뷰
+    P2). 거래일을 확인할 수 없는 기존 주문도 귀속 불명으로 돌려준다. 누락 원인·상태를 추정하지 않는다. 다시 조회하지 않은
+    날짜(예: 전일 KST day_orders 에서만 본 주문)는 요구하지 않는다."""
+    out = []
+    for (d, n), sig in sorted(pre.items()):
+        if len(d) != 8:
+            out.append([d, n, "거래일을 확인할 수 없음"])
+        elif d in read["history"] and not any(_order_key(r) == (d, n) and _pre_sig(r) == sig
+                                              for r in read["history"][d]):
+            out.append([d, n, "다시 조회한 거래일 내역에 없음"])
+    return out
+
+
 def _judge(broker, a, pre, report, now):
     """SUBMITTED 시도 판정 (읽기만). 반환 (목표 상태 | None, verdict, 전이 증거). 목표는 MATCHED·REVIEW·None(대기)뿐.
 
     불변 조건: 조회 실패·불완전·모순 응답(주문·잔고)은 '주문 없음'·'0주'가 아니고, 모순은 '종결'이 아니다 → REVIEW. 행
     순서와 무관하다 (모든 행을 모은 뒤 판단, 한 행이라도 해석 불가면 조회 전체가 실패). 귀속·체결·잔고 증거가 하나라도
-    불명확하거나 기존 주문이 사전 점검과 달라졌으면 MATCHED 가 아니다. MATCHED 도 잠금을 풀지 않는다."""
+    불명확하거나 기존 주문이 사전 점검과 달라졌거나 다시 조회한 거래일 내역에서 사라졌으면 MATCHED 가 아니다. MATCHED 도 잠금을 풀지 않는다."""
     ticker, t = a["ticker"], report["checked_at"]
     us_day = _us_day(a["sent_at"])
 
@@ -996,6 +1011,9 @@ def _judge(broker, a, pre, report, now):
     if changed:
         return review("사전 점검 때 있던 주문의 상태·수량·방향·종목·계좌가 달라졌습니다 (종결 주문이 다시 미체결 등)",
                       changed)
+    missing = _preexisting_missing(first, pre)
+    if missing:
+        return review("사전 점검 때 있던 주문이 다시 조회한 거래일 내역에 없거나 거래일을 확인할 수 없습니다", missing)
     if _us_day(t) != us_day:
         return review(f"대조일({_us_day(t)})이 전송 거래일({us_day})과 달라 그 사이 거래 전체로 잔고 변화를 귀속할 수 "
                       "없습니다", rows)
@@ -1033,6 +1051,9 @@ def _judge(broker, a, pre, report, now):
     changed = _preexisting_changed(second, pre)
     if changed:
         return review("잔고 확인 뒤 재조회에서 사전 점검 때 있던 주문이 달라졌습니다", changed)
+    missing = _preexisting_missing(second, pre)
+    if missing:
+        return review("잔고 확인 뒤 재조회에서 사전 점검 때 있던 주문이 보이지 않습니다", missing)
     t_end = now()
     if _us_day(t_end) != us_day or not set(_history_days(t_end)) <= set(days):
         return review("대조 중 미국 거래일·조회 기간이 바뀌었습니다", [row])
