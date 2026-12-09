@@ -17,7 +17,7 @@
 
 | 순서 | PR | 내용 | 검토 기준 head |
 |---|---|---|---|
-| 0 | #25 | CINF·ELV 정정 체결 정리용 일회성 도구 (`scripts/scanner_resolve_modified.py`, 실행은 A-6, 승인된 두 행만 허용) | `f2c42f7` (독립 재검증 PASS 후 확정) |
+| 0 | #25 | CINF·ELV 정정 체결 정리용 일회성 도구 (`scripts/scanner_resolve_modified.py`, 실행은 A-6, 승인된 두 행만 허용) | `c68852e` (독립 재검증 PASS 후 확정) |
 | 1 | #17 | Scanner 매수 ↔ 자동손절 교차 선점(`buy_guard`) | `db07bab` |
 | 2 | #18 | 이 runbook (문서만) | 독립 검증 PASS 때의 head (G4 승인 기록에 SHA를 남긴다) |
 | 3 | #19 | cutoff 이후 트리거 재확인 + 손절가 불일치 방어 | `c661e61` |
