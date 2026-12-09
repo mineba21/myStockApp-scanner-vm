@@ -96,6 +96,7 @@ def read_row(path, order_id) -> dict:
     return dict(row)
 
 
+_ABSENT = object()
 QTY_FIELDS = ("ord_qty", "cntr_qty", "ord_remnq", "cncl_qty", "mdfy_qty")
 _QTY_RE = re.compile(r"[0-9]{1,15}")
 _PRICE_RE = re.compile(r"[0-9]{1,9}(\.[0-9]{1,6})?")
@@ -224,8 +225,11 @@ def verify(row: dict, evidence, replacement_suffix: str, replacement_fill_price=
     if not all(_fill_evidence_consistent(raw) for raw in same_ticker_raw):
         raise ResolveRefused("같은 종목 주문의 체결 수량과 체결가·체결 시각이 서로 맞지 않습니다.")
     same_ticker = [(raw, n) for raw, n in rows if n["ticker"] == row["ticker"]]
-    accounts = {raw.get("acnt_no") for raw, _ in same_ticker}
-    if len(accounts) != 1:
+    # 운영 ust21150 응답에는 계좌 필드가 없다(계좌는 account1 토큰·요청으로 정해진다). 어느 행에든 계좌 필드가
+    # 있으면 모든 행에 비어 있지 않은 같은 문자열이어야 한다.
+    accounts = {raw.get("acnt_no", _ABSENT) for raw, _ in same_ticker}
+    if accounts != {_ABSENT} and (len(accounts) != 1
+                                  or any(not isinstance(a, str) or not a.strip() for a in accounts)):
         raise ResolveRefused("같은 종목 주문의 계좌 식별값이 서로 다릅니다.")
     for raw, n in same_ticker:
         if raw["frgn_trde_tp"] != "지정가" or Decimal(raw["ord_uv"]) <= 0:
@@ -304,6 +308,12 @@ def _write_new(path: Path, payload) -> None:
         json.dump(payload, f, ensure_ascii=False, indent=2)
         f.flush()
         os.fsync(f.fileno())
+    # 새 파일 이름이 디렉터리에 기록됐는지도 디스크에 반영한다.
+    dir_fd = os.open(path.parent, os.O_RDONLY)
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
 
 
 def apply(path, evidence, order_id: str, replacement_suffix: str, replacement_fill_price, confirm_ticker: str,
@@ -413,6 +423,7 @@ def main(argv=None) -> int:
             print(json.dumps({"result": "RESOLVED", "before": _summary(out["before"]),
                               "after": _summary(out["after"]), "evidence": out["evidence"],
                               "records": out["records"]}, ensure_ascii=False, indent=2))
+            sys.stdout.flush()
     except RecordIncomplete as exc:
         print(json.dumps({"result": "RESOLVED_RECORD_INCOMPLETE", "reason": str(exc), "journal_changed": True},
                          ensure_ascii=False), file=sys.stderr)
