@@ -539,3 +539,45 @@ def test_cli_output_failure_after_commit_reports_changed(path, tmp_path, monkeyp
     assert code == 3
     assert json.loads(capsys.readouterr().err)["journal_changed"] is True
     assert read_row(path, CINF_ID)["state"] == "RESOLVED_MANUAL"
+
+
+def test_rows_without_account_field_like_production_are_accepted(path, tmp_path):
+    # The production ust21150 rows carry no acnt_no field; the account comes from the account1 token.
+    o, r = original(), replacement()
+    o.pop("acnt_no")
+    r.pop("acnt_no")
+    run(path, {DAY: [o, r]}, tmp_path)
+    assert read_row(path, CINF_ID)["state"] == "RESOLVED_MANUAL"
+
+
+@pytest.mark.parametrize("values", [("", ""), ("  ", "  "), (False, 0), (None, "SECRET"), ("SECRET", "OTHER")])
+def test_missing_or_invalid_account_ids_are_refused(path, tmp_path, values):
+    o, r = original(), replacement()
+    for row, value in zip((o, r), values):
+        if value is None:
+            row.pop("acnt_no")
+        else:
+            row["acnt_no"] = value
+    with pytest.raises(ResolveRefused, match="계좌"):
+        run(path, {DAY: [o, r]}, tmp_path)
+    assert read_row(path, CINF_ID)["state"] == "SUBMITTED"
+
+
+def test_flush_failure_after_commit_reports_changed(path, tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("SCANNER_ORDER_JOURNAL_PATH", str(path))
+    monkeypatch.setattr(tool, "_evidence_client", lambda: FakeEvidence(ok_days()))
+    fp = verify(read_row(path, CINF_ID), FakeEvidence(ok_days()), "715")["fingerprint"]
+
+    class BrokenStdout:
+        def write(self, text):
+            return len(text)
+
+        def flush(self):
+            raise BrokenPipeError("pipe closed")
+
+    monkeypatch.setattr(tool.sys, "stdout", BrokenStdout())
+    code = tool.main(["apply", "--order-id", CINF_ID, "--replacement-suffix", "715", "--replacement-fill-price",
+                      "183.45", "--evidence-fingerprint", fp, "--confirm-ticker", "CINF", "--note", "n",
+                      "--record-dir", str(tmp_path / "rec")])
+    assert code == 3
+    assert json.loads(capsys.readouterr().err)["journal_changed"] is True
