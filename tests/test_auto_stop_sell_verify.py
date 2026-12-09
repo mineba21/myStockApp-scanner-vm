@@ -1955,3 +1955,168 @@ def test_r5_every_outcome_keeps_lock_and_blocks_new_approval(env, monkeypatch, o
     with pytest.raises(V.VerifyRefused, match="이미 선점"):
         env.execute()
     assert len(env.broker.sells) == sent <= 1 and env.lock() is not None
+
+
+# ── 2026-12-09 통합 11015cd 재리뷰: P1 불완전 잔고 응답(206·알 수 없는 cont-yn), P2 기존 주문 누락 ──
+
+def _raw_holdings(pages):
+    """실제 조회 클라이언트(get_overseas_account_balance)·자동손절 어댑터 경유 잔고. pages = [(data, status, headers)]."""
+    from tests.test_kiwoom_readonly import _Response, _Session
+    from trading.kiwoom_readonly import KiwoomConfig, KiwoomReadOnlyClient
+    adapter = LiveStopSellBroker.__new__(LiveStopSellBroker)
+    adapter.token = "mock"
+    adapter.client = KiwoomReadOnlyClient(KiwoomConfig("mock", "mock"), _Session(
+        [_Response(d, status_code=s, headers=h) for d, s, h in pages]))
+    return adapter.holdings
+
+
+GOOD_ROW = {"stk_cd": "T", "poss_qty": "3", "sell_alowq": "3"}
+INCOMPLETE_BALANCE = [
+    pytest.param([({"return_code": 0, "result_list": [GOOD_ROW]}, 206, {})], id="http206"),
+    pytest.param([({"return_code": 0, "result_list": [GOOD_ROW]}, 200, {"cont-yn": "?"})], id="cont-yn-unknown"),
+    pytest.param([({"return_code": 0, "result_list": [GOOD_ROW]}, 200, {"cont-yn": "y"})], id="cont-yn-lowercase"),
+    pytest.param([({"result_list": [GOOD_ROW]}, 200, {})], id="no-success-code"),
+    pytest.param([({"return_code": 0, "result_list": [GOOD_ROW]}, 200, {"cont-yn": "Y", "next-key": "k"}),
+                  ({"return_code": 0, "result_list": []}, 206, {})], id="page2-http206"),
+    pytest.param([({"return_code": 0, "result_list": [GOOD_ROW]}, 200, {"cont-yn": "Y", "next-key": "k"}),
+                  ({"return_code": 0, "result_list": []}, 200, {"cont-yn": "Y", "next-key": "k"})], id="repeated-next-key"),
+]
+
+
+@pytest.mark.parametrize("pages", INCOMPLETE_BALANCE)
+def test_r6_incomplete_balance_before_send_sends_nothing(env, pages):
+    """Codex 반례: 정상 사전 승인 뒤 execute 재점검의 잔고가 불완전(206·cont-yn='?' 등) → 수정 전 1주 전송.
+    수정 후: 선점 전 거부, 전송 0회, 시도·잠금 없음, 거부 사유에 잔고 조회 실패."""
+    plan, approval = env.approve()
+    env.broker.holdings = _raw_holdings(pages)
+    with pytest.raises(V.VerifyRefused, match="잔고 조회 실패"):
+        env.execute(price=plan["limit_price"], approval=approval)
+    no_send(env, 0)
+    assert env.journal.attempts() == [] and env.lock() is None and not env.marker.exists()   # 선점 전 거부
+
+
+@pytest.mark.parametrize("status,headers", [(206, {}), (200, {"cont-yn": "?"}), (200, {"cont-yn": "Y"})])
+def test_r6_incomplete_empty_balance_after_fill_is_review_not_zero(env, status, headers):
+    """Codex 반례: 마지막 1주 체결 뒤 불완전한 빈 잔고 → 수정 전 after=0·MATCHED. 수정 후 REVIEW·잠금 유지·추가 전송 0회."""
+    env.broker.holding["T"].update(qty=1, sellable=1)
+    a = env.execute()
+    env.broker.fill(a["order_number"], 1)
+    env.broker.holdings = _raw_holdings([({"return_code": 0, "result_list": []}, status, headers)])
+    r = env.reconcile()
+    assert r["balance_verdict"] == "unavailable" and "after" not in r["balance"]
+    assert (r["verdict"], r["attempt"]["state"], env.lock()["state"]) == ("review", "REVIEW", "REVIEW")
+    no_send(env, 1)
+    with pytest.raises(V.VerifyRefused, match="이미 선점"):
+        env.execute()
+    no_send(env, 1)
+
+
+@pytest.mark.parametrize("headers", [{}, {"cont-yn": "N"}, {"cont-yn": ""}])
+def test_r6_complete_empty_balance_through_real_client_matches(env, headers):
+    """대조군: HTTP 200·성공 코드·연속조회 종료의 빈 잔고는 0주 (MATCHED, 잠금 유지)."""
+    env.broker.holding["T"].update(qty=1, sellable=1)
+    a = env.execute()
+    env.broker.fill(a["order_number"], 1)
+    env.broker.holdings = _raw_holdings([({"return_code": 0, "result_list": []}, 200, headers)])
+    r = env.reconcile()
+    assert r["balance"] == {"before": 1, "after": 0, "expected_after": 0}
+    assert (r["verdict"], env.lock()["state"]) == ("matched", "MATCHED")
+    no_send(env, 1)
+
+
+def test_r6_complete_multi_page_balance_through_real_client_is_used(env):
+    """대조군: 연속조회 Y(next-key) → N 두 페이지가 모두 정상이면 완전한 잔고로 사전 점검·전송한다."""
+    holdings = _raw_holdings([
+        ({"return_code": 0, "result_list": [{"stk_cd": "AAA", "poss_qty": "1", "sell_alowq": "1"}]}, 200,
+         {"cont-yn": "Y", "next-key": "k1"}),
+        ({"return_code": 0, "result_list": [GOOD_ROW]}, 200, {"cont-yn": "N"}),
+    ])
+    env.broker.holdings = holdings
+    plan = env.preflight()
+    assert (plan["held"], plan["sellable"]) == (3, 3)
+
+
+def test_r6_preexisting_order_missing_from_both_reads_is_review(env):
+    """Codex 반례: 사전 점검 당일 취소 완료 매수 555가 대조의 두 조회에서 모두 사라짐 → 수정 전 MATCHED."""
+    day = "20261123"
+    old = env.broker.add_history(day, order_number="555", side="BUY", state="CANCELLED", remaining_quantity=0)
+    a = env.execute()
+    env.broker.fill(a["order_number"], 1)
+    env.broker.history[day].remove(old)
+    r = env.reconcile()
+    assert (r["verdict"], r["attempt"]["state"], env.lock()["state"]) == ("review", "REVIEW", "REVIEW")
+    assert "다시 조회한 거래일 내역에 없" in r["note"]
+    no_send(env, 1)
+    with pytest.raises(V.VerifyRefused, match="이미 선점"):
+        env.execute()
+    no_send(env, 1)
+
+
+def test_r6_preexisting_order_missing_only_on_reread_is_review(env):
+    day = "20261123"
+    old = env.broker.add_history(day, order_number="555", side="BUY", state="CANCELLED", remaining_quantity=0)
+    a = env.execute()
+    env.broker.fill(a["order_number"], 1)
+    orig = env.broker.holdings
+
+    def holdings():                                    # 잔고 확인과 재조회 사이에 기존 주문이 사라짐
+        if old in env.broker.history[day]:
+            env.broker.history[day].remove(old)
+        return orig()
+
+    env.broker.holdings = holdings
+    r = env.reconcile()
+    assert (r["verdict"], r["attempt"]["state"], env.lock()["state"]) == ("review", "REVIEW", "REVIEW")
+    assert "보이지 않습니다" in r["note"] or "같은 종목 주문내역이 다릅니다" in r["note"]   # 어느 검사든 REVIEW
+    no_send(env, 1)
+
+
+def test_r6_preexisting_order_missing_only_on_first_read_is_review(env):
+    day = "20261123"
+    old = env.broker.add_history(day, order_number="555", side="BUY", state="CANCELLED", remaining_quantity=0)
+    a = env.execute()
+    env.broker.fill(a["order_number"], 1)
+    env.broker.history[day].remove(old)
+    orig = env.broker.holdings
+
+    def holdings():                                    # 첫 조회에서만 빠지고 재조회에는 다시 보임
+        env.broker.history[day].append(old)
+        return orig()
+
+    env.broker.holdings = holdings
+    r = env.reconcile()
+    assert (r["verdict"], r["attempt"]["state"], env.lock()["state"]) == ("review", "REVIEW", "REVIEW")
+    no_send(env, 1)
+
+
+def test_r6_preexisting_order_present_under_other_number_only_is_review(env):
+    """기존 주문 대신 다른 번호의 같은 내용 행만 보이면 누락이다 (주문번호까지 일치해야 같은 주문)."""
+    day = "20261123"
+    old = env.broker.add_history(day, order_number="555", side="BUY", state="CANCELLED", remaining_quantity=0)
+    a = env.execute()
+    env.broker.fill(a["order_number"], 1)
+    old["order_number"] = "556"
+    r = env.reconcile()
+    assert (r["verdict"], env.lock()["state"]) == ("review", "REVIEW")
+
+
+def test_r6_preexisting_order_with_unknown_day_is_review():
+    """사전 점검 기존 주문의 거래일을 확인할 수 없으면 (귀속 불명) 누락과 같이 MATCHED 를 막는다."""
+    sig = ["T", "BUY", "account1", "CANCELLED", [1, 0, 0]]
+    read = {"history": {"20261123": []}, "recent": [{"order_date": "", "order_number": "555"}]}
+    assert V._preexisting_missing(read, {("", "555"): sig}) == [["", "555", "거래일을 확인할 수 없음"]]
+    assert V._preexisting_missing(read, {("20261123", "555"): sig})[0][2] == "다시 조회한 거래일 내역에 없음"
+    assert V._preexisting_missing(read, {("20261120", "555"): sig}) == []      # 다시 조회하지 않은 날짜
+
+
+def test_r6_preexisting_order_on_day_not_requeried_is_not_required(env):
+    """다시 조회하지 않은 날짜(전일 KST day_orders 에서만 본 주문)는 요구하지 않는다: 그 행이 없어도 정상 경로."""
+    env.broker.external = [{"ticker": "T", "side": "BUY", "quantity": 1, "filled_quantity": 1, "remaining_quantity": 0,
+                            "price": "49.75", "state": "FILLED", "ordered_at": env.clock() - 86400,
+                            "order_date": "20261120", "order_number": "777", "account": "account1"}]
+    a = env.execute()
+    env.broker.external = []
+    env.broker.fill(a["order_number"], 1)
+    r = env.reconcile()
+    assert "20261120" not in r["history_days"]
+    assert (r["verdict"], env.lock()["state"]) == ("matched", "MATCHED")

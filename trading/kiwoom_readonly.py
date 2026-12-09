@@ -180,6 +180,7 @@ class KiwoomReadOnlyClient:
         valid_rows = True
         cont_yn: str | None = None
         next_key: str | None = None
+        seen_keys: set[str] = set()
 
         while pages < max_pages:
             headers = {
@@ -199,6 +200,7 @@ class KiwoomReadOnlyClient:
             )
             data = self._parse_response(response, "계좌 잔고 조회")
             pages += 1
+            valid_rows = valid_rows and _balance_page_ok(response, data)
 
             if pages == 1:
                 summary = {
@@ -214,15 +216,16 @@ class KiwoomReadOnlyClient:
 
             cont_yn = response.headers.get("cont-yn")
             next_key = response.headers.get("next-key")
-            if cont_yn != "Y" or not next_key:
+            if cont_yn != "Y" or not next_key or next_key in seen_keys:
                 break
+            seen_keys.add(next_key)
             time.sleep(0.2)
 
         return {
             "mode": self.config.mode,
             "api_id": BALANCE_API_ID,
             "pages": pages,
-            "complete": valid_rows and cont_yn != "Y",
+            "complete": valid_rows and cont_yn in _BALANCE_FINAL_CONT_YN,
             "summary": summary,
             "holdings": holdings,
         }
@@ -252,6 +255,7 @@ class KiwoomReadOnlyClient:
         valid_rows = True
         cont_yn: str | None = None
         next_key: str | None = None
+        seen_keys: set[str] = set()
 
         while pages < max_pages:
             headers = {
@@ -271,6 +275,7 @@ class KiwoomReadOnlyClient:
             )
             data = self._parse_response(response, "미국주식 원장잔고 조회")
             pages += 1
+            valid_rows = valid_rows and _balance_page_ok(response, data)
 
             if pages == 1:
                 summary = {
@@ -286,15 +291,16 @@ class KiwoomReadOnlyClient:
 
             cont_yn = response.headers.get("cont-yn")
             next_key = response.headers.get("next-key")
-            if cont_yn != "Y" or not next_key:
+            if cont_yn != "Y" or not next_key or next_key in seen_keys:
                 break
+            seen_keys.add(next_key)
             time.sleep(0.2)
 
         return {
             "mode": self.config.mode,
             "api_id": OVERSEAS_BALANCE_API_ID,
             "pages": pages,
-            "complete": valid_rows and cont_yn != "Y",
+            "complete": valid_rows and cont_yn in _BALANCE_FINAL_CONT_YN,
             "summary": summary,
             "holdings": holdings,
         }
@@ -479,6 +485,20 @@ class KiwoomReadOnlyClient:
                           kind="api", http_status=getattr(response, "status_code", None),
                           return_code=str(return_code))
         return data
+
+
+# 잔고 스냅샷 완전성 (2026-12-09 통합 11015cd 재리뷰 P1). 완전하다는 증거가 있을 때만 complete=True다:
+# 모든 페이지가 HTTP 200 + 명시적 성공 코드(0)이고, 마지막 페이지의 연속조회 표시가 종료 값(없음·빈 값·N)이어야 한다.
+# 206 같은 200 이외 2xx, 성공 코드 누락, 알 수 없는 cont-yn, 반복 next-key, 페이지 한도 소진은 불완전이다.
+# 종료 값 집합은 엄격 주문 조회(ExecutionEvidence.rows)와 같다.
+_BALANCE_FINAL_CONT_YN = (None, "", "N")
+
+
+def _balance_page_ok(response: Any, data: dict[str, Any]) -> bool:
+    status = getattr(response, "status_code", None)
+    code = data.get("return_code")
+    return (type(status) is int and status == 200
+            and type(code) in (int, str) and code in (0, "0"))
 
 
 def _tagged(exc: KiwoomError, **attrs) -> KiwoomError:
