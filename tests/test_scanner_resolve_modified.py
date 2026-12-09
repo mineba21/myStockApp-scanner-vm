@@ -150,6 +150,8 @@ OTHER_TICKER_SELL = dict(side="매도", ticker="ZZZZ")
     ({DAY: [original(modified=0), replacement()]}, "무효주문이 아닙니다"),                # plain 무효 → REJECTED
     ({DAY: [original(modified=3), replacement()]}, "무효주문이 아닙니다"),                # partial modify
     ({DAY: [original(cancelled=1), replacement()]}, "무효주문이 아닙니다"),
+    ({DAY: [original(fill_price="182.2200"), replacement()]}, "체결가·체결 시각"),
+    ({DAY: [original(cntr_time="22:31:00"), replacement()]}, "체결가·체결 시각"),
     ({DAY: [original()]}, "정확히 1건"),                                               # no replacement
     # real replacement with different qty + independent same-qty buy → 2 later buys
     ({DAY: [original(), replacement(qty=6, filled=6),
@@ -273,6 +275,23 @@ def test_record_failure_after_commit_is_reported_as_changed(path, tmp_path, monk
         run(path, ok_days(), tmp_path)
     assert read_row(path, CINF_ID)["state"] == "RESOLVED_MANUAL"
     assert str(calls[0]).endswith("-before.json") and calls[0].exists()
+
+
+@pytest.mark.parametrize("field, value", [
+    ("cntr_qty", "0,5"), ("cntr_qty", "5.0"), ("cntr_qty", " 5"), ("cntr_qty", "-5"), ("cntr_qty", 5),
+    ("ord_qty", "5,"), ("ord_remnq", ""), ("cntr_uv", "183,45"), ("ord_uv", "1.2.3"),
+])
+def test_malformed_numbers_in_any_row_are_refused(path, tmp_path, field, value):
+    before = snapshot(path)
+    bad = replacement()
+    bad[field] = value
+    with pytest.raises(ResolveRefused, match="형식"):
+        run(path, {DAY: [original(), bad]}, tmp_path)
+    other = raw("0000910", ticker="ZZZZ", side="매도", time_="23:00:00")
+    other[field] = value
+    with pytest.raises(ResolveRefused, match="형식"):
+        run(path, {DAY: [original(), replacement(), other]}, tmp_path)
+    assert snapshot(path) == before
 
 
 def test_lookup_failure_and_bad_rows_do_not_write(path, tmp_path):

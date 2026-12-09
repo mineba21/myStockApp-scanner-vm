@@ -26,6 +26,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sqlite3
 import sys
 import time
@@ -94,6 +95,23 @@ def read_row(path, order_id) -> dict:
     return dict(row)
 
 
+QTY_FIELDS = ("ord_qty", "cntr_qty", "ord_remnq", "cncl_qty", "mdfy_qty")
+_QTY_RE = re.compile(r"\d{1,15}")
+_PRICE_RE = re.compile(r"\d{1,9}(\.\d{1,6})?")
+
+
+def _strict_row(raw) -> None:
+    """원본 수량·가격 문자열 형식을 변환 전에 검사한다. 쉼표·부호·공백·소수 수량은 손상된 응답이다."""
+    for key in QTY_FIELDS:
+        value = raw.get(key)
+        if not isinstance(value, str) or not _QTY_RE.fullmatch(value):
+            raise ResolveRefused(f"주문 수량 필드 형식이 올바르지 않습니다 ({key}).")
+    for key in ("ord_uv", "cntr_uv"):
+        value = raw.get(key)
+        if not isinstance(value, str) or not _PRICE_RE.fullmatch(value):
+            raise ResolveRefused(f"주문 가격 필드 형식이 올바르지 않습니다 ({key}).")
+
+
 def _clock(value) -> str:
     try:
         return datetime.strptime(str(value or "").strip(), "%H:%M:%S").strftime("%H:%M:%S")
@@ -119,6 +137,7 @@ def _day_rows(evidence, day):
     # 그날의 모든 행을 정규화한다. 하나라도 해석할 수 없으면 조회 실패다.
     rows = []
     for raw in raw_rows:
+        _strict_row(raw)
         n = ExecutionEvidence.normalize(raw, day)
         rows.append((raw, {**n, "at": _absolute_time(day, raw.get("ord_time"))}))
     numbers = [n["order_number"] for _, n in rows]
@@ -159,6 +178,9 @@ def verify(row: dict, evidence, replacement_suffix: str, replacement_fill_price=
             and quantity(o_raw.get("cntr_qty")) == 0 and quantity(o_raw.get("ord_remnq")) == 0
             and quantity(o_raw.get("cncl_qty")) == 0):
         raise ResolveRefused("원주문이 정정 수량 전량·체결 0·잔여 0·취소 0의 무효주문이 아닙니다.")
+    # 체결 0인 원주문에는 체결 증거가 없어야 한다 (체결가 0, 체결 시각 없음).
+    if Decimal(o_raw["cntr_uv"]) != 0 or str(o_raw.get("cntr_time") or "").strip():
+        raise ResolveRefused("체결 0인 원주문에 체결가·체결 시각이 있습니다.")
     same_ticker = [(raw, n) for raw, n in rows if n["ticker"] == row["ticker"]]
     if any(n["remaining_quantity"] > 0 or n["state"] in ("OPEN", "PARTIAL", "UNKNOWN") for _, n in same_ticker):
         raise ResolveRefused("같은 거래일 같은 종목에 잔여·미확정 주문이 있습니다.")
