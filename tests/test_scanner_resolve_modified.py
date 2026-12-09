@@ -19,8 +19,13 @@ CINF_ID = "97123c2ce38f4088921af5cc48fc6ee0"
 ELV_ID = "4d935110c3f844df8a877c96dc6e6fa6"
 
 
-def raw(no, *, qty=5, filled=0, remaining=0, cancelled=0, modified=0, price="182.2200", fill_price="0.0000",
-        time_="22:30:54", cntr_time="", status="무효주문", side="매수", ticker="CINF", channel="REST API"):
+def raw(no, *, qty=5, filled=0, remaining=0, cancelled=0, modified=0, price="182.2200", fill_price=None,
+        time_="22:30:54", cntr_time=None, status="무효주문", side="매수", ticker="CINF", channel="REST API"):
+    # Consistent fill evidence by default: a fill has a price and time, no fill has neither.
+    if fill_price is None:
+        fill_price = price if filled else "0.0000"
+    if cntr_time is None:
+        cntr_time = time_ if filled else ""
     return {"ord_no": no, "stk_cd": ticker, "slby_tp_nm": side, "crnc_code": "USD",
             "ord_qty": f"{qty:012d}", "cntr_qty": f"{filled:012d}", "ord_remnq": f"{remaining:012d}",
             "cncl_qty": f"{cancelled:012d}", "mdfy_qty": f"{modified:012d}", "ord_uv": price,
@@ -150,8 +155,8 @@ OTHER_TICKER_SELL = dict(side="매도", ticker="ZZZZ")
     ({DAY: [original(modified=0), replacement()]}, "무효주문이 아닙니다"),                # plain 무효 → REJECTED
     ({DAY: [original(modified=3), replacement()]}, "무효주문이 아닙니다"),                # partial modify
     ({DAY: [original(cancelled=1), replacement()]}, "무효주문이 아닙니다"),
-    ({DAY: [original(fill_price="182.2200"), replacement()]}, "체결가·체결 시각"),
-    ({DAY: [original(cntr_time="22:31:00"), replacement()]}, "체결가·체결 시각"),
+    ({DAY: [original(fill_price="182.2200"), replacement()]}, "서로 맞지 않습니다"),
+    ({DAY: [original(cntr_time="22:31:00"), replacement()]}, "서로 맞지 않습니다"),
     ({DAY: [original()]}, "정확히 1건"),                                               # no replacement
     # real replacement with different qty + independent same-qty buy → 2 later buys
     ({DAY: [original(), replacement(qty=6, filled=6),
@@ -161,8 +166,8 @@ OTHER_TICKER_SELL = dict(side="매도", ticker="ZZZZ")
     ({DAY: [original(), replacement(channel="REST API")]}, "수량·접수 시각·채널"),         # not HTS
     ({DAY: [original(), replacement(time_="23:40:00", cntr_time="23:40:01")]}, "수량·접수 시각·채널"),  # gap
     ({DAY: [original(), replacement(filled=3, remaining=2, status="접수")]}, "잔여"),      # still open
-    ({DAY: [original(), replacement(filled=0, cancelled=5, status="취소완료")]}, "전량 체결"),
-    ({DAY: [original(), replacement(cntr_time="")]}, "시각 형식"),
+    ({DAY: [original(), replacement(filled=0, cancelled=5, status="취소완료")]}, "전량 체결|서로 맞지 않습니다"),
+    ({DAY: [original(), replacement(cntr_time="")]}, "서로 맞지 않습니다"),
     ({DAY: [original(), replacement(cntr_time="invalid")]}, "시각 형식"),
     ({DAY: [original(), replacement(cntr_time="22:50:00")]}, "체결 시각"),            # fill before order
     ({DAY: [original(), replacement(cntr_time="23:40:00")]}, "체결 시각"),            # fill > 1h after original
@@ -181,7 +186,11 @@ OTHER_TICKER_SELL = dict(side="매도", ticker="ZZZZ")
                                            status="취소완료", price="190.0000")]}, None),   # clean full cancel
     ({DAY: [original(), replacement(), raw("0000909", side="매도", time_="23:59:00",
                                            price="190.0000")]}, None),                    # clean reject
-    ({DAY: [original(), replacement(fill_price="0.0000")]}, "가격"),
+    ({DAY: [original(), replacement(), raw("0000911", side="매도", cancelled=5, time_="23:59:10", status="취소완료",
+                                           fill_price="190.0000", cntr_time="23:59:11", price="190.0000")]},
+     "서로 맞지 않습니다"),                                                           # cancelled but fill evidence
+    ({DAY: [original(), replacement(fill_price="0.0000")]}, "서로 맞지 않습니다|가격"),
+    ({DAY: [original(), replacement(fill_price="0.0000")]}, "서로 맞지 않습니다"),
     ({DAY: [original(), replacement(time_="22:00:00")]}, "정확히 1건"),                 # earlier order
     ({DAY: [original(), replacement(), raw("0000901", qty=1, remaining=1, time_="23:10:00", status="접수",
                                            price="190.0000")]}, "잔여"),               # other open order
@@ -291,6 +300,21 @@ def test_malformed_numbers_in_any_row_are_refused(path, tmp_path, field, value):
     other[field] = value
     with pytest.raises(ResolveRefused, match="형식"):
         run(path, {DAY: [original(), replacement(), other]}, tmp_path)
+    assert snapshot(path) == before
+
+
+@pytest.mark.parametrize("mutate", [
+    lambda r: r.pop("cntr_time"), lambda r: r.update(cntr_time=False), lambda r: r.update(cntr_time=None),
+    lambda r: r.pop("ord_stat_nm"), lambda r: r.update(comm_ord_tp_nm=1), lambda r: r.update(ord_time="22:30"),
+    lambda r: r.update(cntr_qty="\uff15"), lambda r: r.update(ord_uv="18\u0662.2200"),
+])
+def test_missing_wrong_type_or_non_ascii_fields_are_refused(path, tmp_path, mutate):
+    before = snapshot(path)
+    for target in ("original", "replacement"):
+        o, r = original(), replacement()
+        mutate(o if target == "original" else r)
+        with pytest.raises(ResolveRefused, match="형식"):
+            run(path, {DAY: [o, r]}, tmp_path)
     assert snapshot(path) == before
 
 
