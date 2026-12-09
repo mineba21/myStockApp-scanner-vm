@@ -28,6 +28,7 @@ from decimal import Decimal
 from trading.auto_stop import quote_health as QH
 from trading.auto_stop import settings as S
 from trading.auto_stop.brokers import BalanceUnavailable
+from trading.auto_stop import order_consistency as OC
 from trading.auto_stop.quotes import (MIN_AUTO_PRICE, consistent, is_jump,
                                       limit_price, reference_price, validate_detail)
 from trading.auto_stop.store import (UNRESOLVED, ClaimRefused, LeaseLost, ScannerJournalUnreadable, dec, stops_match,
@@ -1749,6 +1750,112 @@ class Engine:
         self._stat("trigger_reverted", pos["ticker"])
         return "reverted", new_id
 
+    @staticmethod
+    def _order_day(value) -> str:
+        """거래일 비교 키 (YYYYMMDD). 저널은 'YYYY-MM-DD'(뉴욕 거래일), 주문내역은 조회 ord_dt 'YYYYMMDD'."""
+        return "".join(ch for ch in str(value or "") if ch.isdigit())
+
+    def _external_blockers(self, mode, pos) -> list:
+        """신규 매도·재주문 취소를 막는 같은 종목 주문 (Codex 통합 리뷰 LIVE_BLOCKER 2026-12-07).
+
+        내부 주문 귀속은 (거래일, 정규화 주문번호)로 찾고 종목·방향(SELL)·계좌(account1)까지 일치해야 한다. 같은 번호라도
+        거래일이 다르면 별도 주문이다. 귀속 행인데 종목·방향·계좌가 다르면 확정할 수 없으므로 막는다. 주문번호 표기 차이
+        ('1000' / '000001000')는 같은 주문이다 (2026-12-08 Codex 재리뷰 89c7744 P1). 저널·브로커 번호를 해석할 수 없거나
+        저널의 여러 주문이 같은 정규화 번호면 막는다 (journal_number_unparseable · attribution_unknown · attribution_conflict).
+        자기 주문 행도 상태·수량 검사를 거친다 (2026-12-08 Codex 재리뷰 d1908a4 P1): 상태·수량 모순이면 own_contradiction,
+        원 주문번호 행이 저널 기록(요청 수량, 확정 상태·체결 수량)과 충돌하면 own_state_conflict 로 막는다
+        (_own_order_conflict). 저널이 미확정인 정상 추적·취소 흐름은 막지 않는다. 외부 행은 상태·수량 공통 판정
+        (order_consistency.classify, UST20001 검증 매도와 같은 규칙)으로 다음이면 막는다:
+          - 방향과 무관하게 살아 있는 주문(OPEN·PARTIAL, 수량 일치)
+          - 방향과 무관하게 상태·수량 모순 또는 수량 해석 불가 (예: 무효주문·취소완료인데 잔여 1) — fail closed
+          - 매도(또는 방향 불명)이고 UNKNOWN, 또는 잔여가 남은 MODIFIED
+        상태와 수량이 함께 종결을 보이는 행(FILLED 전량, 잔여 0 CANCELLED·REJECTED·MODIFIED)만 막지 않는다."""
+        ticker = str(pos["ticker"]).upper()
+        # 주문번호는 저널(접수 응답 원본, 예 '1000')과 주문내역(9자리 정규화, 예 '000001000')의 표기가 다르다
+        # (2026-12-08 Codex 재리뷰 89c7744 P1). 양쪽 모두 OC.canonical_order_number 로 정규화한 값으로만 비교한다.
+        # 저장된 원본 번호는 고치지 않는다. 해석할 수 없거나 정규화 후 겹치면 귀속을 확정할 수 없으므로 막는다.
+        ours, ambiguous, blockers = {}, set(), []
+        for o in self.store.orders(mode="LIVE"):
+            day = self._order_day(o.get("order_date"))
+            for raw, role in ((o.get("order_number"), "order"), (o.get("cancel_order_number"), "cancel")):
+                if not raw or not day:
+                    continue
+                number = OC.canonical_order_number(raw)
+                if number is None:
+                    blockers.append({"order_number": raw, "ticker": o["ticker"], "order_id": o["id"],
+                                     "block": "journal_number_unparseable"})
+                    continue
+                key = (day, number)
+                if key in ours and ours[key] != (o, role):
+                    ambiguous.add(key)
+                ours[key] = (o, role)
+        for r in self._broker(mode).day_orders(pos["ticker"]):
+            number = OC.canonical_order_number(r.get("order_number"))
+            if number is None:
+                blockers.append({**r, "block": "attribution_unknown", "why": "주문번호를 해석할 수 없습니다"})
+                continue
+            key = (self._order_day(r.get("order_date")), number)
+            side = str(r.get("side") or "").upper()
+            kind, why = OC.classify(r)
+            if key in ambiguous:
+                blockers.append({**r, "block": "attribution_conflict", "why": "저널의 여러 주문이 같은 번호입니다"})
+                continue
+            if key in ours:
+                # 자기 주문으로 귀속돼도 상태·수량 검사를 건너뛰지 않는다 (2026-12-08 Codex 재리뷰 d1908a4 P1).
+                mine, role = ours[key]
+                if str(r.get("ticker") or "").upper() != ticker or str(mine["ticker"]).upper() != ticker \
+                        or side != "SELL" or r.get("account") not in (None, "account1"):
+                    blockers.append({**r, "block": "attribution_conflict"})
+                elif kind == OC.CONTRADICTION:
+                    blockers.append({**r, "block": "own_contradiction", "why": why})
+                elif role == "order":
+                    conflict = self._own_order_conflict(mine, r, kind)
+                    if conflict:
+                        blockers.append({**r, "block": "own_state_conflict", "why": conflict,
+                                         "journal_state": mine["state"], "order_id": mine["id"]})
+                continue
+            if kind == OC.LIVE:
+                blockers.append({**r, "block": "external_live"})
+            elif kind == OC.CONTRADICTION:
+                blockers.append({**r, "block": "external_contradiction", "why": why})
+            elif kind == OC.UNRESOLVED and side != "BUY":
+                blockers.append({**r, "block": "external_unknown" if str(r.get("state")).upper() == "UNKNOWN"
+                                 else "external_modified_remaining"})
+        return blockers
+
+    @staticmethod
+    def _own_order_conflict(mine, row, kind):
+        """저널의 자기 주문 기록과 브로커 행이 모순되면 사유, 아니면 None.
+
+        - 수량: 브로커 주문 수량 = 저널 요청 수량.
+        - 저널이 확정(TERMINAL)이면 브로커도 같은 이름의 종결 상태이고(classify closed) 체결 수량이 저널과 같아야 한다.
+          예: 저널 FILLED 인데 브로커 OPEN·잔여 10, 저널 FILLED 인데 브로커 REJECTED. NOT_SENT 인데 브로커 행이 있으면 모순.
+        - 저널이 미확정이면 브로커 진행 상태(살아 있음·종결·불명)는 대조가 따라잡으므로 모순만 본다(위에서 처리).
+        저널은 고치지 않는다. 차단·알림만 한다."""
+        q = OC.quantities(row)
+        if q is None:
+            return "브로커 수량을 해석할 수 없습니다"
+        qty, filled, remaining = q
+        try:
+            requested = int(mine.get("requested_qty"))
+        except (TypeError, ValueError):
+            return "저널 요청 수량을 해석할 수 없습니다"
+        if qty != requested:
+            return f"주문 수량 불일치 (저널 {requested}, 브로커 {qty})"
+        state, broker = str(mine.get("state")), str(row.get("state") or "").upper()
+        if state == "NOT_SENT":
+            return f"저널 NOT_SENT 인데 브로커 행({broker})이 있습니다"
+        if state in ("FILLED", "CANCELLED", "REJECTED"):
+            if kind != OC.CLOSED or broker != state:
+                return f"저널 {state} 인데 브로커 {broker} (체결 {filled}·잔여 {remaining})"
+            try:
+                journal_filled = int(mine.get("filled_qty") or 0)
+            except (TypeError, ValueError):
+                return "저널 체결 수량을 해석할 수 없습니다"
+            if filled != journal_filled:
+                return f"체결 수량 불일치 (저널 {journal_filled}, 브로커 {filled})"
+        return None
+
     def _send(self, mc, ev, pos):
         mode, now = ev["mode"], self.now()
         fresh_ev, fresh_pos = self.store.event(ev["id"]), self.store.position(pos["id"])
@@ -1799,9 +1906,7 @@ class Engine:
         if mode == "LIVE":
             try:
                 self._renew()
-                ours = {o["order_number"] for o in self.store.orders(mode="LIVE") if o["order_number"]}
-                external = [r for r in self._broker(mode).day_orders(pos["ticker"])
-                            if r["state"] in ("OPEN", "PARTIAL") and r["order_number"] not in ours]
+                external = self._external_blockers(mode, pos)
                 self._renew()
                 self._api_ok("orders")
             except LeaseLost:
@@ -1810,7 +1915,9 @@ class Engine:
                 self._api_error("orders", f"주문내역 {pos['ticker']}", exc)
                 return "blocked", "orders_unavailable: 주문내역 확인 실패"
             if external:
-                self._review_event(ev, f"같은 종목의 외부 미체결 주문 {len(external)}건이 있습니다")
+                kinds = ", ".join(sorted({r["block"] for r in external}))
+                self._review_event(ev, f"같은 종목의 외부 미체결·상태 불명·상태 수량 모순 주문 또는 저널과 충돌하는 자기 주문 "
+                                       f"{len(external)}건이 있습니다 ({kinds}) — 매도하지 않습니다")
                 return "review", "external_orders"
         qty = min(pos["remaining_managed_qty"], h["sellable"])
         if qty <= 0:
@@ -2023,9 +2130,7 @@ class Engine:
                 return block, None
             try:
                 self._renew()
-                ours = {x["order_number"] for x in self.store.orders(mode="LIVE") if x["order_number"]}
-                external = [r for r in self._broker(mode).day_orders(pos["ticker"])
-                            if r["state"] in ("OPEN", "PARTIAL") and r["order_number"] not in ours]
+                external = self._external_blockers(mode, pos)
                 self._renew()
                 self._api_ok("orders")
             except LeaseLost:
@@ -2034,7 +2139,8 @@ class Engine:
                 self._api_error("orders", f"주문내역 {pos['ticker']}", exc)
                 return "orders_unavailable: 주문내역 확인 실패", None
             if external:
-                return f"external_orders: 같은 종목 외부 미체결 {len(external)}건", None
+                kinds = ", ".join(sorted({r["block"] for r in external}))
+                return f"external_orders: 같은 종목 외부 미체결·불명·모순·자기 주문 충돌 {len(external)}건 ({kinds})", None
         holdings = self._balance_sync(force=True)
         if holdings is None:
             return "balance_unavailable: 잔고 확인 실패", None
