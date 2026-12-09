@@ -17,9 +17,9 @@
 
 | 순서 | PR | 내용 | 검토 기준 head |
 |---|---|---|---|
-| 0 | #25 | CINF·ELV 정정 체결 정리용 일회성 도구 (`scripts/scanner_resolve_modified.py`, 실행은 A-6, 승인된 두 행만 허용) | `26eac10` (독립 재검증 PASS 후 확정) |
+| 0 | #25 | CINF·ELV 정정 체결 정리용 일회성 도구 (`scripts/scanner_resolve_modified.py`, 실행은 A-6, 승인된 두 행만 허용) | `f2c42f7` (독립 재검증 PASS 후 확정) |
 | 1 | #17 | Scanner 매수 ↔ 자동손절 교차 선점(`buy_guard`) | `db07bab` |
-| 2 | #18 | 이 runbook (문서만) | 이 PR head |
+| 2 | #18 | 이 runbook (문서만) | 독립 검증 PASS 때의 head (G4 승인 기록에 SHA를 남긴다) |
 | 3 | #19 | cutoff 이후 트리거 재확인 + 손절가 불일치 방어 | `c661e61` |
 | 4 | #20 | UST20001 1주 검증 스크립트(**일회성**: 전송 권한 1회 선점, 브로커 호출 직전 최종 확인, 재시도 없음, **잠금 자동 해제 없음**) — 운영 저널 공통 선점, 주문·기존 주문·잔고 대조와 증거 수집, 공용 주문 조회 응답 검증, 공용 잔고 조회 완전성 검증, 자동손절 잔고 어댑터 식별 불가 행 거부, 기존 주문 누락 REVIEW. **#17 위에 쌓여 있음 (#17 다음에만 병합)** | `345ab42` |
 | 5 | #21 | Scanner 미국 수동 매수 전용 스위치 `SCANNER_US_BUY_ENABLED` | `d2079ac` |
@@ -198,9 +198,10 @@ curl -s -X POST -H "Authorization: Bearer $KEY" 127.0.0.1:8000/api/scanner-order
    `result=MATCHED`, 원주문 `MODIFIED`·정정 주문 `FILLED`, 체결 합계 = 저널 수량인지 확인하고 출력 전체를 보고한다. `REFUSED`이면 멈춘다(재시도하지 않는다).
 3. ⛔ 승인 후 `apply`:
    ```bash
-   ( set -a; . ./.env; set +a; .venv/bin/python -m scripts.scanner_resolve_modified apply --order-id <id> --replacement-suffix <끝 3자리> --confirm-ticker <종목> --note "영웅문 정정 체결 확인, G1/G3 승인" )
+   ( set -a; . ./.env; set +a; .venv/bin/python -m scripts.scanner_resolve_modified apply --order-id <id> --replacement-suffix <끝 3자리> --replacement-fill-price <check의 replacement_fill_price> --confirm-ticker <종목> --note "영웅문 정정 체결 확인, G1/G3 승인" )
    ```
-   도구는 실행 직전 다시 조회하고 모두 일치할 때만 그 행 하나를 `SUBMITTED → RESOLVED_MANUAL`로 바꾼다. 기록 파일은 `~/.mystockapp/scanner_resolve_modified/`에 남는다.
+   도구는 실행 직전 다시 조회하고 모두 일치할 때만 그 행 하나를 `SUBMITTED → RESOLVED_MANUAL`로 바꾼다. 허용 대상은 운영 저널의 CINF·ELV 행 id 두 개뿐이다. 변경 전·후 기록 파일은 `~/.mystockapp/scanner_resolve_modified/`에 따로 남는다.
+   결과 해석: `RESOLVED`(종료 0) 정상. `REFUSED`(종료 1) 저널 변경 없음, 멈추고 보고한다. `RESOLVED_RECORD_INCOMPLETE`(종료 3) 저널은 바뀌었고 변경 후 기록만 실패했다 — 다시 실행하지 말고 A-2와 변경 전 기록 파일로 상태를 확인해 보고한다.
 4. A-2 재실행. 기대값: 해당 행 `RESOLVED_MANUAL`·`broker_state=MODIFIED`, `scanner_in_flight=False`. 전체 행 수·다른 행·`auto_stop_positions`(수량·손절가)·health `unresolved_orders`·`needs_review` 불변.
 5. 두 건 모두 끝나면 #25 도구 제거를 별도 PR로 진행한다.
 
