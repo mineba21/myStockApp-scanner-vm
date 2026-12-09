@@ -17,7 +17,7 @@
 
 | 순서 | PR | 내용 | 검토 기준 head |
 |---|---|---|---|
-| 0 | #25 | CINF·ELV 정정 체결 정리용 일회성 도구 (`scripts/scanner_resolve_modified.py`, 실행은 A-6) | PR head (독립 검증 PASS 기준) |
+| 0 | #25 | CINF·ELV 정정 체결 정리용 일회성 도구 (`scripts/scanner_resolve_modified.py`, 실행은 A-6, 승인된 두 행만 허용) | `26eac10` (독립 재검증 PASS 후 확정) |
 | 1 | #17 | Scanner 매수 ↔ 자동손절 교차 선점(`buy_guard`) | `db07bab` |
 | 2 | #18 | 이 runbook (문서만) | 이 PR head |
 | 3 | #19 | cutoff 이후 트리거 재확인 + 손절가 불일치 방어 | `c661e61` |
@@ -156,9 +156,12 @@ num = order_number(r["order_number"]); sent = r["sent_at"] or r["created_at"]
 for off in (0, 1):
     day = (datetime.fromtimestamp(sent, ZoneInfo("Asia/Seoul")) - timedelta(days=off)).strftime("%Y%m%d")
     raw = [x for x in ev.rows("ust21150", {"ord_dt": day, "query_tp": "1", "slby_tp": "0", "stex_tp": "", "stk_cd": "",
-                                         "oppo_trde_tp": "%", "fr_ord_no": ""}) if order_number(x.get("ord_no")) == num]
+                                         "oppo_trde_tp": "%", "fr_ord_no": ""}) if str(x.get("stk_cd") or "").strip().upper() == r["ticker"]]
+    # 원주문뿐 아니라 같은 종목의 그날 주문 전체(정정 주문·다른 미체결 포함)를 출력한다. 주문번호는 끝 3자리만.
     for x in raw:
-        print(day, {k: x.get(k) for k in ("stk_cd","slby_tp_nm","crnc_code","ord_qty","cntr_qty","ord_remnq","cncl_qty","mdfy_qty","ord_uv","ord_time","ord_stat_nm")})
+        mark = "ORIGINAL" if order_number(x.get("ord_no")) == num else "same_ticker"
+        print(day, mark, "ord_no=*" + str(x.get("ord_no") or "").strip()[-3:],
+              {k: x.get(k) for k in ("slby_tp_nm","crnc_code","ord_qty","cntr_qty","ord_remnq","cncl_qty","mdfy_qty","ord_uv","cntr_uv","ord_time","cntr_time","ord_stat_nm","comm_ord_tp_nm")})
 PY
 )
 ```
@@ -206,8 +209,8 @@ curl -s -X POST -H "Authorization: Bearer $KEY" 127.0.0.1:8000/api/scanner-order
 - 대상: PR #17 head `db07babe0c22122e758bdb6e38c5d941c4e0e848` (base main `71a14a3`). 변경 파일에 `alembic/`, `database/`, `trading/auto_stop/journal_migrations/`가 없으므로 운영 DB·저널 Migration은 필요 없다. 배포는 코드 갱신과 재시작이다.
 - 2026-12-06 로컬 격리 테스트: PR head에서 1971개 통과.
 
-1. B-1 상태 확인: `gh pr view 17 --json headRefOid,mergeable,state,baseRefName`, `git ls-remote origin main`. head SHA가 위와 같고 `MERGEABLE`, main이 `71a14a3`(또는 이 runbook PR 병합 커밋처럼 문서만 바뀐 커밋, 위 순서대로 먼저 병합한 PR의 병합 커밋)인지 확인한다. 그 밖에 코드가 바뀐 커밋이 main에 더 있으면 멈추고 보고한다. 모두 병합한 뒤 main tree가 통합 브랜치 tree와 같은지 확인하고 전체 테스트를 다시 실행한다.
-2. B-2 (2026-12-09 변경, Dean 승인): 병합 전에 A-5 DVA 결과와 CINF·ELV A-3 결과(정정 체결, 잔여 주문 0)를 확인한다. CINF·ELV의 `scanner_in_flight=False`는 병합 조건이 아니라 **A-6(G5 배포 이후)의 완료 조건**이다. A-6이 끝나기 전에는 두 종목 차단을 유지하고 LIVE로 넘어가지 않는다. A-3 결과가 정정 체결이 아니거나 잔여 주문이 있으면 병합하지 않고 보고한다.
+1. B-1 상태 확인: 위 표의 PR마다 `gh pr view <번호> --json headRefOid,mergeable,state,baseRefName`, 그리고 `git ls-remote origin main`. 각 head SHA가 표의 검토 기준 head와 같고 `MERGEABLE`, main이 `71a14a3`(또는 이 runbook PR 병합 커밋처럼 문서만 바뀐 커밋, 위 순서대로 먼저 병합한 PR의 병합 커밋)인지 확인한다. 그 밖에 코드가 바뀐 커밋이 main에 더 있으면 멈추고 보고한다. 모두 병합한 뒤 main tree가 통합 브랜치 tree와 같은지 확인하고 전체 테스트를 다시 실행한다.
+2. B-2 (2026-12-09 변경, Dean 승인): 병합 전에 A-5 DVA 결과와 CINF·ELV A-3 결과를 확인한다. A-3 출력에서 원주문(`ORIGINAL`: `무효주문`, `mdfy_qty=ord_qty`, 체결·잔여·취소 0, 채널 `REST API`), 원주문 이후 같은 종목 매수가 정확히 1건(영웅문Global, 같은 수량, `체결완료`, 잔여 0), 같은 종목 잔여 주문 0건을 모두 확인한다. CINF·ELV의 `scanner_in_flight=False`는 병합 조건이 아니라 **A-6(G5 배포 이후)의 완료 조건**이다. A-6이 끝나기 전에는 두 종목 차단을 유지하고 LIVE로 넘어가지 않는다. A-3 결과가 정정 체결이 아니거나 잔여 주문이 있으면 병합하지 않고 보고한다.
 3. ⛔ G4 병합: 기존 승인 절차대로 병합한다 (Squash/merge 방식은 기존 PR 관례를 따른다).
 4. ⛔ G5 VM 배포 (미국 정규장 밖):
    - `git status -sb` 깨끗함, `git fetch origin && git log --oneline HEAD..origin/main`으로 받을 커밋 확인.
