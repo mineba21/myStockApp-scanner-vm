@@ -17,7 +17,7 @@
 
 | 순서 | PR | 내용 | 검토 기준 head |
 |---|---|---|---|
-| 0 | #25 | CINF·ELV 정정 체결 정리용 일회성 도구 (`scripts/scanner_resolve_modified.py`, 실행은 A-6, 승인된 두 행만 허용) | `970047c` (독립 재검증 PASS 후 확정) |
+| 0 | #25 | CINF·ELV 정정 체결 정리용 일회성 도구 (`scripts/scanner_resolve_modified.py`, 실행은 A-6, 승인된 두 행만 허용) | `8c70a8e` (독립 재검증 PASS 후 확정) |
 | 1 | #17 | Scanner 매수 ↔ 자동손절 교차 선점(`buy_guard`) | `db07bab` |
 | 2 | #18 | 이 runbook (문서만) | 독립 검증 PASS 때의 head (G4 승인 기록에 SHA를 남긴다) |
 | 3 | #19 | cutoff 이후 트리거 재확인 + 손절가 불일치 방어 | `c661e61` |
@@ -39,7 +39,7 @@ UST20001 1주 실매도 검증 실행(절차는 F에 있고 G8·G9·G10 승인 �
 
 | ID | 단계 | 승인 전에 보고할 것 |
 |---|---|---|
-| ⛔ G1 | A-6 CINF 정리 (G5 이후) | A-6 `check` 출력 전체(원주문·정정 주문 끝 3자리, 체결 수량·가격), 직전 백업 파일명, A-2 스냅샷 |
+| ⛔ G1 | A-6 CINF 정리 (G5 이후) | A-6 `check` 출력 전체(`fingerprint`, 같은 종목 원본 행 전체, 원주문·정정 주문 끝 3자리, 체결 수량·가격), 키움 앱 주문내역 직접 대조 결과, 직전 백업 파일명, A-2 스냅샷 |
 | ⛔ G2 | A-4 DVA refresh | DVA A-3 결과 (2026-12-09 승인·완료: `FILLED` 10, `scanner_in_flight=False`) |
 | ⛔ G3 | A-6 ELV 정리 (G5 이후) | G1과 같음 |
 | ⛔ G4 | B-3 PR 병합 (#25부터 순서대로, PR마다) | B-1 PR·main 상태, 통합 브랜치 테스트 결과, A-5 DVA 결과, CINF·ELV A-3 결과(정정 체결) |
@@ -198,10 +198,11 @@ curl -s -X POST -H "Authorization: Bearer $KEY" 127.0.0.1:8000/api/scanner-order
    `result=MATCHED`, 원주문 `MODIFIED`·정정 주문 `FILLED`, 체결 합계 = 저널 수량인지 확인하고 출력 전체를 보고한다. `REFUSED`이면 멈춘다(재시도하지 않는다).
 3. ⛔ 승인 후 `apply`:
    ```bash
-   ( set -a; . ./.env; set +a; .venv/bin/python -m scripts.scanner_resolve_modified apply --order-id <id> --replacement-suffix <끝 3자리> --replacement-fill-price <check의 replacement_fill_price> --confirm-ticker <종목> --note "영웅문 정정 체결 확인, G1/G3 승인" )
+   ( set -a; . ./.env; set +a; .venv/bin/python -m scripts.scanner_resolve_modified apply --order-id <id> --replacement-suffix <끝 3자리> --replacement-fill-price <check의 replacement_fill_price> --evidence-fingerprint <check의 fingerprint> --confirm-ticker <종목> --note "영웅문 정정 체결 확인, G1/G3 승인" )
    ```
    도구는 실행 직전 다시 조회하고 모두 일치할 때만 그 행 하나를 `SUBMITTED → RESOLVED_MANUAL`로 바꾼다. 허용 대상은 운영 저널의 CINF·ELV 행 id 두 개뿐이다. 변경 전·후 기록 파일은 `~/.mystockapp/scanner_resolve_modified/`에 따로 남는다.
-   결과 해석: `RESOLVED`(종료 0) 정상. `REFUSED`(종료 1) 저널 변경 없음, 멈추고 보고한다. `RESOLVED_RECORD_INCOMPLETE`(종료 3) 저널은 바뀌었고 변경 후 기록만 실패했다 — 다시 실행하지 말고 A-2와 변경 전 기록 파일로 상태를 확인해 보고한다.
+   `apply`는 실행 직전 조회한 증거의 지문이 승인 때 `check` 지문과 다르면 거부한다(주문내역이 바뀌었으면 새 `check`와 새 승인이 필요하다).
+   결과 해석: `RESOLVED`(종료 0) 정상. `REFUSED`(종료 1) 저널 변경 없음, 멈추고 보고한다. `RESOLVED_RECORD_INCOMPLETE`(종료 3) 저널은 바뀌었고 변경 후 기록만 실패했다 — 다시 실행하지 말고 A-2와 변경 전 기록 파일로 상태를 확인해 보고한다. 출력 없이 프로세스가 끝났거나 연결이 끊겼으면, 다시 실행하기 전에 A-2로 해당 행 상태부터 확인한다(`RESOLVED_MANUAL`이면 이미 커밋됨).
 4. A-2 재실행. 기대값: 해당 행 `RESOLVED_MANUAL`·`broker_state=MODIFIED`, `scanner_in_flight=False`. 전체 행 수·다른 행·`auto_stop_positions`(수량·손절가)·health `unresolved_orders`·`needs_review` 불변.
 5. 두 건 모두 끝나면 #25 도구 제거를 별도 PR로 진행한다.
 
