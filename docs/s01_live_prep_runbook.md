@@ -17,7 +17,7 @@
 
 | 순서 | PR | 내용 | 검토 기준 head |
 |---|---|---|---|
-| 0 | #25 | CINF·ELV 정정 체결 정리용 일회성 도구 (`scripts/scanner_resolve_modified.py`, 실행은 A-6, 승인된 두 행만 허용) | `8c70a8e` (독립 재검증 PASS 후 확정) |
+| 0 | #25 | CINF·ELV 정정 체결 정리용 일회성 도구 (`scripts/scanner_resolve_modified.py`, 실행은 A-6, 승인된 두 행만 허용) | `c00b3ee` (독립 재검증 PASS 후 확정) |
 | 1 | #17 | Scanner 매수 ↔ 자동손절 교차 선점(`buy_guard`) | `db07bab` |
 | 2 | #18 | 이 runbook (문서만) | 독립 검증 PASS 때의 head (G4 승인 기록에 SHA를 남긴다) |
 | 3 | #19 | cutoff 이후 트리거 재확인 + 손절가 불일치 방어 | `c661e61` |
@@ -202,7 +202,7 @@ curl -s -X POST -H "Authorization: Bearer $KEY" 127.0.0.1:8000/api/scanner-order
    ```
    도구는 실행 직전 다시 조회하고 모두 일치할 때만 그 행 하나를 `SUBMITTED → RESOLVED_MANUAL`로 바꾼다. 허용 대상은 운영 저널의 CINF·ELV 행 id 두 개뿐이다. 변경 전·후 기록 파일은 `~/.mystockapp/scanner_resolve_modified/`에 따로 남는다.
    `apply`는 실행 직전 조회한 증거의 지문이 승인 때 `check` 지문과 다르면 거부한다(주문내역이 바뀌었으면 새 `check`와 새 승인이 필요하다).
-   결과 해석: `RESOLVED`(종료 0) 정상. `REFUSED`(종료 1) 저널 변경 없음, 멈추고 보고한다. `RESOLVED_RECORD_INCOMPLETE`(종료 3) 저널은 바뀌었고 변경 후 기록만 실패했다 — 다시 실행하지 말고 A-2와 변경 전 기록 파일로 상태를 확인해 보고한다. 출력 없이 프로세스가 끝났거나 연결이 끊겼으면, 다시 실행하기 전에 A-2로 해당 행 상태부터 확인한다(`RESOLVED_MANUAL`이면 이미 커밋됨).
+   결과 해석: `RESOLVED`(종료 0) 정상. `REFUSED`(종료 1) 저널 변경 없음, 멈추고 보고한다. `RESOLVED_RECORD_INCOMPLETE`(종료 3) 저널은 바뀌었고 변경 후 기록만 실패했다 — 다시 실행하지 말고 A-2와 변경 전 기록 파일로 상태를 확인해 보고한다. 종료 코드 1이어도 오류 메시지가 `REFUSED`가 아니면 A-2로 먼저 확인한다. 출력 없이 프로세스가 끝났거나 연결이 끊겼으면, 다시 실행하기 전에 A-2로 해당 행 상태부터 확인한다(`RESOLVED_MANUAL`이면 이미 커밋됨).
 4. A-2 재실행. 기대값: 해당 행 `RESOLVED_MANUAL`·`broker_state=MODIFIED`, `scanner_in_flight=False`. 전체 행 수·다른 행·`auto_stop_positions`(수량·손절가)·health `unresolved_orders`·`needs_review` 불변.
 5. 두 건 모두 끝나면 #25 도구 제거를 별도 PR로 진행한다.
 
