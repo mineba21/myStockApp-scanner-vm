@@ -91,8 +91,15 @@ def snapshot(p):
 
 
 def run(p, days, tmp_path, *, suffix="715", price="183.45", ticker="CINF", note="정정 체결 확인", oid=CINF_ID,
-        clock=lambda: 2000.0):
-    return apply(p, FakeEvidence(days), oid, suffix, price, ticker, note, tmp_path / "records", clock=clock)
+        clock=lambda: 2000.0, fp=None):
+    if fp is None:
+        # The fingerprint the operator approved from `check` on the same evidence.
+        try:
+            fp = verify(read_row(p, oid), FakeEvidence(days), suffix)["fingerprint"]
+        except Exception:
+            fp = "unavailable"
+    return apply(p, FakeEvidence(days), oid, suffix, price, ticker, note, tmp_path / "records", clock=clock,
+                 expected_fingerprint=fp)
 
 
 def test_check_matches_without_writing(path):
@@ -161,7 +168,7 @@ OTHER_TICKER_SELL = dict(side="매도", ticker="ZZZZ")
     # real replacement with different qty + independent same-qty buy → 2 later buys
     ({DAY: [original(), replacement(qty=6, filled=6),
             raw("0000800", filled=5, time_="23:30:00", cntr_time="23:30:01", status="체결완료",
-                fill_price="183.0000")]}, "정확히 1건"),
+                fill_price="182.0000")]}, "정확히 1건"),
     ({DAY: [original(), replacement(qty=6, filled=6)]}, "수량·접수 시각·채널"),           # qty differs
     ({DAY: [original(), replacement(channel="REST API")]}, "수량·접수 시각·채널"),         # not HTS
     ({DAY: [original(), replacement(time_="23:40:00", cntr_time="23:40:01")]}, "수량·접수 시각·채널"),  # gap
@@ -169,9 +176,9 @@ OTHER_TICKER_SELL = dict(side="매도", ticker="ZZZZ")
     ({DAY: [original(), replacement(filled=0, cancelled=5, status="취소완료")]}, "전량 체결|서로 맞지 않습니다"),
     ({DAY: [original(), replacement(cntr_time="")]}, "서로 맞지 않습니다"),
     ({DAY: [original(), replacement(cntr_time="invalid")]}, "시각 형식"),
-    ({DAY: [original(), replacement(cntr_time="22:50:00")]}, "체결 시각"),            # fill before order
+    ({DAY: [original(), replacement(cntr_time="22:50:00")]}, "체결 시각|주문과 모순"),            # fill before order
     ({DAY: [original(), replacement(cntr_time="23:40:00")]}, "체결 시각"),            # fill > 1h after original
-    ({DAY: [original(), replacement(fill_price="999.0000")]}, "지정가보다 높습니다"),
+    ({DAY: [original(), replacement(fill_price="999.0000")]}, "지정가보다 높습니다|주문과 모순"),
     ({DAY: [original(), replacement(), raw("0000903", side="매도", filled=1, time_="23:50:00", cntr_time="23:50:01",
                                            price="190.0000")]}, "모순"),               # 무효주문 with a fill
     ({DAY: [original(), replacement(), raw("0000904", side="매도", modified=5, time_="23:55:00",
@@ -384,3 +391,91 @@ def test_no_retry_and_no_order_apis():
     for forbidden in ("KiwoomOrderClient", "buy_us_limit", "sell_us_limit", "cancel", "ust20000",
                       "ust20001", "ust20003", "auto_stop_positions", "ScannerBuyOrders"):
         assert forbidden not in source
+
+
+def test_fingerprint_binds_apply_to_the_approved_evidence(path, tmp_path):
+    before = snapshot(path)
+    approved = verify(read_row(path, CINF_ID), FakeEvidence(ok_days()), "715")["fingerprint"]
+    # Replacement order number changed (same last 3 digits and price) between check and apply.
+    changed = {DAY: [original(), replacement(no="0001715")]}
+    with pytest.raises(ResolveRefused, match="지문"):
+        run(path, changed, tmp_path, fp=approved)
+    # Another same-ticker row appeared.
+    extra = ok_days(raw("0000920", side="매도", cancelled=5, time_="23:59:20", status="취소완료", price="190.0000"))
+    with pytest.raises(ResolveRefused, match="지문"):
+        run(path, extra, tmp_path, fp=approved)
+    with pytest.raises(ResolveRefused, match="지문"):
+        run(path, ok_days(), tmp_path, fp="")
+    assert snapshot(path) == before
+    run(path, ok_days(), tmp_path, fp=approved)
+    assert read_row(path, CINF_ID)["state"] == "RESOLVED_MANUAL"
+
+
+@pytest.mark.parametrize("sql", [
+    "currency='KRW'", "sent_at=NULL", "price='182,22'", "broker_state='FILLED'",
+    "details='{\"filled_quantity\": 5}'", "details='[]'", "details='not json'",
+])
+def test_contradictory_journal_row_is_refused(path, tmp_path, sql):
+    db = sqlite3.connect(path)
+    db.execute(f"UPDATE scanner_buy_orders SET {sql} WHERE id=?", (CINF_ID,))
+    db.commit()
+    db.close()
+    before = snapshot(path)
+    with pytest.raises(ResolveRefused):
+        apply(path, FakeEvidence(ok_days()), CINF_ID, "715", "183.45", "CINF", "n", tmp_path / "r",
+              expected_fingerprint="x")
+    assert snapshot(path) == before
+
+
+@pytest.mark.parametrize("change", ["quantity=9", "price='182.23'", "order_number='0000927'", "sent_at=sent_at+1",
+                                    "ticker='ELV'", "currency='KRW'"])
+def test_any_column_change_after_verify_blocks_update(path, tmp_path, monkeypatch, change):
+    real_verify = tool.verify
+
+    def racing_verify(row, evidence, suffix, fill_price=None):
+        proof = real_verify(row, evidence, suffix, fill_price)
+        db = sqlite3.connect(path)
+        db.execute(f"UPDATE scanner_buy_orders SET {change} WHERE id=?", (CINF_ID,))  # updated_at untouched
+        db.commit()
+        db.close()
+        return proof
+
+    fp = verify(read_row(path, CINF_ID), FakeEvidence(ok_days()), "715")["fingerprint"]
+    monkeypatch.setattr(tool, "verify", racing_verify)
+    with pytest.raises(ResolveRefused, match="바뀌었습니다"):
+        run(path, ok_days(), tmp_path, fp=fp)
+    assert read_row(path, CINF_ID)["state"] == "SUBMITTED"
+
+
+@pytest.mark.parametrize("mutate, target", [
+    (lambda r: r.update(ord_no=715), "replacement"), (lambda r: r.update(ord_no=" 0000715"), "replacement"),
+    (lambda r: r.update(stk_cd="CI NF"), "other"), (lambda r: r.update(cntr_time="99:99:99"), "other"),
+    (lambda r: r.update(frgn_trde_tp="시장가"), "replacement"),
+])
+def test_unidentifiable_or_impossible_rows_are_refused(path, tmp_path, mutate, target):
+    o, r = original(), replacement()
+    other = raw("0000930", side="매도", filled=5, time_="23:59:30", status="체결완료", price="190.0000")
+    mutate({"replacement": r, "other": other}[target])
+    before = snapshot(path)
+    with pytest.raises(ResolveRefused):
+        run(path, {DAY: [o, r, other]}, tmp_path)
+    assert snapshot(path) == before
+
+
+def test_same_ticker_fill_before_order_or_wrong_side_price_is_refused(path, tmp_path):
+    late_sell_cheap = raw("0000931", side="매도", filled=5, time_="23:59:30", status="체결완료", price="190.0000",
+                          fill_price="189.0000")
+    with pytest.raises(ResolveRefused, match="주문과 모순"):
+        run(path, ok_days(late_sell_cheap), tmp_path)
+    fill_before = raw("0000932", side="매도", filled=5, time_="23:59:30", cntr_time="23:59:00", status="체결완료",
+                      price="190.0000")
+    with pytest.raises(ResolveRefused, match="주문과 모순"):
+        run(path, ok_days(fill_before), tmp_path)
+
+
+def test_cli_reports_pre_commit_failures_as_refused(path, monkeypatch, capsys):
+    monkeypatch.setenv("SCANNER_ORDER_JOURNAL_PATH", str(path))
+    monkeypatch.setattr(tool, "_evidence_client", lambda: (_ for _ in ()).throw(ConnectionError("no route")))
+    assert tool.main(["check", "--order-id", CINF_ID, "--replacement-suffix", "715"]) == 1
+    out = json.loads(capsys.readouterr().err)
+    assert out["result"] == "REFUSED" and out["journal_changed"] is False
