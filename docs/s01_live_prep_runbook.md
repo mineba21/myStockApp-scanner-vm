@@ -5,18 +5,19 @@
 
 ## 0. 범위와 우선순위
 
-1. Scanner 저널 불일치(CINF → DVA·ELV) 표준 refresh로 정리 (A)
+1. Scanner 저널 불일치 정리 (A): DVA는 표준 refresh(2026-12-09 완료), CINF·ELV는 정정 체결이라 #25 일회성 도구로 G5 이후 정리 (A-6)
 2. PR #17 병합과 SHADOW 배포·운영 검증 (B)
 3. LIVE 전 운영 확인: 알림 전달, 외부 heartbeat, 주문 권한 영향, 조회 전용 계약 (C)
 4. 긴급 대응 절차 확보 (D)
 5. UST20001 1주 실매도 검증 실행 절차 (F, 실행 자체는 별도 승인)
 
-### 최종 통합 대상과 병합 순서 (2026-12-09 통합 11015cd 독립 재리뷰 FAIL 반영 후)
+### 최종 통합 대상과 병합 순서 (2026-12-09 통합 11015cd 독립 재리뷰 FAIL 반영 후, 같은 날 #25 추가)
 
-초기 LIVE 전에 아래 6개가 모두 병합·배포되어 있어야 한다. 병합은 PR마다 별도 승인(⛔ G4)이다. 순서를 바꾸지 않는다.
+초기 LIVE 전에 아래 7개가 모두 병합·배포되어 있어야 한다. 병합은 PR마다 별도 승인(⛔ G4)이다. 순서를 바꾸지 않는다.
 
 | 순서 | PR | 내용 | 검토 기준 head |
 |---|---|---|---|
+| 0 | #25 | CINF·ELV 정정 체결 정리용 일회성 도구 (`scripts/scanner_resolve_modified.py`, 실행은 A-6) | PR head (독립 검증 PASS 기준) |
 | 1 | #17 | Scanner 매수 ↔ 자동손절 교차 선점(`buy_guard`) | `db07bab` |
 | 2 | #18 | 이 runbook (문서만) | 이 PR head |
 | 3 | #19 | cutoff 이후 트리거 재확인 + 손절가 불일치 방어 | `c661e61` |
@@ -24,12 +25,12 @@
 | 5 | #21 | Scanner 미국 수동 매수 전용 스위치 `SCANNER_US_BUY_ENABLED` | `d2079ac` |
 | 6 | #22 | 외부 주문 판정(거래일·방향·UNKNOWN·MODIFIED 잔량)·상태·수량 일관성·자기 주문 상태 충돌·주문번호 정규화 | `d3081ac` |
 
-- 통합 검증 브랜치는 `claude/integration-pr17-21`이다. 위 순서로 하나씩 병합한 결과에서 전체 테스트를 실행한다. 이 브랜치는 병합 대상이 아니다.
+- 통합 검증 브랜치는 `claude/integration-pr25-17-22`(#25 → #17~#22)이다. 이전 `claude/integration-pr17-21`(9c54987)은 #25 이전 기준이다. 위 순서로 하나씩 병합한 결과에서 전체 테스트를 실행한다. 이 브랜치는 병합 대상이 아니다.
 - 병합 직전에 PR head가 위 SHA와 다르면 멈추고 보고한다. 문서만 바뀐 커밋은 예외다.
 - #20·#22는 운영 DB나 저널 스키마를 바꾸지 않는다. Migration 없이 코드 갱신과 재시작으로 배포한다. #20은 운영 저널 `auto_stop_runtime`에 `verify:*` 키만 쓰며, 이 키도 F의 `init` 이후에만 생긴다. F-3 `execute`는 추가로 실행 사용자 홈의 `~/.mystockapp/ust20001_verify_send_claimed.json`(전송 선점 기록)을 만든다.
 - #20은 account2와 공용인 주문 조회(`trading/kiwoom_execution_evidence.py`)를 fail closed 방향으로만 바꾼다: HTTP 오류·200 이외 상태·코드 20 + 실제 행·연속조회 중 무자료는 빈 결과가 아니라 조회 실패다.
 - #20은 자동손절 잔고 어댑터(`LiveStopSellBroker.holdings`)도 fail closed 방향으로만 바꾼다: 종목코드가 비었거나 해석할 수 없는 잔고 행, 음수 수량이 있으면 잔고 조회 실패다(엔진은 잔고 동기화 보류).
-- #20은 account2·account4·화면과 공용인 잔고 조회(`trading/kiwoom_readonly.py`의 `get_overseas_account_balance`·`get_account_balance`)도 fail closed 방향으로만 바꾼다: 모든 페이지 HTTP 200 + 성공 코드 0 + 마지막 `cont-yn` 없음·빈 값·`N`일 때만 `complete=True`다. HTTP 206 등 200 이외 상태, 성공 코드 누락, 알 수 없는 `cont-yn`, 반복 `next-key`는 불완전 잔고다(자동손절 보류, 검증 사전 점검 거부·대조 REVIEW, account2 리밸런싱 중단). 실서버의 마지막 페이지 `cont-yn` 값은 실데이터로 확인하지 않았다 — SHADOW에서 잔고 조회 실패가 반복되면 이 조건부터 확인한다.
+- #20은 account2·account4·화면과 공용인 잔고 조회(`trading/kiwoom_readonly.py`의 `get_overseas_account_balance`·`get_account_balance`)도 fail closed 방향으로만 바꾼다: 모든 페이지 HTTP 200 + 성공 코드 0 + 마지막 `cont-yn` 없음·빈 값·`N`일 때만 `complete=True`다. HTTP 206 등 200 이외 상태, 성공 코드 누락, 알 수 없는 `cont-yn`, 반복 `next-key`는 불완전 잔고다(자동손절 보류, 검증 사전 점검 거부·대조 REVIEW, account2 리밸런싱의 전체 잔고 스냅샷 단계 중단). **account2 매도 직전 매도가능수량 확인(`_sellable_quantity`)은 `complete`를 보지 않는다** — 기준 main에도 있는 기존 결함이며 #23으로 분리했다(S01 범위 밖). 화면도 불완전한 미국 잔고의 평가금액은 제외하지만 보유종목 목록에는 반환된 행을 쓴다(#24). 실서버의 마지막 페이지 `cont-yn` 값은 실데이터로 확인하지 않았다 — SHADOW에서 잔고 조회 실패가 반복되면 이 조건부터 확인한다.
 
 이 문서 범위 밖 (각각 별도 승인): 실주문·실취소, `AUTO_STOP_US_MODE=LIVE`, `AUTO_STOP_US_VERIFIED_CONTRACTS` 변경,
 UST20001 1주 실매도 검증 실행(절차는 F에 있고 G8·G9·G10 승인 후에만 실행), `AUTO_STOP_US_REPLACE_ENABLED=true`. 자동매수(AUTO BUY) 브랜치는 건드리지 않는다.
@@ -38,10 +39,10 @@ UST20001 1주 실매도 검증 실행(절차는 F에 있고 G8·G9·G10 승인 �
 
 | ID | 단계 | 승인 전에 보고할 것 |
 |---|---|---|
-| ⛔ G1 | A-4 CINF refresh | A-1 백업 파일명, A-2 스냅샷, A-3 매핑 결과(원본 상태·`cncl_qty`·정규화 결과) |
-| ⛔ G2 | A-4 DVA refresh | DVA A-3 결과 |
-| ⛔ G3 | A-4 ELV refresh | ELV A-3 결과 |
-| ⛔ G4 | B-3 PR #17 병합 | B-1 PR·main 상태, CINF `scanner_in_flight=False` |
+| ⛔ G1 | A-6 CINF 정리 (G5 이후) | A-6 `check` 출력 전체(원주문·정정 주문 끝 3자리, 체결 수량·가격), 직전 백업 파일명, A-2 스냅샷 |
+| ⛔ G2 | A-4 DVA refresh | DVA A-3 결과 (2026-12-09 승인·완료: `FILLED` 10, `scanner_in_flight=False`) |
+| ⛔ G3 | A-6 ELV 정리 (G5 이후) | G1과 같음 |
+| ⛔ G4 | B-3 PR 병합 (#25부터 순서대로, PR마다) | B-1 PR·main 상태, 통합 브랜치 테스트 결과, A-5 DVA 결과, CINF·ELV A-3 결과(정정 체결) |
 | ⛔ G5 | B-4 운영 재시작 | 대상 커밋, pytest 결과, Alembic current, 백업 파일명, 진행 중 스캔 없음 |
 | ⛔ G6 | C-1 알림 시험 메시지 전송 | 보낼 문구 |
 | ⛔ G7 | C-4 계약 기록 커밋·push | 문서 diff (env는 바꾸지 않음) |
@@ -167,6 +168,7 @@ PY
 - CINF·ELV: `state ∈ {REJECTED, CANCELLED}`, `filled_quantity=0`, `remaining_quantity=0`, 원본 `ord_stat_nm=무효주문`. `cncl_qty`를 기록한다.
 - DVA: `state=FILLED`, `filled_quantity=quantity`(10), `remaining_quantity=0`, 원본 `체결완료`.
 - 하나라도 다르면 멈추고 보고한다 (`None`, `UNKNOWN`, `OPEN`, 수량 불일치, 조회 실패). refresh를 실행하지 않는다.
+- 2026-12-09 실행 결과: DVA는 조건 충족. CINF·ELV는 `state=MODIFIED`(원본 `무효주문`, `mdfy_qty=ord_qty`, `cncl_qty=0`)로 조건 불일치 — 영웅문Global에서 정정됐고 같은 날 정정 주문이 전량 체결됐다. refresh는 `MODIFIED`만 기록해 차단이 풀리지 않으므로 실행하지 않았다. A-6으로 처리한다.
 
 ### A-4. ⛔ G1·G2·G3 refresh (종목마다 따로 승인)
 
@@ -181,24 +183,44 @@ curl -s -X POST -H "Authorization: Bearer $KEY" 127.0.0.1:8000/api/scanner-order
   - 전체 행 수, 다른 행, `auto_stop_positions`(수량·손절가), health `unresolved_orders`·`needs_review`는 불변.
 - 갱신 전후 표(상태·`broker_state`·체결·잔여·`scanner_in_flight`)로 보고한다.
 
+### A-6. ⛔ G1·G3 CINF·ELV 정정 체결 정리 (G5 배포 이후, 종목마다 따로 승인)
+
+#25가 병합·배포된 뒤에만 실행한다. 정리가 끝날 때까지 두 종목의 Scanner 미확정 차단은 유지되고, LIVE를 활성화하지 않는다. 운영은 SHADOW다.
+
+1. A-1 백업, A-2 스냅샷.
+2. `check` (읽기 전용, 미국 정규장 밖):
+   ```bash
+   ( set -a; . ./.env; set +a; .venv/bin/python -m scripts.scanner_resolve_modified check --order-id <A-2 id> --replacement-suffix <정정 주문번호 끝 3자리> )
+   ```
+   `result=MATCHED`, 원주문 `MODIFIED`·정정 주문 `FILLED`, 체결 합계 = 저널 수량인지 확인하고 출력 전체를 보고한다. `REFUSED`이면 멈춘다(재시도하지 않는다).
+3. ⛔ 승인 후 `apply`:
+   ```bash
+   ( set -a; . ./.env; set +a; .venv/bin/python -m scripts.scanner_resolve_modified apply --order-id <id> --replacement-suffix <끝 3자리> --confirm-ticker <종목> --note "영웅문 정정 체결 확인, G1/G3 승인" )
+   ```
+   도구는 실행 직전 다시 조회하고 모두 일치할 때만 그 행 하나를 `SUBMITTED → RESOLVED_MANUAL`로 바꾼다. 기록 파일은 `~/.mystockapp/scanner_resolve_modified/`에 남는다.
+4. A-2 재실행. 기대값: 해당 행 `RESOLVED_MANUAL`·`broker_state=MODIFIED`, `scanner_in_flight=False`. 전체 행 수·다른 행·`auto_stop_positions`(수량·손절가)·health `unresolved_orders`·`needs_review` 불변.
+5. 두 건 모두 끝나면 #25 도구 제거를 별도 PR로 진행한다.
+
 ## B. PR #17 병합과 SHADOW 배포
 
 - 대상: PR #17 head `db07babe0c22122e758bdb6e38c5d941c4e0e848` (base main `71a14a3`). 변경 파일에 `alembic/`, `database/`, `trading/auto_stop/journal_migrations/`가 없으므로 운영 DB·저널 Migration은 필요 없다. 배포는 코드 갱신과 재시작이다.
 - 2026-12-06 로컬 격리 테스트: PR head에서 1971개 통과.
 
-1. B-1 상태 확인: `gh pr view 17 --json headRefOid,mergeable,state,baseRefName`, `git ls-remote origin main`. head SHA가 위와 같고 `MERGEABLE`, main이 `71a14a3`(또는 이 runbook PR 병합 커밋처럼 문서만 바뀐 커밋)인지 확인한다. 코드가 바뀐 커밋이 main에 더 있으면 멈추고 보고한다.
-2. B-2: A-5에서 CINF `scanner_in_flight=False`. 아니면 병합하지 않고 원인·해결책을 보고한다 (기존 승인 거부를 우회하지 않는다).
+1. B-1 상태 확인: `gh pr view 17 --json headRefOid,mergeable,state,baseRefName`, `git ls-remote origin main`. head SHA가 위와 같고 `MERGEABLE`, main이 `71a14a3`(또는 이 runbook PR 병합 커밋처럼 문서만 바뀐 커밋, 위 순서대로 먼저 병합한 PR의 병합 커밋)인지 확인한다. 그 밖에 코드가 바뀐 커밋이 main에 더 있으면 멈추고 보고한다. 모두 병합한 뒤 main tree가 통합 브랜치 tree와 같은지 확인하고 전체 테스트를 다시 실행한다.
+2. B-2 (2026-12-09 변경, Dean 승인): 병합 전에 A-5 DVA 결과와 CINF·ELV A-3 결과(정정 체결, 잔여 주문 0)를 확인한다. CINF·ELV의 `scanner_in_flight=False`는 병합 조건이 아니라 **A-6(G5 배포 이후)의 완료 조건**이다. A-6이 끝나기 전에는 두 종목 차단을 유지하고 LIVE로 넘어가지 않는다. A-3 결과가 정정 체결이 아니거나 잔여 주문이 있으면 병합하지 않고 보고한다.
 3. ⛔ G4 병합: 기존 승인 절차대로 병합한다 (Squash/merge 방식은 기존 PR 관례를 따른다).
 4. ⛔ G5 VM 배포 (미국 정규장 밖):
    - `git status -sb` 깨끗함, `git fetch origin && git log --oneline HEAD..origin/main`으로 받을 커밋 확인.
    - `git diff --stat HEAD origin/main -- alembic alembic.ini database trading/auto_stop/journal_migrations` 가 비어 있음.
    - `/api/scan/status` 진행 중 스캔 없음. A-1 백업 다시 실행.
    - `git pull --ff-only origin main`, `.venv/bin/python -m pytest -q` 통과, `.venv/bin/alembic current` 불변.
-   - 서비스 재시작 (`docs/vm_shadow_runbook.md` 1단계에서 확인한 서비스 이름).
+   - account2 임시 차단 (G5 승인 범위에 포함해 확인받는다): `.env`의 `ALLOCATION_EXECUTION_MODE`를 `real`에서 `disabled`로 바꾼다(변경 전 `.env` 사본 보관). account2 리밸런싱의 잔고 스냅샷·호가 미리보기·매수·매도 주문 전송이 모두 막히고(`EvidenceBroker`), 기존 주문 대조(조회)는 유지된다. 화면의 실행 가능 표시도 꺼진다(`/api/asset-allocation/rebalance/capabilities`). #23 해결·검증 후 별도 승인으로 복구한다.
+   - 서비스 재시작 (`mystockapp-scanner`).
 5. B-5 배포 후 확인:
    - `git log -1` = 병합 커밋 SHA. `journalctl -u <서비스> -n 50`에 오류 없음. `/api/health` ok.
    - `/api/auto-stop/health`: `mode=SHADOW`, `shadow_fill_model=NEXT_QUOTE`, `shadow_replace_enabled=true`(현재 운영값 유지), `replace_enabled=false`, `schema_ready=true`, `schema_version=as0001`, `kill_switch=null`.
-   - `.env`의 위 허용 키 값이 배포 전과 같음 (변경 없음).
+   - `.env`의 위 허용 키 값이 배포 전과 같음. 예외는 `ALLOCATION_EXECUTION_MODE=disabled` 하나.
+   - account2 차단 확인: `/api/asset-allocation/rebalance/capabilities`가 `execution_enabled=false`, `execution_mode=disabled`. account1·account4 주문 스위치(`ACCOUNT1_ORDER_ENABLED`·`ACCOUNT4_ORDER_ENABLED`)와 Scanner 매수 경로는 그대로.
    - 포지션 수·관리 수량·손절가·저널 행 수가 배포 전과 같음 (A-2).
    - Scanner: `/api/scan/status` 정상, `/api/results` 응답, KR·US 다음 예약 스캔 시각.
    - 다음 미국 정규장: "감시 시작" 알림 수신, `heartbeat_age_sec < 60`, 장 마감 후 일일 보고 (`docs/vm_shadow_runbook.md` 8단계).
