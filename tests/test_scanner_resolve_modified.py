@@ -479,3 +479,63 @@ def test_cli_reports_pre_commit_failures_as_refused(path, monkeypatch, capsys):
     assert tool.main(["check", "--order-id", CINF_ID, "--replacement-suffix", "715"]) == 1
     out = json.loads(capsys.readouterr().err)
     assert out["result"] == "REFUSED" and out["journal_changed"] is False
+
+
+@pytest.mark.parametrize("mutate", [
+    lambda o, r: r.update(acnt_no="OTHER"),
+    lambda o, r: r.update(ord_dt=PREV),
+    lambda o, r: r.update(inpt_chnl_tp="REST API"),
+    lambda o, r: o.update(inpt_chnl_tp="영웅문Global"),
+])
+def test_round7_contradictions_are_refused(path, tmp_path, mutate):
+    o, r = original(), replacement()
+    mutate(o, r)
+    before = snapshot(path)
+    with pytest.raises(ResolveRefused):
+        run(path, {DAY: [o, r]}, tmp_path)
+    assert snapshot(path) == before
+
+
+def test_account_change_after_approval_breaks_fingerprint(path, tmp_path):
+    fp = verify(read_row(path, CINF_ID), FakeEvidence(ok_days()), "715")["fingerprint"]
+    o, r = original(), replacement()
+    o["acnt_no"] = r["acnt_no"] = "OTHER"
+    with pytest.raises(ResolveRefused, match="지문"):
+        run(path, {DAY: [o, r]}, tmp_path, fp=fp)
+
+
+def test_zero_limit_sell_is_refused(path, tmp_path):
+    zero = raw("0000940", side="매도", filled=5, time_="23:59:40", status="체결완료", price="0", fill_price="190.0000")
+    with pytest.raises(ResolveRefused, match="지정가가 0"):
+        run(path, ok_days(zero), tmp_path)
+
+
+def test_row_after_standard_refresh_is_accepted(path, tmp_path):
+    db = sqlite3.connect(path)
+    db.execute("UPDATE scanner_buy_orders SET broker_state='MODIFIED', details=? WHERE id=?",
+               (json.dumps({"filled_quantity": 0, "remaining_quantity": 0}), CINF_ID))
+    db.commit()
+    db.close()
+    run(path, ok_days(), tmp_path)
+    assert read_row(path, CINF_ID)["state"] == "RESOLVED_MANUAL"
+
+
+def test_cli_output_failure_after_commit_reports_changed(path, tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("SCANNER_ORDER_JOURNAL_PATH", str(path))
+    monkeypatch.setattr(tool, "_evidence_client", lambda: FakeEvidence(ok_days()))
+    fp = verify(read_row(path, CINF_ID), FakeEvidence(ok_days()), "715")["fingerprint"]
+    real_dumps = json.dumps
+
+    def failing_dumps(obj, *a, **k):
+        if isinstance(obj, dict) and obj.get("result") == "RESOLVED":
+            raise OSError("stdout closed")
+        return real_dumps(obj, *a, **k)
+
+    monkeypatch.setattr(tool.json, "dumps", failing_dumps)
+    code = tool.main(["apply", "--order-id", CINF_ID, "--replacement-suffix", "715", "--replacement-fill-price",
+                      "183.45", "--evidence-fingerprint", fp, "--confirm-ticker", "CINF", "--note", "n",
+                      "--record-dir", str(tmp_path / "rec")])
+    monkeypatch.setattr(tool.json, "dumps", real_dumps)
+    assert code == 3
+    assert json.loads(capsys.readouterr().err)["journal_changed"] is True
+    assert read_row(path, CINF_ID)["state"] == "RESOLVED_MANUAL"
