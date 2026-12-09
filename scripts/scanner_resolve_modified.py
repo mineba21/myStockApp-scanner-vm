@@ -96,8 +96,10 @@ def read_row(path, order_id) -> dict:
 
 
 QTY_FIELDS = ("ord_qty", "cntr_qty", "ord_remnq", "cncl_qty", "mdfy_qty")
-_QTY_RE = re.compile(r"\d{1,15}")
-_PRICE_RE = re.compile(r"\d{1,9}(\.\d{1,6})?")
+_QTY_RE = re.compile(r"[0-9]{1,15}")
+_PRICE_RE = re.compile(r"[0-9]{1,9}(\.[0-9]{1,6})?")
+_TIME_RE = re.compile(r"[0-9]{2}:[0-9]{2}:[0-9]{2}")
+TEXT_FIELDS = ("stk_cd", "slby_tp_nm", "crnc_code", "ord_stat_nm", "comm_ord_tp_nm", "ord_time", "cntr_time")
 
 
 def _strict_row(raw) -> None:
@@ -110,6 +112,19 @@ def _strict_row(raw) -> None:
         value = raw.get(key)
         if not isinstance(value, str) or not _PRICE_RE.fullmatch(value):
             raise ResolveRefused(f"주문 가격 필드 형식이 올바르지 않습니다 ({key}).")
+    # 필드 누락·잘못된 타입은 "값 없음"으로 보지 않는다.
+    for key in TEXT_FIELDS:
+        if key not in raw or not isinstance(raw[key], str):
+            raise ResolveRefused(f"주문 필드가 없거나 형식이 올바르지 않습니다 ({key}).")
+    if not _TIME_RE.fullmatch(raw["ord_time"]) or not (raw["cntr_time"] == "" or _TIME_RE.fullmatch(raw["cntr_time"])):
+        raise ResolveRefused("주문·체결 시각 형식이 올바르지 않습니다.")
+
+
+def _fill_evidence_consistent(raw) -> bool:
+    """체결 수량과 체결가·체결 시각이 서로 맞는지: 체결 0이면 체결가 0·시각 없음, 체결 있으면 둘 다 있음."""
+    if int(raw["cntr_qty"]) == 0:
+        return Decimal(raw["cntr_uv"]) == 0 and raw["cntr_time"] == ""
+    return Decimal(raw["cntr_uv"]) > 0 and raw["cntr_time"] != ""
 
 
 def _clock(value) -> str:
@@ -178,9 +193,10 @@ def verify(row: dict, evidence, replacement_suffix: str, replacement_fill_price=
             and quantity(o_raw.get("cntr_qty")) == 0 and quantity(o_raw.get("ord_remnq")) == 0
             and quantity(o_raw.get("cncl_qty")) == 0):
         raise ResolveRefused("원주문이 정정 수량 전량·체결 0·잔여 0·취소 0의 무효주문이 아닙니다.")
-    # 체결 0인 원주문에는 체결 증거가 없어야 한다 (체결가 0, 체결 시각 없음).
-    if Decimal(o_raw["cntr_uv"]) != 0 or str(o_raw.get("cntr_time") or "").strip():
-        raise ResolveRefused("체결 0인 원주문에 체결가·체결 시각이 있습니다.")
+    same_ticker_raw = [raw for raw, n in rows if n["ticker"] == row["ticker"]]
+    # 같은 종목의 모든 행(원주문·정정 주문 포함)은 체결 수량과 체결가·체결 시각이 서로 맞아야 한다.
+    if not all(_fill_evidence_consistent(raw) for raw in same_ticker_raw):
+        raise ResolveRefused("같은 종목 주문의 체결 수량과 체결가·체결 시각이 서로 맞지 않습니다.")
     same_ticker = [(raw, n) for raw, n in rows if n["ticker"] == row["ticker"]]
     if any(n["remaining_quantity"] > 0 or n["state"] in ("OPEN", "PARTIAL", "UNKNOWN") for _, n in same_ticker):
         raise ResolveRefused("같은 거래일 같은 종목에 잔여·미확정 주문이 있습니다.")
