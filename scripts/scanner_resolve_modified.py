@@ -38,8 +38,11 @@ from trading.kiwoom_execution_evidence import ExecutionEvidence, amount, order_n
 from trading.kiwoom_readonly import KiwoomError
 
 KST = ZoneInfo("Asia/Seoul")
-# 승인된 두 건만 처리한다: (종목, 원주문번호 끝 3자리, 수량).
-APPROVED_ROWS = {("CINF", "926", 5), ("ELV", "066", 22)}
+# 승인된 두 건만 처리한다: 저널 id → (종목, 원주문번호 끝 3자리, 수량).
+APPROVED_ROWS = {
+    "97123c2ce38f4088921af5cc48fc6ee0": ("CINF", "926", 5),
+    "4d935110c3f844df8a877c96dc6e6fa6": ("ELV", "066", 22),
+}
 # 정정 주문은 원주문 이후 이 시간 안에 영웅문에서 접수돼야 한다.
 MAX_REPLACEMENT_GAP_SECONDS = 3600
 REPLACEMENT_CHANNEL = "영웅문Global"
@@ -52,6 +55,10 @@ DEFAULT_RECORD_DIR = Path.home() / ".mystockapp" / "scanner_resolve_modified"
 
 class ResolveRefused(Exception):
     """증거가 하나라도 맞지 않는다. 저널은 바뀌지 않았다."""
+
+
+class RecordIncomplete(Exception):
+    """저널 변경은 커밋됐지만 변경 후 기록을 남기지 못했다. 변경 전 증거 파일은 남아 있다."""
 
 
 def _mask(number) -> str:
@@ -85,6 +92,13 @@ def read_row(path, order_id) -> dict:
     if row is None:
         raise ResolveRefused("주문 기록을 찾을 수 없습니다.")
     return dict(row)
+
+
+def _clock(value) -> str:
+    try:
+        return datetime.strptime(str(value or "").strip(), "%H:%M:%S").strftime("%H:%M:%S")
+    except ValueError as exc:
+        raise ResolveRefused("주문·체결 시각 형식이 올바르지 않습니다.") from exc
 
 
 def _absolute_time(day, ord_time) -> float:
@@ -122,8 +136,8 @@ def verify(row: dict, evidence, replacement_suffix: str, replacement_fill_price=
             or not row["order_number"]):
         raise ResolveRefused("account1 미국 SUBMITTED 주문만 정리할 수 있습니다.")
     original_number = order_number(row["order_number"])
-    qty = int(row["quantity"])
-    if (row["ticker"], original_number[-3:], qty) not in APPROVED_ROWS:
+    qty = row["quantity"]
+    if type(qty) is not int or APPROVED_ROWS.get(row["id"]) != (row["ticker"], original_number[-3:], qty):
         raise ResolveRefused("승인된 정리 대상(CINF·ELV 두 건)이 아닙니다.")
     sent_at = row["sent_at"] or row["created_at"]
     sent_kst = datetime.fromtimestamp(sent_at, KST)
@@ -148,6 +162,14 @@ def verify(row: dict, evidence, replacement_suffix: str, replacement_fill_price=
     same_ticker = [(raw, n) for raw, n in rows if n["ticker"] == row["ticker"]]
     if any(n["remaining_quantity"] > 0 or n["state"] in ("OPEN", "PARTIAL", "UNKNOWN") for _, n in same_ticker):
         raise ResolveRefused("같은 거래일 같은 종목에 잔여·미확정 주문이 있습니다.")
+    # 원주문 밖의 같은 종목 행은 모순 없이 끝난 상태여야 한다: 전량 체결, 또는 체결 0인 취소·거부.
+    for raw, n in same_ticker:
+        if n["order_number"] == original_number:
+            continue
+        clean = ((n["state"] == "FILLED" and n["filled_quantity"] == n["quantity"])
+                 or (n["state"] in ("CANCELLED", "REJECTED") and n["filled_quantity"] == 0))
+        if not clean:
+            raise ResolveRefused("같은 거래일 같은 종목에 상태와 수량이 모순되는 주문이 있습니다.")
     # 원주문 이후 같은 종목 매수는 수량과 상관없이 모두 후보다. 정확히 1건이어야 한다.
     later_buys = [(raw, n) for raw, n in same_ticker
                   if n["order_number"] != original_number and n["side"] == "BUY" and n["at"] >= o["at"]]
@@ -162,8 +184,13 @@ def verify(row: dict, evidence, replacement_suffix: str, replacement_fill_price=
     fill_price = _price(r_raw.get("cntr_uv"))
     if not (r_raw.get("ord_stat_nm") == "체결완료" and r["state"] == "FILLED" and r["filled_quantity"] == qty
             and r["remaining_quantity"] == 0 and quantity(r_raw.get("mdfy_qty")) == 0
-            and quantity(r_raw.get("cncl_qty")) == 0 and str(r_raw.get("cntr_time") or "").strip()):
+            and quantity(r_raw.get("cncl_qty")) == 0):
         raise ResolveRefused("정정 주문이 전량 체결·잔여 0으로 끝나지 않았습니다.")
+    filled_at = _absolute_time(day, _clock(r_raw.get("cntr_time")))
+    if not r["at"] <= filled_at <= o["at"] + MAX_REPLACEMENT_GAP_SECONDS:
+        raise ResolveRefused("정정 주문 체결 시각이 접수 시각 이후·원주문 1시간 이내가 아닙니다.")
+    if fill_price > amount(r["price"]):
+        raise ResolveRefused("매수 체결가가 정정 주문 지정가보다 높습니다.")
     if replacement_fill_price is not None and fill_price != _price(replacement_fill_price):
         raise ResolveRefused("정정 주문 체결가가 승인 때 확인한 값과 다릅니다.")
     if o["filled_quantity"] + r["filled_quantity"] != qty:
@@ -174,7 +201,7 @@ def verify(row: dict, evidence, replacement_suffix: str, replacement_fill_price=
         "replacement_order": _mask(r["order_number"]), "replacement_state": r["state"],
         "replacement_filled_quantity": r["filled_quantity"], "replacement_order_price": r["price"],
         "replacement_fill_price": str(fill_price), "replacement_channel": r_raw.get("comm_ord_tp_nm"),
-        "replacement_gap_seconds": int(r["at"] - o["at"]), "filled_total": o["filled_quantity"] + r["filled_quantity"],
+        "replacement_gap_seconds": int(r["at"] - o["at"]), "replacement_filled_at": filled_at, "filled_total": o["filled_quantity"] + r["filled_quantity"],
         "same_ticker_rows": len(same_ticker), "raw_original": _raw(o_raw), "raw_replacement": _raw(r_raw),
     }
 
@@ -228,10 +255,15 @@ def apply(path, evidence, order_id: str, replacement_suffix: str, replacement_fi
         db.commit()
     finally:
         db.close()
-    after = read_row(path, order_id)
+    # 여기부터는 저널 변경이 이미 커밋된 상태다. 기록 실패는 "변경 안 됨"으로 보고하지 않는다.
     after_record = record_dir / f"{stem}-after.json"
-    _write_new(after_record, {"action": "resolve_modified", "checked_at": checked_at,
-                              "before_record": str(before_record), "after": after})
+    try:
+        after = read_row(path, order_id)
+        _write_new(after_record, {"action": "resolve_modified", "checked_at": checked_at,
+                                  "before_record": str(before_record), "after": after})
+    except Exception as exc:
+        raise RecordIncomplete(f"저널 변경은 커밋됐지만 변경 후 기록을 남기지 못했습니다: {type(exc).__name__}. "
+                               f"변경 전 증거: {before_record}") from exc
     return {"before": before, "after": after, "evidence": proof,
             "records": [str(before_record), str(after_record)]}
 
@@ -279,6 +311,10 @@ def main(argv=None) -> int:
             print(json.dumps({"result": "RESOLVED", "before": _summary(out["before"]),
                               "after": _summary(out["after"]), "evidence": out["evidence"],
                               "records": out["records"]}, ensure_ascii=False, indent=2))
+    except RecordIncomplete as exc:
+        print(json.dumps({"result": "RESOLVED_RECORD_INCOMPLETE", "reason": str(exc), "journal_changed": True},
+                         ensure_ascii=False), file=sys.stderr)
+        return 3
     except (ResolveRefused, KiwoomError) as exc:
         print(json.dumps({"result": "REFUSED", "reason": str(exc), "journal_changed": False},
                          ensure_ascii=False), file=sys.stderr)

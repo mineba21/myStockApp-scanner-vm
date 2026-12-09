@@ -15,6 +15,8 @@ KST = ZoneInfo("Asia/Seoul")
 DAY = "20261029"
 PREV = "20261028"
 SENT_AT = datetime(2026, 10, 29, 22, 30, 54, tzinfo=KST).timestamp()
+CINF_ID = "97123c2ce38f4088921af5cc48fc6ee0"
+ELV_ID = "4d935110c3f844df8a877c96dc6e6fa6"
 
 
 def raw(no, *, qty=5, filled=0, remaining=0, cancelled=0, modified=0, price="182.2200", fill_price="0.0000",
@@ -60,7 +62,7 @@ def path(tmp_path):
     p = tmp_path / "journal.sqlite3"
     s = ScannerBuyOrders(p, lambda market: pytest.fail("no broker"))
     with s.db() as db:
-        for oid, ticker, no, qty in (("cinf", "CINF", "0000926", 5), ("other", "ELV", "0000066", 22),
+        for oid, ticker, no, qty in ((CINF_ID, "CINF", "0000926", 5), (ELV_ID, "ELV", "0000066", 22),
                                      ("dva", "DVA", "0000183", 10)):
             db.execute("""INSERT INTO scanner_buy_orders (id, account_profile, market, currency, ticker, exchange,
                 quantity, price, state, order_number, broker_state, created_at, expires_at, sent_at, updated_at,
@@ -83,7 +85,7 @@ def snapshot(p):
         db.close()
 
 
-def run(p, days, tmp_path, *, suffix="715", price="183.45", ticker="CINF", note="정정 체결 확인", oid="cinf",
+def run(p, days, tmp_path, *, suffix="715", price="183.45", ticker="CINF", note="정정 체결 확인", oid=CINF_ID,
         clock=lambda: 2000.0):
     return apply(p, FakeEvidence(days), oid, suffix, price, ticker, note, tmp_path / "records", clock=clock)
 
@@ -91,7 +93,7 @@ def run(p, days, tmp_path, *, suffix="715", price="183.45", ticker="CINF", note=
 def test_check_matches_without_writing(path):
     before = snapshot(path)
     ev = FakeEvidence(ok_days())
-    proof = verify(read_row(path, "cinf"), ev, "715")
+    proof = verify(read_row(path, CINF_ID), ev, "715")
     assert proof["original_state"] == "MODIFIED"
     assert proof["replacement_order"] == "*715" and proof["original_order"] == "*926"
     assert proof["replacement_fill_price"] == "183.4500" and proof["filled_total"] == 5
@@ -105,7 +107,7 @@ def test_check_does_not_create_schema(tmp_path):
     bare = tmp_path / "other.sqlite3"
     sqlite3.connect(bare).close()
     with pytest.raises(ResolveRefused, match="읽을 수 없습니다"):
-        read_row(bare, "cinf")
+        read_row(bare, CINF_ID)
     db = sqlite3.connect(bare)
     assert db.execute("SELECT COUNT(*) FROM sqlite_master").fetchone()[0] == 0
 
@@ -113,7 +115,7 @@ def test_check_does_not_create_schema(tmp_path):
 def test_apply_resolves_only_that_row_and_keeps_positions(path, tmp_path):
     rows_before, positions_before = snapshot(path)
     out = run(path, ok_days(), tmp_path)
-    after = read_row(path, "cinf")
+    after = read_row(path, CINF_ID)
     details = json.loads(after["details"])
     assert after["state"] == "RESOLVED_MANUAL" and after["broker_state"] == "MODIFIED"
     assert details["keep"] == "me" and details["resolved_from"] == "SUBMITTED"
@@ -121,7 +123,7 @@ def test_apply_resolves_only_that_row_and_keeps_positions(path, tmp_path):
     assert details["remaining_quantity"] == 0
     rows_after, positions_after = snapshot(path)
     assert positions_after == positions_before
-    assert [r for r in rows_after if r[0] != "cinf"] == [r for r in rows_before if r[0] != "cinf"]
+    assert [r for r in rows_after if r[0] != CINF_ID] == [r for r in rows_before if r[0] != CINF_ID]
     before_rec, after_rec = (json.loads(open(f, encoding="utf-8").read()) for f in out["records"])
     assert before_rec["before"]["state"] == "SUBMITTED" and before_rec["evidence"]["replacement_order"] == "*715"
     assert after_rec["after"]["state"] == "RESOLVED_MANUAL"
@@ -158,7 +160,15 @@ OTHER_TICKER_SELL = dict(side="매도", ticker="ZZZZ")
     ({DAY: [original(), replacement(time_="23:40:00", cntr_time="23:40:01")]}, "수량·접수 시각·채널"),  # gap
     ({DAY: [original(), replacement(filled=3, remaining=2, status="접수")]}, "잔여"),      # still open
     ({DAY: [original(), replacement(filled=0, cancelled=5, status="취소완료")]}, "전량 체결"),
-    ({DAY: [original(), replacement(cntr_time="")]}, "전량 체결"),
+    ({DAY: [original(), replacement(cntr_time="")]}, "시각 형식"),
+    ({DAY: [original(), replacement(cntr_time="invalid")]}, "시각 형식"),
+    ({DAY: [original(), replacement(cntr_time="22:50:00")]}, "체결 시각"),            # fill before order
+    ({DAY: [original(), replacement(cntr_time="23:40:00")]}, "체결 시각"),            # fill > 1h after original
+    ({DAY: [original(), replacement(fill_price="999.0000")]}, "지정가보다 높습니다"),
+    ({DAY: [original(), replacement(), raw("0000903", side="매도", filled=1, time_="23:50:00", cntr_time="23:50:01",
+                                           price="190.0000")]}, "모순"),               # 무효주문 with a fill
+    ({DAY: [original(), replacement(), raw("0000904", side="매도", modified=5, time_="23:55:00",
+                                           price="190.0000")]}, "모순"),               # another modified row
     ({DAY: [original(), replacement(fill_price="0.0000")]}, "가격"),
     ({DAY: [original(), replacement(time_="22:00:00")]}, "정확히 1건"),                 # earlier order
     ({DAY: [original(), replacement(), raw("0000901", qty=1, remaining=1, time_="23:10:00", status="접수",
@@ -171,7 +181,7 @@ def test_refuses_without_writing(path, tmp_path, days, reason):
     before = snapshot(path)
     if reason is None:
         run(path, days, tmp_path)
-        assert read_row(path, "cinf")["state"] == "RESOLVED_MANUAL"
+        assert read_row(path, CINF_ID)["state"] == "RESOLVED_MANUAL"
         return
     with pytest.raises(ResolveRefused, match=reason):
         run(path, days, tmp_path)
@@ -182,26 +192,26 @@ def test_kst_midnight_ordering_uses_us_trading_day(path, tmp_path):
     # Original at KST 23:50 on DAY; HTS replacement after KST midnight is still on ord_dt=DAY.
     sent = datetime(2026, 10, 29, 23, 50, 0, tzinfo=KST).timestamp()
     db = sqlite3.connect(path)
-    db.execute("UPDATE scanner_buy_orders SET sent_at=? WHERE id='cinf'", (sent,))
+    db.execute("UPDATE scanner_buy_orders SET sent_at=? WHERE id=?", (sent, CINF_ID))
     db.commit()
     db.close()
     days = {DAY: [original(time_="23:50:00"), replacement(time_="00:20:00", cntr_time="00:20:01")]}
-    proof = verify(read_row(path, "cinf"), FakeEvidence(days), "715")
+    proof = verify(read_row(path, CINF_ID), FakeEvidence(days), "715")
     assert proof["replacement_gap_seconds"] == 30 * 60
     # A buy at KST 23:40 the same evening is earlier than the original, not a candidate.
     days[DAY].append(raw("0000800", filled=5, time_="23:40:00", cntr_time="23:40:01", status="체결완료"))
-    assert verify(read_row(path, "cinf"), FakeEvidence(days), "715")["replacement_order"] == "*715"
+    assert verify(read_row(path, CINF_ID), FakeEvidence(days), "715")["replacement_order"] == "*715"
     # Post-midnight original (ord_dt = previous US date) with an evening buy of the same day is refused.
     sent2 = datetime(2026, 10, 30, 0, 30, 0, tzinfo=KST).timestamp()
     db = sqlite3.connect(path)
-    db.execute("UPDATE scanner_buy_orders SET sent_at=? WHERE id='cinf'", (sent2,))
+    db.execute("UPDATE scanner_buy_orders SET sent_at=? WHERE id=?", (sent2, CINF_ID))
     db.commit()
     db.close()
     days2 = {DAY: [original(time_="00:30:00"),
                    raw("0000800", filled=5, time_="23:50:00", cntr_time="23:50:01", status="체결완료",
                        channel="영웅문Global")]}
     with pytest.raises(ResolveRefused, match="정확히 1건"):
-        verify(read_row(path, "cinf"), FakeEvidence(days2), "800")
+        verify(read_row(path, CINF_ID), FakeEvidence(days2), "800")
 
 
 def test_wrong_suffix_fill_price_and_format(path, tmp_path):
@@ -213,7 +223,7 @@ def test_wrong_suffix_fill_price_and_format(path, tmp_path):
     with pytest.raises(ResolveRefused, match="끝 3자리"):
         run(path, ok_days(), tmp_path, suffix="71")
     with pytest.raises(ResolveRefused, match="체결가를 지정"):
-        apply(path, FakeEvidence(ok_days()), "cinf", "715", None, "CINF", "n", tmp_path / "r")
+        apply(path, FakeEvidence(ok_days()), CINF_ID, "715", None, "CINF", "n", tmp_path / "r")
     assert snapshot(path) == before
 
 
@@ -221,13 +231,44 @@ def test_only_approved_rows(path, tmp_path):
     before = snapshot(path)
     with pytest.raises(ResolveRefused, match="승인된 정리 대상"):
         run(path, ok_days(), tmp_path, oid="dva", ticker="DVA")
-    assert snapshot(path) == before
+    # Same ticker, suffix and quantity under a different journal id is not approved.
+    db = sqlite3.connect(path)
+    db.execute("INSERT INTO scanner_buy_orders SELECT 'clone', account_profile, market, currency, scan_result_id,"
+               " ticker, name, exchange, quantity, price, state, order_number, broker_state, created_at,"
+               " expires_at, sent_at, updated_at, details FROM scanner_buy_orders WHERE id=?", (CINF_ID,))
+    db.commit()
+    db.close()
+    with pytest.raises(ResolveRefused, match="승인된 정리 대상"):
+        run(path, ok_days(), tmp_path, oid="clone")
+    row = read_row(path, CINF_ID)
+    row["quantity"] = 5.5
+    with pytest.raises(ResolveRefused, match="승인된 정리 대상"):
+        verify(row, FakeEvidence(ok_days()), "715")
+    snap = snapshot(path)
+    assert [r for r in snap[0] if r[0] != "clone"] == before[0] and snap[1] == before[1]
+
+
+def test_record_failure_after_commit_is_reported_as_changed(path, tmp_path, monkeypatch):
+    real = tool._write_new
+    calls = []
+
+    def flaky(p, payload):
+        calls.append(p)
+        if str(p).endswith("-after.json"):
+            raise OSError("disk full")
+        return real(p, payload)
+
+    monkeypatch.setattr(tool, "_write_new", flaky)
+    with pytest.raises(tool.RecordIncomplete, match="커밋됐지만"):
+        run(path, ok_days(), tmp_path)
+    assert read_row(path, CINF_ID)["state"] == "RESOLVED_MANUAL"
+    assert str(calls[0]).endswith("-before.json") and calls[0].exists()
 
 
 def test_lookup_failure_and_bad_rows_do_not_write(path, tmp_path):
     before = snapshot(path)
     with pytest.raises(KiwoomError):
-        apply(path, FakeEvidence({}, error=KiwoomError("연속조회 응답이 불완전")), "cinf", "715", "183.45",
+        apply(path, FakeEvidence({}, error=KiwoomError("연속조회 응답이 불완전")), CINF_ID, "715", "183.45",
               "CINF", "n", tmp_path / "r")
     bad = replacement()
     bad["crnc_code"] = "KRW"
@@ -263,7 +304,7 @@ def test_concurrent_change_after_verify_is_not_overwritten(path, tmp_path, monke
     def racing_verify(row, evidence, suffix, fill_price=None):
         proof = real_verify(row, evidence, suffix, fill_price)
         db = sqlite3.connect(path)
-        db.execute(f"UPDATE scanner_buy_orders SET {change} WHERE id='cinf'")
+        db.execute(f"UPDATE scanner_buy_orders SET {change} WHERE id=?", (CINF_ID,))
         db.commit()
         db.close()
         return proof
@@ -271,17 +312,17 @@ def test_concurrent_change_after_verify_is_not_overwritten(path, tmp_path, monke
     monkeypatch.setattr(tool, "verify", racing_verify)
     with pytest.raises(ResolveRefused, match="바뀌었습니다"):
         run(path, ok_days(), tmp_path)
-    assert read_row(path, "cinf")["state"] != "RESOLVED_MANUAL"
+    assert read_row(path, CINF_ID)["state"] != "RESOLVED_MANUAL"
 
 
 def test_records_are_never_overwritten(path, tmp_path):
     rec = tmp_path / "records"
     rec.mkdir()
-    (rec / "cinf-2000000-before.json").write_text("keep", encoding="utf-8")
+    (rec / f"{CINF_ID}-2000000-before.json").write_text("keep", encoding="utf-8")
     with pytest.raises(FileExistsError):
         run(path, ok_days(), tmp_path)
-    assert (rec / "cinf-2000000-before.json").read_text(encoding="utf-8") == "keep"
-    assert read_row(path, "cinf")["state"] == "SUBMITTED"
+    assert (rec / f"{CINF_ID}-2000000-before.json").read_text(encoding="utf-8") == "keep"
+    assert read_row(path, CINF_ID)["state"] == "SUBMITTED"
 
 
 def test_no_retry_and_no_order_apis():
