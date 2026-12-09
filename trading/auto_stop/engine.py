@@ -32,6 +32,7 @@ from trading.auto_stop.quotes import (MIN_AUTO_PRICE, consistent, is_jump,
                                       limit_price, reference_price, validate_detail)
 from trading.auto_stop.store import (UNRESOLVED, ClaimRefused, LeaseLost, ScannerJournalUnreadable, dec, stops_match,
                                      final_evidence)
+from trading.auto_stop.verify_lock import verify_block_db
 from trading.auto_stop.us_calendar import market_clock, ny_date, session_for
 from trading.kiwoom_orders import OrderRejected, OrderUnknown
 from trading.kiwoom_readonly import KiwoomError
@@ -1603,7 +1604,8 @@ class Engine:
                 return "scanner_buy_in_flight: 같은 계좌·종목 Scanner 미확정 매수"
         except ScannerJournalUnreadable as exc:
             return f"scanner_journal_unreadable: {exc}"
-        return None
+        # UST20001 1주 검증 매도와 같은 운영 저널 영속 선점 (verify_lock). 해석 불가 기록은 차단.
+        return verify_block_db(db, ticker)
 
     def _scanner_block(self, ticker):
         """LIVE 사전 검사용 (별도 읽기 트랜잭션). 최종 판단은 선점 트랜잭션 안의 게이트가 다시 한다."""
@@ -1774,6 +1776,10 @@ class Engine:
                 if block.startswith("scanner_buy_in_flight"):
                     self._alert(f"event:{ev['id']}:buy_in_flight:{mc.session.day}", "WARN",
                                 f"[자동손절] {pos['ticker']} 스캐너 매수 주문이 미확정이라 매도를 보류합니다.")
+                elif block.startswith("verify_"):
+                    self._alert(f"event:{ev['id']}:verify_lock:{mc.session.day}", "URGENT",
+                                f"[자동손절] {pos['ticker']} UST20001 1주 검증 매도가 같은 종목에서 진행 중(또는 잠금 기록 "
+                                f"해석 불가)이라 손절 매도를 보류합니다 — {block}. 검증 주문을 대조·종결하세요.")
                 return "blocked", block
         ev = self.store.event(ev["id"])
         pos = self.store.position(pos["id"])

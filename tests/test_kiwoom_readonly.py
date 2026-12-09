@@ -299,3 +299,35 @@ def test_domestic_quote_accepts_krx_alphanumeric_code():
     client = KiwoomReadOnlyClient(KiwoomConfig("key", "secret"), session)
     client.get_domestic_quote("token", ticker="0000D0")
     assert session.calls[0][1]["json"] == {"stk_cd": "0000D0"}
+
+
+# 2026-12-09 통합 11015cd 재리뷰 P1: 잔고 스냅샷은 완전하다는 증거가 있을 때만 complete=True (자동손절·account2·화면 공용).
+@pytest.mark.parametrize('method,key', [
+    ('get_account_balance', 'acnt_evlt_remn_indv_tot'),
+    ('get_overseas_account_balance', 'result_list'),
+])
+@pytest.mark.parametrize('pages,complete', [
+    ([(200, {'return_code': 0}, {})], True),
+    ([(200, {'return_code': '0'}, {'cont-yn': 'N'})], True),
+    ([(200, {'return_code': 0}, {'cont-yn': ''})], True),
+    ([(200, {'return_code': 0}, {'cont-yn': 'Y', 'next-key': 'k1'}), (200, {'return_code': 0}, {'cont-yn': 'N'})], True),
+    ([(206, {'return_code': 0}, {})], False),
+    ([(203, {'return_code': 0}, {'cont-yn': 'N'})], False),
+    ([(200, {'return_code': 0}, {'cont-yn': '?'})], False),
+    ([(200, {'return_code': 0}, {'cont-yn': 'n'})], False),
+    ([(200, {}, {})], False),
+    ([(200, {'return_code': None}, {})], False),
+    ([(200, {'return_code': False}, {})], False),
+    ([(200, {'return_code': 0}, {'cont-yn': 'Y', 'next-key': 'k1'}), (206, {'return_code': 0}, {})], False),
+    ([(200, {'return_code': 0}, {'cont-yn': 'Y', 'next-key': 'k1'}), (200, {}, {'cont-yn': 'N'})], False),
+    ([(200, {'return_code': 0}, {'cont-yn': 'Y', 'next-key': 'k1'}),
+      (200, {'return_code': 0}, {'cont-yn': 'Y', 'next-key': 'k1'})], False),       # 반복 next-key
+])
+def test_balance_complete_requires_http200_success_code_and_valid_final_cont_yn(monkeypatch, method, key, pages, complete):
+    monkeypatch.setattr('trading.kiwoom_readonly.time.sleep', lambda _: None)
+    session = _Session([_Response({**body, key: []}, status_code=status, headers=headers)
+                        for status, body, headers in pages])
+    client = KiwoomReadOnlyClient(KiwoomConfig('key', 'secret'), session)
+    result = getattr(client, method)('token')
+    assert result['complete'] is complete
+    assert len(session.calls) == len(pages)          # 반복 next-key 는 다시 요청하지 않고 멈춘다
