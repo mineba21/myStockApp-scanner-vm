@@ -166,8 +166,13 @@ def verify(row: dict, evidence, replacement_suffix: str, replacement_fill_price=
     for raw, n in same_ticker:
         if n["order_number"] == original_number:
             continue
-        clean = ((n["state"] == "FILLED" and n["filled_quantity"] == n["quantity"])
-                 or (n["state"] in ("CANCELLED", "REJECTED") and n["filled_quantity"] == 0))
+        q, f, rem, c, m = (quantity(raw.get(k)) for k in ("ord_qty", "cntr_qty", "ord_remnq", "cncl_qty", "mdfy_qty"))
+        status = raw.get("ord_stat_nm")
+        # 원본 상태명과 체결·잔여·취소·정정 수량을 함께 대조한다. 정규화 결과만 보지 않는다.
+        clean = rem == 0 and m == 0 and (
+            (status == "체결완료" and f == q and c == 0)              # 전량 체결
+            or (status in ("취소완료", "무효주문") and f == 0 and c == q)  # 전량 취소
+            or (status == "무효주문" and f == 0 and c == 0))           # 체결 없는 거부
         if not clean:
             raise ResolveRefused("같은 거래일 같은 종목에 상태와 수량이 모순되는 주문이 있습니다.")
     # 원주문 이후 같은 종목 매수는 수량과 상관없이 모두 후보다. 정확히 1건이어야 한다.
