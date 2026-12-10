@@ -391,9 +391,12 @@ class LiveStopSellBroker:
             raise BalanceUnavailable("잔고 조회가 완전하지 않습니다.")
         out = {}
         for row in balance.get("holdings", []):
-            ticker = str(row.get("stk_cd") or "").strip().upper()
-            if not ticker:
-                continue
+            # 종목을 식별할 수 없는 행은 건너뛰지 않는다: 그 행의 보유가 어느 종목인지 모르므로 조회 전체를 불완전으로 본다
+            # (2026-12-09 통합 1f0efa7 재리뷰 P1 — 건너뛰면 실제 보유 종목이 0주로 보인다). 완전한 빈 잔고(행 없음)는 정상.
+            raw = row.get("stk_cd")
+            ticker = raw.strip().upper() if isinstance(raw, str) else ""
+            if not ticker or any(ch.isspace() for ch in ticker):
+                raise BalanceUnavailable(f"종목을 식별할 수 없는 잔고 행이 있어 잔고를 확정할 수 없습니다 (stk_cd={raw!r}).")
             if ticker in out:
                 raise BalanceUnavailable(f"{ticker}: 잔고 행이 여러 개라 확정할 수 없습니다.")
             try:
@@ -401,6 +404,8 @@ class LiveStopSellBroker:
                 sellable = quantity(row.get("sell_alowq"))
             except Exception as exc:
                 raise BalanceUnavailable(f"{ticker}: 보유·매도가능 수량을 해석할 수 없습니다.") from exc
+            if held < 0 or sellable < 0:
+                raise BalanceUnavailable(f"{ticker}: 보유·매도가능 수량이 음수입니다.")
             try:
                 avg = _dec(row.get("frgn_stk_book_uv"))
             except Exception:
@@ -418,6 +423,10 @@ class LiveStopSellBroker:
             day = (now - timedelta(days=offset)).strftime("%Y%m%d")
             rows += [r for r in self.evidence.history(day) if r["ticker"] == ticker]
         return rows
+
+    def order_history(self, day) -> list:
+        """주문내역(ust21150) 하루치 전체 (읽기 전용). day=YYYYMMDD 는 ord_dt (미국 거래일). 불완전 조회는 예외."""
+        return self._auth_read("orders", lambda: self.evidence.history(day), f"orders:{day}")
 
     def sell(self, ticker, exchange, qty, price: Decimal):
         if self.orders is None:

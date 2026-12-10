@@ -9,6 +9,7 @@ BEGIN IMMEDIATE 로 커밋하므로, 두 쪽 중 먼저 커밋한 쪽을 나중 
   1. LIVE 미해결 자동손절 주문 (매도 SENDING·SUBMITTED·PARTIAL_FILLED·UNKNOWN, 취소 CANCEL_*) — 이벤트·포지션 상태와 무관
   2. LIVE 청산 이벤트 OPEN·CARRY_OVER·NEEDS_REVIEW
   3. LIVE 포지션 EXITING
+  0. UST20001 1주 검증 매도 잠금(auto_stop_runtime 'verify:lock:account1')이 같은 종목 — SHADOW·LIVE 무관 (실주문)
   4. 닫히지 않은 재주문·매도 대기 기록(auto_stop_runtime 의 replace_waiting:/order_block:, status ≠ closed).
      해제된 기록(JSON null)은 제외한다 (AutoStopStore.runtime_keys 와 같은 규칙). 해석할 수 없는 기록은 거부한다.
 SHADOW 행(가상 주문)은 실제 매수를 막지 않는다. 자동손절 스키마는 account1 미국 전용이다(CHECK 제약).
@@ -25,6 +26,7 @@ import sqlite3
 from dataclasses import asdict, dataclass
 
 from trading.auto_stop.store import UNRESOLVED, _in
+from trading.auto_stop.verify_lock import VerifyLockUnreadable, verify_lock_db
 
 ACCOUNT_PROFILE = "account1"
 REQUIRED_TABLES = ("auto_stop_positions", "auto_stop_exit_events", "auto_stop_orders", "auto_stop_runtime")
@@ -55,6 +57,8 @@ class BuyBlock:
     def message(self) -> str:
         head = (f"자동손절 저널을 확인할 수 없어 매수하지 않았습니다 (fail closed)"
                 if self.reason.startswith("auto_stop_journal_unreadable")
+                else "UST20001 1주 검증 매도가 진행 중이라 매수하지 않았습니다"
+                if self.reason == "ust20001_verify_in_flight"
                 else "자동손절 청산이 진행 중이라 매수하지 않았습니다")
         parts = [f"계좌 {self.account_profile}", f"종목 {self.ticker}"]
         if self.event_id is not None:
@@ -138,6 +142,14 @@ def auto_stop_buy_block_db(db, *, account_profile: str, ticker: str, live_enable
     ticker = str(ticker or "").strip().upper()
     if not _schema_present(db, live_enabled):
         return None
+    # UST20001 1주 검증 매도 영속 선점 (verify_lock): 같은 종목이면 차단, 기록 해석 불가는 fail closed.
+    try:
+        lock = verify_lock_db(db)
+    except VerifyLockUnreadable as exc:
+        raise AutoStopJournalUnreadable(str(exc)) from exc
+    if lock and str(lock["ticker"]).strip().upper() == ticker:
+        return BuyBlock("ust20001_verify_in_flight", account_profile, ticker,
+                        detail=f"검증 시도 #{lock.get('attempt')} {lock.get('state')}")
     try:
         r = db.execute(_ORDER_SQL, (ticker,)).fetchone()
         if r is not None:
