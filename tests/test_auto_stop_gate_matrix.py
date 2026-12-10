@@ -94,7 +94,8 @@ class Case:
         o = h.store.claim_sell(h.clock(), owner="setup", event_id=self.eid, kind="ORIGINAL", qty=10,
                                ref_price=Decimal("44"), ref_source="CUR", quote_as_of=h.clock(),
                                limit_price=Decimal("43.78"), settings=h.st, guard=lambda: None)
-        h.store.transition(o["id"], h.clock(), frm="SENDING", to="SUBMITTED", order_number="X1",
+        # 실주문 클라이언트는 숫자 번호만 접수한다 (비숫자 번호는 자동손절 외부 주문 판정에서 귀속 불명으로 차단)
+        h.store.transition(o["id"], h.clock(), frm="SENDING", to="SUBMITTED", order_number="1",
                            order_date="2026-11-23")
         h.store.transition(o["id"], h.clock(), frm="SUBMITTED", to="CANCELLED")   # 장 마감 후 소멸
         h.store.release_lease("setup", h.clock())
