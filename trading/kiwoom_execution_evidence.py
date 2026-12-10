@@ -10,6 +10,8 @@ from decimal import Decimal, InvalidOperation
 from zoneinfo import ZoneInfo
 import time
 
+import requests
+
 from trading.kiwoom_readonly import KiwoomError
 from trading.allocation_rebalance import UnavailableBroker, RebalanceBlocked
 
@@ -75,32 +77,48 @@ class ExecutionEvidence:
         return response
 
     def rows(self, api_id, payload):
+        """전체 페이지를 끝까지 읽은 결과만 반환한다. 다음은 모두 KiwoomError (빈 정상 목록으로 바꾸지 않는다):
+        HTTP 실패, JSON·응답 구조 오류, 성공 코드 없음, 응답 코드와 실제 행의 모순, 연속조회 누락·반복·중간 무자료.
+        정상 무자료(코드 20 + API 별 무자료 문구)는 HTTP 성공·첫 페이지·연속 없음·행 없음이 모두 맞을 때만 인정한다
+        (2026-12-08 Codex 재리뷰 89c7744 P1: HTTP 503 빈 목록, 코드 20 + 주문 행을 빈 성공으로 반환하던 문제)."""
         if api_id not in {'ust21150', 'ust21050', 'ust21110', 'ust31490'}:
             raise KiwoomError('허용되지 않은 조회 API')
         rows, seen = [], set()
         headers = {'Content-Type': 'application/json;charset=UTF-8',
                    'authorization': 'Bearer ' + self.token, 'api-id': api_id}
+        empty_phrase = {
+            'ust21050': '미체결내역이 없습니다',
+            'ust21150': '체결내역이 없습니다',
+        }.get(api_id)
         for page in range(self.max_pages):
             response = self._post_read_only(
                 self.client.config.base_url + ('/api/us/ordr' if api_id == 'ust31490' else '/api/us/acnt'),
                 headers, payload)
+            # HTTP 오류는 본문(무자료 코드 포함)과 무관하게 조회 실패다. 무자료 특례보다 먼저 확인한다.
+            try:
+                response.raise_for_status()
+            except requests.RequestException as exc:
+                raise KiwoomError(f"주문 검증 조회 HTTP 오류: {getattr(response, 'status_code', None)}") from exc
+            status = getattr(response, 'status_code', 200)
+            if type(status) is not int or status != 200:
+                raise KiwoomError(f'주문 검증 조회 HTTP 상태가 성공(200)이 아닙니다: {status!r}')
             try:
                 raw = response.json()
             except (TypeError, ValueError):
                 raw = None
-            # The real server reports an empty account result as code 20,
-            # rather than return_code=0 with result_list=[]. Accept only the
-            # exact API-specific no-data message; every other code 20 remains
-            # an error.
-            empty_phrase = {
-                'ust21050': '미체결내역이 없습니다',
-                'ust21150': '체결내역이 없습니다',
-            }.get(api_id)
-            if (empty_phrase and isinstance(raw, dict)
-                    and raw.get('return_code') in (20, '20')
-                    and empty_phrase in str(raw.get('return_msg') or '')):
+            if not isinstance(raw, dict):
+                raise KiwoomError('주문 검증 조회 응답 구조를 확인할 수 없습니다.')
+            # 실서버는 계좌 무자료를 return_code=0 + 빈 목록이 아니라 코드 20으로 준다. API 별 정확한 무자료 문구만
+            # 인정하고, 그 밖의 코드 20은 오류로 남긴다.
+            if empty_phrase and raw.get('return_code') in (20, '20') \
+                    and empty_phrase in str(raw.get('return_msg') or ''):
+                if raw.get('result_list') not in (None, []):
+                    raise KiwoomError('무자료 응답 코드와 실제 주문 행이 모순됩니다.')
                 if response.headers.get('cont-yn') not in (None, '', 'N'):
                     raise KiwoomError('무자료 응답에 잘못된 연속조회 표시가 있습니다.')
+                if page or rows:
+                    # 연속조회 중 무자료: 앞 페이지 행을 버리고 빈 결과로 끝내지 않는다 (불완전 조회).
+                    raise KiwoomError('연속조회 중 무자료 응답 — 전체 결과를 확정할 수 없습니다.')
                 return []
             data = self.client._parse_response(response, '주문 검증 조회')
             code = data.get('return_code')
@@ -155,6 +173,7 @@ class ExecutionEvidence:
                 'note': '개별 주문 조회 한도입니다. 종목별 한도를 합산하지 마세요. 전체 주문 예산 검증은 별도입니다.'}
 
     def history(self, day):
+        """하루치 주문내역. 한 행이라도 정규화할 수 없으면 행 순서와 무관하게 전체 조회 실패다 (부분 결과를 반환하지 않음)."""
         day = order_date(day)
         rows = self.rows('ust21150', {'ord_dt': day, 'query_tp': '1', 'slby_tp': '0',
                                     'stex_tp': '', 'stk_cd': '', 'oppo_trde_tp': '%', 'fr_ord_no': ''})

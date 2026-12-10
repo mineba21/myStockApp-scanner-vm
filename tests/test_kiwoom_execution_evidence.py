@@ -24,9 +24,9 @@ def service(*responses, **kw):
 def response(rows, **headers): return Response({'return_code': 0, 'result_list': rows}, headers)
 
 def row(**kw):
-    return dict(ord_no='000000123', crnc_code='USD', stk_cd='SPY', slby_tp_nm='매수',
-                ord_qty='10', cntr_qty='10', ord_remnq='0', cncl_qty='0', mdfy_qty='0',
-                ord_uv='100.0000', ord_time='22:30:00', ord_stat_nm='체결완료', **kw)
+    return {**dict(ord_no='000000123', crnc_code='USD', stk_cd='SPY', slby_tp_nm='매수',
+                   ord_qty='10', cntr_qty='10', ord_remnq='0', cncl_qty='0', mdfy_qty='0',
+                   ord_uv='100.0000', ord_time='22:30:00', ord_stat_nm='체결완료'), **kw}
 
 def intent():
     return dict(id='intent', order_number='123', ticker='SPY', side='BUY', quantity=10,
@@ -208,3 +208,80 @@ def test_resumed_intent_matches_broker_history_by_actual_send_time():
     assert service(response([sent_row])).lookup(resumed)['matched_intent_id'] == 'intent'
     # Without the send time, the 120-second identity window rejects the match.
     assert service(response([sent_row]), response([])).lookup(intent()) is None
+
+
+# 2026-12-08 Codex 코드 리뷰 5회차: 연속조회 중 무자료·뒤 페이지 실패 시 앞 페이지 증거 보존
+def _no_data(**headers):
+    return Response({'return_code': 20, 'return_msg': '체결내역이 없습니다'}, headers)
+
+
+def test_no_data_after_rows_page_is_incomplete_not_empty():
+    s = service(response([row()], **{'cont-yn': 'Y', 'next-key': 'k1'}), _no_data())
+    with pytest.raises(KiwoomError, match='연속조회 중 무자료'):
+        s.history('20260911')
+
+
+def test_no_data_on_first_page_is_still_empty():
+    assert service(_no_data()).history('20260911') == []
+
+
+# 2026-12-08 Codex 재리뷰 89c7744: HTTP·응답 본문 검증. 정상 무자료는 HTTP 성공·첫 페이지·연속 없음·행 없음일 때만.
+def _http(status, body, **headers):
+    r = requests.Response()
+    r.status_code = status
+    r._content = __import__('json').dumps(body).encode()
+    r.headers.update(headers)
+    return r
+
+
+@pytest.mark.parametrize('status', [500, 503, 429, 404])
+def test_http_error_with_no_data_body_is_failure_not_empty(status):
+    body = {'return_code': 20, 'return_msg': '체결내역이 없습니다', 'result_list': []}
+    with pytest.raises(KiwoomError, match='HTTP'):
+        service(_http(status, body), rate_limit_delays=()).history('20260911')
+
+
+def test_non_200_success_status_is_failure():
+    with pytest.raises(KiwoomError, match='200'):
+        service(_http(204, {'return_code': 0, 'result_list': []})).history('20260911')
+
+
+def test_no_data_code_with_order_rows_is_contradiction():
+    open_row = row(ord_stat_nm='접수', cntr_qty='0', ord_remnq='10')
+    body = {'return_code': 20, 'return_msg': '체결내역이 없습니다', 'result_list': [open_row]}
+    with pytest.raises(KiwoomError, match='모순'):
+        service(_http(200, body)).history('20260911')
+
+
+def test_real_http_200_no_data_is_empty():
+    body = {'return_code': 20, 'return_msg': '체결내역이 없습니다', 'result_list': []}
+    assert service(_http(200, body)).history('20260911') == []
+    assert service(_http(200, {'return_code': 20, 'return_msg': '체결내역이 없습니다'})).history('20260911') == []
+
+
+@pytest.mark.parametrize('body', [None, [], 'text'])
+def test_unstructured_body_is_failure(body):
+    r = requests.Response()
+    r.status_code = 200
+    r._content = (b'not json' if body is None else __import__('json').dumps(body).encode())
+    with pytest.raises(KiwoomError):
+        service(r).history('20260911')
+
+
+@pytest.mark.parametrize('malformed_first', [True, False])
+def test_malformed_row_fails_whole_history_regardless_of_order(malformed_first):
+    good = row(ord_stat_nm='접수', cntr_qty='0', ord_remnq='10')
+    bad = row(ord_no='000000777', stk_cd='OTHER', ord_time='--')
+    rows = [bad, good] if malformed_first else [good, bad]
+    with pytest.raises(KiwoomError, match='주문 시각'):
+        service(response(rows)).history('20260911')
+
+
+@pytest.mark.parametrize('second', ['timeout', 'no_data', 'repeat_key', 'bad_cont'])
+def test_incomplete_pagination_is_failure_not_partial(second):
+    first = response([row()], **{'cont-yn': 'Y', 'next-key': 'k1'})
+    nxt = {'timeout': requests.Timeout(), 'no_data': _no_data(),
+           'repeat_key': response([row(ord_no='000000124')], **{'cont-yn': 'Y', 'next-key': 'k1'}),
+           'bad_cont': response([row(ord_no='000000124')], **{'cont-yn': 'X'})}[second]
+    with pytest.raises((KiwoomError, requests.Timeout)):
+        service(first, nxt).history('20260911')

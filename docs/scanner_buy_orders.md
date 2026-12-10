@@ -36,6 +36,14 @@ account2 ETF 차액 재분배 흐름과는 코드·저널·설정 스위치가 �
 2. **전송** `POST /api/scanner-orders/buy/{id}/execute {confirmation_ticker}`
    - 사용자가 종목코드를 직접 입력해야 한다. 해당 시장의 전송 스위치가 꺼져 있으면 503.
    - `PREPARED → SENDING`을 조건부 UPDATE로 커밋한 뒤에만 진행한다(중복 클릭·다중 worker 방지).
+     이 선점은 `BEGIN IMMEDIATE` 쓰기 잠금 안에서 하고, 미리보기 만료는 잠금을 얻은 뒤 다시 읽은 시각으로
+     판정한다(잠금 대기 중 만료된 미리보기는 보내지 않는다).
+   - account1 미국: 같은 선점 트랜잭션에서 같은 종목의 자동손절 청산 진행 여부를 확인한다. 트리거부터 청산 완료·
+     미확정 해소까지(LIVE 미해결 주문·취소, 이벤트 OPEN/CARRY_OVER/NEEDS_REVIEW, 포지션 EXITING, 열린 재주문 대기
+     기록) 진행 중이면 `BLOCKED`로 바꾸고 409로 사유·청산 이벤트 ID·상태를 돌려준다(브로커 호출 0회). 자동손절
+     저널을 확인할 수 없으면 거부한다(fail closed). 상세: `docs/auto_stop_sell.md` "반대 방향 경쟁".
+     미리보기 단계도 같은 판정을 먼저 보여준다. account4·국내는 해당하지 않는다.
+   - 저널 잠금 대기 초과·I/O 오류로 선점을 못 하면 주문하지 않고 409로 안내한다(미리보기는 `PREPARED` 유지).
    - 같은 계좌·종목에 `SENDING`/`UNKNOWN`이 있으면 유일 인덱스로 거부한다.
    - 전송 직전 주문가능수량을 다시 확인한다. 실패하거나 수량이 줄면 `BLOCKED`(주문 미전송).
    - 그 사이 사용자가 이 요청을 수동 정리했다면(`SENDING`이 아님) 전송하지 않는다.
@@ -76,12 +84,24 @@ ETF·ETN 호가단위(2,000원 미만 1원, 이상 5원)는 같은 가격대 주
 
 | 변수 | 기본 | 의미 |
 |---|---|---|
-| `ACCOUNT1_ORDER_ENABLED` | `false` | 미국(account1) 전송 스위치 |
+| `ACCOUNT1_ORDER_ENABLED` | `false` | 미국(account1) 계좌 전송 스위치. S01 자동손절 LIVE도 이 값을 쓴다 |
+| `SCANNER_US_BUY_ENABLED` | `false` | **Scanner 미국 수동 매수 전용** 스위치 (2026-12-06 추가). 미국 매수는 `ACCOUNT1_ORDER_ENABLED`와 이 값이 모두 `true`여야 전송한다 |
 | `ACCOUNT4_ORDER_ENABLED` | `false` | 국내(account4) 전송 스위치. account1과 독립 |
 | `KIWOOM_TRADING_ENABLED` | `false` | 기존 실주문 공통 스위치. 시장 스위치와 함께 `true`여야 전송한다 |
 | `KIWOOM_WEB_ENABLED` | `false` | 실계좌 조회 연결. 미리보기에도 필요하다 |
 | `SCANNER_ORDER_JOURNAL_PATH` | 없음 | 영속 로컬 디스크의 전용 SQLite 절대경로. 모든 worker가 같은 파일. account2 저널과 다른 파일 |
 | `SCANNER_ORDER_RESERVE_BPS` | `100` | 주문가능수량 계산 여유금 |
+
+### 미국 수동 매수 권한과 S01 자동손절 권한 분리 (2026-12-06 사용자 결정)
+
+S01 자동손절 LIVE는 `KIWOOM_TRADING_ENABLED`와 `ACCOUNT1_ORDER_ENABLED`를 켜야 한다. 예전에는 그 두 값만으로 Scanner 미국 수동 매수도 함께 열렸다. 이제 미국 수동 매수에는 `SCANNER_US_BUY_ENABLED=true`가 **추가로** 필요하다.
+
+- 정책 함수는 `trading/order_permissions.py` 하나다. UI·API 표시(`capabilities`, `execution_enabled`), 라우트 전송 전 차단, 실제 전송 직전(`Account1LiveBroker.buy`, 증권사 호출 전)이 모두 이 함수를 같은 기준으로 호출 시점에 다시 확인한다.
+- 전송 직전에 권한이 없으면 증권사로 요청을 보내지 않는다. 서비스는 이 주문을 `BLOCKED`(미전송 확정)로 기록하고 `UNKNOWN`으로 두지 않는다.
+- 전용 스위치는 추가 조건일 뿐이다. 공통 안전장치(`KIWOOM_TRADING_ENABLED`)와 계좌 스위치를 대신하지 않는다.
+- 국내(account4) 조건, account2 재분배(`ALLOCATION_EXECUTION_MODE`), 자동손절 매도 경로(`trading/auto_stop`)는 바뀌지 않는다. 자동손절 매도 경로는 이 스위치를 보지 않는다.
+- 미리보기는 지금처럼 스위치와 무관하게 동작한다(전송 없음).
+- **배포 시 하위 호환**: 지금 미국 수동 매수를 쓰고 있다면, 배포와 함께 `SCANNER_US_BUY_ENABLED=true`를 넣어야 기존 동작이 유지된다. 값이 없으면 미국 수동 매수만 꺼지는 쪽(안전한 쪽)으로 바뀐다.
 
 미리보기는 시장 스위치가 꺼져 있어도 동작한다(주문 미전송). 운영 VM은 이미
 `KIWOOM_TRADING_ENABLED=true`(account2 재분배)이므로, 이 코드를 배포해도 시장 스위치를 켜기 전에는
@@ -118,7 +138,7 @@ ETF·ETN 호가단위(2,000원 미만 1원, 이상 5원)는 같은 가격대 주
 
 ## 하지 않는 것
 
-- 취소·정정·매도: 화면에 없다. 키움 앱에서 처리한다. (account1 미국 보유종목의 S01 손절 자동 매도는 별도 기능이며 `docs/auto_stop_sell.md`를 따른다. 이 매수 경로의 정책은 바뀌지 않는다.)
+- 취소·정정·매도: 화면에 없다. 키움 앱에서 처리한다. (account1 미국 보유종목의 S01 손절 자동 매도는 별도 기능이며 `docs/auto_stop_sell.md`를 따른다. 이 매수 경로에는 같은 종목 청산 진행 중 매수 차단만 추가됐다(2026-12-05, 위 2. 전송).)
 - 체결 후 보유종목/거래일지/손절가 자동 기록: 하지 않는다. 체결 여부는 `체결 확인`으로만 본다.
 - NXT·SOR·시간외 주문: 국내는 KRX 정규 지정가만 쓴다.
 
