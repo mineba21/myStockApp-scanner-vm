@@ -260,7 +260,7 @@ LIVE 전송은 다음을 **모두** 충족해야 한다. 주문·취소 직전�
 - `AUTO_STOP_US_MODE=LIVE`
 - `KIWOOM_WEB_ENABLED=true`
 - `KIWOOM_TRADING_ENABLED=true`
-- `ACCOUNT1_ORDER_ENABLED=true`
+- `ACCOUNT1_ORDER_ENABLED=true` (이 값만으로 Scanner 미국 수동 매수는 열리지 않는다. 수동 매수에는 별도 `SCANNER_US_BUY_ENABLED`가 필요하다: docs/scanner_buy_orders.md)
 - `SCANNER_ORDER_JOURNAL_PATH` 설정
 - account1 프로필이 `mode=real`이고 `REAL_BASE_URL`
 - 전체 긴급 중지가 꺼져 있음

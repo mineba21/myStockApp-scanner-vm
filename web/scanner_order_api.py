@@ -24,13 +24,14 @@ from trading.scanner_buy_orders import (
     ScannerBuyOrders,
 )
 from trading.kiwoom_readonly import KiwoomConfig, KiwoomReadOnlyClient
+from trading.order_permissions import scanner_buy_block_reason
 from web.kiwoom_holdings import _get_token
 
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/scanner-orders", tags=["scanner-orders"])
 
-ENABLE_FLAG_BY_MARKET = {"US": "ACCOUNT1_ORDER_ENABLED", "KR": "ACCOUNT4_ORDER_ENABLED"}
+ENABLE_FLAG_BY_MARKET = {"US": "ACCOUNT1_ORDER_ENABLED", "KR": "ACCOUNT4_ORDER_ENABLED"}   # 계좌 스위치 (참고용)
 BROKER_BY_MARKET = {"US": Account1LiveBroker, "KR": Account4LiveBroker}
 
 
@@ -57,13 +58,9 @@ def _journal_path() -> str:
 
 
 def disabled_reason(market: str) -> str | None:
+    """UI·API 표시와 전송 전 차단. 실제 전송 직전에도 같은 정책(trading/order_permissions)을 다시 확인한다."""
     spec = MARKETS[market]
-    if not (_flag("KIWOOM_WEB_ENABLED") and _flag("KIWOOM_TRADING_ENABLED")
-            and _flag(ENABLE_FLAG_BY_MARKET[market]) and _journal_path()):
-        return (f"{spec['account_name']}({spec['account_profile']}) 주문 전송이 꺼져 있습니다. "
-                f"KIWOOM_TRADING_ENABLED와 {ENABLE_FLAG_BY_MARKET[market]}가 모두 true이고 "
-                "SCANNER_ORDER_JOURNAL_PATH가 설정되어야 합니다.")
-    return None
+    return scanner_buy_block_reason(market, f"{spec['account_name']}({spec['account_profile']})")
 
 
 def _reserve_bps() -> int:
