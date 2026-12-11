@@ -152,6 +152,29 @@ class OAuthTests(unittest.TestCase):
         import time
         expires=self.client_expires()  # not revived by the failed attempts
         self.assertTrue(expires is None or expires<time.time())
+    def expire_after_client_lookup(self):
+        # The client is valid when the token endpoint authenticates it and
+        # expires before issue() runs in the next transaction.
+        import time
+        lookup=self.provider.get_client
+        async def get_client(client_id):
+            client=await lookup(client_id); self.set_client_expires(time.time()-1); return client
+        self.provider.get_client=get_client
+    def grant_rows(self):
+        with self.provider.db() as db:
+            return sorted(tuple(r) for r in db.execute("SELECT kind,key,data,expires,family FROM objects WHERE kind!='client'"))
+    def test_client_expiring_at_code_exchange_gets_no_tokens(self):
+        code=self.approve(); before=self.grant_rows()
+        self.expire_after_client_lookup()
+        r=self.exchange(code); self.assertEqual(r.status_code,400,r.text)
+        self.assertEqual(r.json()['error'],'invalid_client')
+        self.assertEqual(self.grant_rows(),before)  # no token stored, code deletion rolled back
+    def test_client_expiring_at_refresh_gets_no_tokens(self):
+        token=self.exchange(self.approve()).json(); before=self.grant_rows()
+        self.expire_after_client_lookup()
+        r=self.refresh(token['refresh_token']); self.assertEqual(r.status_code,400,r.text)
+        self.assertEqual(r.json()['error'],'invalid_client')
+        self.assertEqual(self.grant_rows(),before)  # family kept, no "used" marker, no new tokens
 
     def start_flow(self):
         a=self.authorize(); page=self.client.get(a.headers['location'])
