@@ -119,3 +119,12 @@ Claude의 기본 도구 권한 설정에 따라 각 조회 전에 사용자 승�
 Sites 소스 변경·재배포는 필요하지 않았다. 실주문과 운영 DB를 이용한 테스트는 하지 않았다.
 원장 총손익은 증권사 합계값을 그대로 사용한다. 같은 조회의 행별 손익 합과 각각
 USD 0.07/0.02 차이가 남아 있으며, 증권사 내부 수수료/반올림 방식 때문이라고 단정하지 않는다.
+
+## 원격 OAuth Client 만료 정책 (2026-12-11)
+
+- 계좌현황 MCP는 스캐너와 같은 `integrations/scanner_mcp/remote.py`를 쓰므로 같은 정책이 적용된다
+  (원인·수정 내용은 `docs/scanner_read_mcp.md`의 같은 절).
+- 토큰 발급(code 교환·refresh) 때마다 Client 만료를 지금 + 90일로 연장한다. 90일 동안 토큰 발급이 없으면 만료되어 다시 연결해야 한다.
+- 수정 전 코드에서는 2026-09-15 등록 Client가 2026-12-14 전후로 만료된다(이후 재등록이 없었다면). 그 전에 배포하지 못했으면 앱에서 다시 연결한다.
+- 배포: `remote.py`를 `/opt/mystockapp-portfolio-mcp/`에 복사하고 `mystockapp-portfolio-mcp`만 재시작한다.
+  `mystockapp-scanner` 재시작은 필요 없다. OAuth DB·토큰·승인 암호는 건드리지 않는다.

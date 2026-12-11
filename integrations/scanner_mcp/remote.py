@@ -89,7 +89,7 @@ class OwnerProvider:
         with self.db() as db:
             if db.execute("SELECT count(*) FROM objects WHERE kind='client'").fetchone()[0]>=500:
                 raise RegistrationError('invalid_client_metadata','Registration capacity reached')
-            self.put(db,'client',client_info.client_id,client_info.model_dump(mode='json'),time.time()+86400*90)
+            self.put(db,'client',client_info.client_id,client_info.model_dump(mode='json'),time.time()+self.CLIENT_TTL)
 
     async def authorize(self, client, params):
         if params.resource != self.resource or set(params.scopes or [])!={self.scope}:
@@ -179,7 +179,15 @@ class OwnerProvider:
         with self.db() as db: data=self.get(db,'code',authorization_code)
         return AuthorizationCode(code=authorization_code,**data) if data and data['client_id']==client.client_id else None
 
+    # DCR clients are told nothing about expiry and reuse their client_id, so a
+    # registration fixed at 90 days broke live connections. Each token grant
+    # (code exchange or refresh) renews it; unused clients still expire.
+    CLIENT_TTL = 86400*90
+
     def issue(self, db, client_id, family=None):
+        now=time.time()
+        db.execute("UPDATE objects SET expires=? WHERE kind='client' AND key=? AND expires>?",
+                   (now+self.CLIENT_TTL,digest(client_id),now))
         family=family or secrets.token_hex(16)
         access,refresh=secrets.token_urlsafe(32),secrets.token_urlsafe(32)
         expires=int(time.time())
