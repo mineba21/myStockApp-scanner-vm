@@ -60,7 +60,11 @@ class OwnerProvider:
             db.row_factory=sqlite3.Row
             db.execute('PRAGMA synchronous=FULL')
             db.execute('BEGIN IMMEDIATE')
-            yield db
+            try: yield db
+            except TokenError as error:
+                # Rolled back by sqlite3. The SDK error is a frozen dataclass and
+                # contextlib cannot reset its traceback (500 instead of 400).
+                raise TokenError(error.error,error.error_description) from None
 
     def put(self, db, kind, key, data, expires, family=''):
         db.execute('DELETE FROM objects WHERE expires < ?', (time.time(),))
@@ -89,7 +93,7 @@ class OwnerProvider:
         with self.db() as db:
             if db.execute("SELECT count(*) FROM objects WHERE kind='client'").fetchone()[0]>=500:
                 raise RegistrationError('invalid_client_metadata','Registration capacity reached')
-            self.put(db,'client',client_info.client_id,client_info.model_dump(mode='json'),time.time()+86400*90)
+            self.put(db,'client',client_info.client_id,client_info.model_dump(mode='json'),time.time()+self.CLIENT_TTL)
 
     async def authorize(self, client, params):
         if params.resource != self.resource or set(params.scopes or [])!={self.scope}:
@@ -179,7 +183,19 @@ class OwnerProvider:
         with self.db() as db: data=self.get(db,'code',authorization_code)
         return AuthorizationCode(code=authorization_code,**data) if data and data['client_id']==client.client_id else None
 
+    # DCR clients are told nothing about expiry and reuse their client_id, so a
+    # registration fixed at 90 days broke live connections. Each token grant
+    # (code exchange or refresh) renews it; unused clients still expire.
+    # The client lookup runs in an earlier transaction, so recheck here: if it
+    # expired meanwhile, raise and roll back every change of this grant. Tokens
+    # (1 h / 30 d) never outlive the 90-day client they renewed.
+    CLIENT_TTL = 86400*90
+
     def issue(self, db, client_id, family=None):
+        now=time.time()
+        renewed=db.execute("UPDATE objects SET expires=? WHERE kind='client' AND key=? AND expires>?",
+                           (now+self.CLIENT_TTL,digest(client_id),now)).rowcount
+        if renewed!=1: raise TokenError('invalid_client','Client registration expired')
         family=family or secrets.token_hex(16)
         access,refresh=secrets.token_urlsafe(32),secrets.token_urlsafe(32)
         expires=int(time.time())

@@ -128,3 +128,15 @@ SDK는 공식 Python SDK 1.26.0을 별도 requirements에 고정했다.
 
 검증 결과: 전체 격리 테스트 551개 통과. 별도 MCP stdio smoke 테스트 통과
 (프로토콜 초기화·3개 조회 도구·오류 인자·리다이렉트 차단 포함).
+
+## 원격 OAuth Client 만료 정책 (2026-12-11)
+
+- 원인: 원격 MCP(`integrations/scanner_mcp/remote.py`)는 자동 등록(DCR) Client를 등록 시점 + 90일로 고정 저장했다.
+  사용해도 연장되지 않아 2026-12-11 ChatGPT 연결이 `Client ID '...' not found`로 끊겼다. 서버는 Client 만료를
+  알리지 않으므로 앱이 기존 Client ID를 재사용하는 것은 정상 동작이다. 배포·재시작과는 무관하다(OAuth DB는 SQLite 파일로 유지).
+- 수정: 토큰 발급(authorization code 교환·refresh) 때마다 해당 Client 만료를 지금 + 90일로 연장한다.
+  연장과 발급은 한 트랜잭션이며, 발급 시점에 이미 만료된 Client면 `invalid_client`로 거부하고 아무것도 커밋하지 않는다.
+  90일 동안 토큰 발급이 없는 Client는 기존처럼 만료된다. 이미 만료·삭제된 Client는 복구하지 않으며 앱에서 다시 연결해야 한다.
+- 배포: `/opt` 설치본만 갱신한다. `remote.py`를 `/opt/mystockapp-mcp/`에 복사하고 `mystockapp-mcp`,
+  `mystockapp-mcp-domain`만 재시작한다. `mystockapp-scanner` 재시작은 필요 없다. OAuth DB·토큰·승인 암호는 건드리지 않는다.
+  계좌현황 MCP도 같은 파일을 쓴다(`docs/portfolio_read_mcp.md`).

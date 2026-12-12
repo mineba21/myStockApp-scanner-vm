@@ -124,6 +124,58 @@ class OAuthTests(unittest.TestCase):
             db.execute("UPDATE objects SET expires=0 WHERE kind='access'")
         self.assertEqual(self.client.post('/mcp',json={},headers={'Authorization':'Bearer '+token}).status_code,401)
 
+    def client_expires(self):
+        with self.provider.db() as db:
+            row=db.execute("SELECT expires FROM objects WHERE kind='client' AND key=?",(digest(self.cid),)).fetchone()
+        return row[0] if row else None
+    def set_client_expires(self,value):
+        with self.provider.db() as db:
+            db.execute("UPDATE objects SET expires=? WHERE kind='client' AND key=?",(value,digest(self.cid)))
+    def test_token_grants_extend_client_registration(self):
+        import time
+        ttl=OwnerProvider.CLIENT_TTL
+        # Close to the original 90-day end: a code exchange renews it.
+        code=self.approve(); self.set_client_expires(time.time()+60)
+        token=self.exchange(code); self.assertEqual(token.status_code,200,token.text)
+        self.assertGreater(self.client_expires(),time.time()+ttl-60)
+        # A refresh near the renewed end renews it again.
+        self.set_client_expires(time.time()+60)
+        r=self.refresh(token.json()['refresh_token']); self.assertEqual(r.status_code,200,r.text)
+        self.assertGreater(self.client_expires(),time.time()+ttl-60)
+        self.assertEqual(self.authorize().status_code,302)
+    def test_unused_client_still_expires(self):
+        token=self.exchange(self.approve()).json()
+        self.set_client_expires(1)  # 90 days passed without any token grant
+        r=self.authorize(); self.assertEqual(r.status_code,400)
+        self.assertIn('not found',r.text)
+        self.assertEqual(self.refresh(token['refresh_token']).status_code,401)
+        import time
+        expires=self.client_expires()  # not revived by the failed attempts
+        self.assertTrue(expires is None or expires<time.time())
+    def expire_after_client_lookup(self):
+        # The client is valid when the token endpoint authenticates it and
+        # expires before issue() runs in the next transaction.
+        import time
+        lookup=self.provider.get_client
+        async def get_client(client_id):
+            client=await lookup(client_id); self.set_client_expires(time.time()-1); return client
+        self.provider.get_client=get_client
+    def grant_rows(self):
+        with self.provider.db() as db:
+            return sorted(tuple(r) for r in db.execute("SELECT kind,key,data,expires,family FROM objects WHERE kind!='client'"))
+    def test_client_expiring_at_code_exchange_gets_no_tokens(self):
+        code=self.approve(); before=self.grant_rows()
+        self.expire_after_client_lookup()
+        r=self.exchange(code); self.assertEqual(r.status_code,400,r.text)
+        self.assertEqual(r.json()['error'],'invalid_client')
+        self.assertEqual(self.grant_rows(),before)  # no token stored, code deletion rolled back
+    def test_client_expiring_at_refresh_gets_no_tokens(self):
+        token=self.exchange(self.approve()).json(); before=self.grant_rows()
+        self.expire_after_client_lookup()
+        r=self.refresh(token['refresh_token']); self.assertEqual(r.status_code,400,r.text)
+        self.assertEqual(r.json()['error'],'invalid_client')
+        self.assertEqual(self.grant_rows(),before)  # family kept, no "used" marker, no new tokens
+
     def start_flow(self):
         a=self.authorize(); page=self.client.get(a.headers['location'])
         return {k:re.search('name="'+k+'" value="([^"]+)"',page.text).group(1) for k in ('flow','csrf')}
