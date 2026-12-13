@@ -1,0 +1,444 @@
+"""Codex 독립 리뷰(157ffad) 재현 테스트: P1 4건·P2 3그룹. 가짜 시계·가짜 시장·임시 저널만 쓴다.
+
+각 테스트는 수정 전 157ffad 에서 실패(결함 재현)하고 수정 후 통과해야 한다. 새 API 가 없어서 나는 오류는
+결함 재현으로 세지 않는다 (그런 테스트는 기존 공개 동작만으로 결함을 관찰하도록 작성했다).
+"""
+from __future__ import annotations
+
+import pytest
+
+from tests.test_auto_buy_us_engine import TUE, Env, at
+from trading.auto_buy_us.store import Store
+
+
+@pytest.fixture
+def env(tmp_path):
+    e = Env(tmp_path)
+    yield e
+    e.lock.close()
+    e.session.close()
+    e.eng.dispose()
+
+
+# ── P1-1: lease 상실 후 원장 쓰기 ─────────────────────────────────────
+# Lease·fencing 은 수명 flock 으로 바뀌었다(작업 3). 실행권·프로세스 종료 복구는 test_auto_buy_us_worker /
+# test_auto_buy_us_restart 가 확인한다. 알림 재전송 규칙은 작업 10 에서 다시 쓴다.
+
+def test_p1_read_connection_is_query_only(env):
+    import sqlite3
+    with pytest.raises(sqlite3.OperationalError):
+        with env.store.read() as db:
+            Store.set_runtime(db, "probe", 1)
+
+
+# ── P1-2: 마감 이월 실패 후 전날 매도 체결 ────────────────────────────
+# 가상 매도 주문·이월이 없어졌다(단순화 작업 8): 손절은 손절가 이하 첫 유효 시세로 즉시 STOP_EXIT 청산한다
+# (tests/test_auto_buy_us_stop.py). "마감 실패 뒤 신규 계획" 요구사항은 작업 10 의 계획 보류 테스트가 확인한다.
+
+from decimal import Decimal as D  # noqa: E402
+
+
+# ── P1-3: 개장 30분 기한을 주문 생성 시점에 다시 검사 ─────────────────
+
+def test_p1_quote_returning_after_open_deadline_does_not_start_buy(env):
+    env.plan_monday(("AAA",))
+    env.market.set_price("AAA", 100)
+
+    def slow(kind, ticker):
+        if kind == "quote":
+            env.clock.advance(2)                      # 09:59:59 에 보낸 조회가 10:00:01 에 돌아온다
+    env.market.hook = slow
+    env.tick(at(TUE, 9, 59, 59))
+    buys = env.orders(side="BUY", ticker="AAA")
+    assert all(o["state"] != "WORKING" for o in buys)
+    assert {(o["state"], o["end_reason"]) for o in buys} == {("NOT_STARTED", "NO_VALID_QUOTE_30M")}
+
+
+def test_p1_quote_returning_before_deadline_still_starts(env):
+    env.plan_monday(("AAA",))
+    env.market.set_price("AAA", 100)
+    env.tick(at(TUE, 9, 59, 50))
+    assert {o["state"] for o in env.orders(side="BUY", ticker="AAA")} == {"WORKING"}
+
+
+def test_p1_started_order_may_fill_after_open_deadline(env):
+    """이미 정상 개시된 WORKING 매수는 기한 뒤에도 만료 시각까지 체결될 수 있다 (개시 기한 ≠ 체결 허용 기간)."""
+    env.plan_monday(("AAA",))
+    env.market.set_price("AAA", 100)
+    env.tick(at(TUE, 9, 59, 50))
+    env.tick(at(TUE, 10, 5))
+    assert {o["state"] for o in env.orders(side="BUY", ticker="AAA")} == {"FILLED"}
+
+
+@pytest.mark.parametrize("signal_day,trade_day", [
+    ((2026, 11, 25), (2026, 11, 27)),     # 추수감사절 다음 날 조기폐장일
+    ((2026, 3, 6), (2026, 3, 9)),         # DST 시작 다음 거래일 (뉴욕 09:30 = UTC 13:30)
+])
+def test_p1_open_deadline_on_early_close_and_dst_days(env, signal_day, trade_day):
+    from datetime import date
+    sd, td = date(*signal_day), date(*trade_day)
+    env.scan(sd, ["AAA"])
+    env.market.exchanges["AAA"] = "NAS"
+    env.tick(at(sd, 17))
+    env.market.set_price("AAA", 100)
+    env.market.hook = lambda kind, ticker: env.clock.advance(2) if kind == "quote" else None
+    env.tick(at(td, 9, 59, 59))
+    buys = env.orders(side="BUY", ticker="AAA")
+    assert buys and {o["state"] for o in buys} == {"NOT_STARTED"}
+
+
+# ── P1-4: SHADOW 자체 호출 제한을 실제 전송 단위로 ─────────────────────
+
+from tests.auto_buy_us_fakes import FakeClock, FakeKiwoomAdapter, kst_ts, orderbook  # noqa: E402
+
+
+def _settings():
+    from trading.auto_buy_us.settings import Settings
+    return Settings(mode="SHADOW", mode_block=None, journal_path="", kill=False)
+
+
+def test_p1_peak_boundary_rechecked_after_spacing_wait():
+    """08:59:59 호출 뒤 간격 대기(1초)를 마치면 09:00:00 이다 → 보내지 않는다."""
+    from trading.auto_buy_us.limiter import BudgetExhausted, CallBudget
+    clock = FakeClock(kst_ts(2026, 11, 24, 8, 59, 59))
+    budget = CallBudget(_settings(), clock=clock, sleep=clock.sleep)
+    budget.start_tick()
+    budget.acquire("usa20101")
+    clock.advance(0.5)                                  # 08:59:59.5 → 0.5초 대기 후 09:00:00.0
+    with pytest.raises(BudgetExhausted):
+        budget.acquire("usa20101")
+    assert budget.calls_this_tick == 1
+
+
+class _RedirectAdapter(FakeKiwoomAdapter):
+    """첫 응답이 302 (Location: 같은 호스트)."""
+
+    def send(self, request, **kwargs):
+        resp = super().send(request, **kwargs)
+        if len(self.calls) == 1:
+            resp.status_code = 302
+            resp.headers["Location"] = "https://api.kiwoom.com/api/dostk/elsewhere"
+        return resp
+
+
+def test_p1_redirect_is_not_followed_and_counted_once():
+    from trading.auto_buy_us.limiter import CallBudget, ThrottledSession
+    clock = FakeClock(kst_ts(2026, 11, 24, 11, 0))
+    budget = CallBudget(_settings(), clock=clock, sleep=clock.sleep)
+    budget.start_tick()
+    session = ThrottledSession(budget)
+    fake = _RedirectAdapter(clock, {"usa20101": (200, orderbook("AAPL", "ND", "1", clock()))}).mount(session)
+    import requests
+    with pytest.raises(requests.HTTPError):             # 리다이렉트 응답은 따라가지도, 정상 데이터로 쓰지도 않는다
+        session.post("https://api.kiwoom.com/api/dostk/x", headers={"api-id": "usa20101"}, json={})
+    assert fake.count() == 1                            # 리다이렉트 후속 전송 없음
+    stats = budget.drain_stats()
+    assert stats[("usa20101", "sent")] == 1 and stats[("usa20101", "err")] == 1 and budget.calls_this_tick == 1
+
+
+def test_p1_skipped_call_is_not_recorded_as_sent():
+    from trading.auto_buy_us.limiter import BudgetExhausted, CallBudget, ThrottledSession
+    clock = FakeClock(kst_ts(2026, 11, 24, 9, 30))
+    budget = CallBudget(_settings(), clock=clock, sleep=clock.sleep)
+    session = ThrottledSession(budget)
+    FakeKiwoomAdapter(clock, {}).mount(session)
+    with pytest.raises(BudgetExhausted):
+        session.post("https://api.kiwoom.com/x", headers={"api-id": "usa20101"}, json={})
+    assert budget.drain_stats() == {("usa20101", "budget_skip"): 1}
+
+
+def test_p1_session_has_no_hidden_retries():
+    from trading.auto_buy_us.limiter import CallBudget, ThrottledSession
+    session = ThrottledSession(CallBudget(_settings()))
+    for prefix in ("https://", "http://"):
+        retries = session.get_adapter(prefix + "api.kiwoom.com").max_retries
+        assert retries.total == 0 and not retries.redirect
+
+
+def test_p1_engine_persists_cooldown_after_429(env):
+    env.plan_monday(("AAA",))
+    env.market.set_price("AAA", 100)
+    env.market.rate_limited.add("AAA")
+    env.tick(at(TUE, 9, 31))
+    with env.store.read() as db:                        # 429 쿨다운은 runtime api_cooldown_until 에 남는다 (작업 3)
+        assert (Store.get_runtime(db, "api_cooldown_until") or 0) == pytest.approx(at(TUE, 9, 31) + 60)
+        assert Store.get_runtime(db, "api_budget") is None
+
+
+# ── P2-5: 급변 시세 재확인 실패 → NEEDS_REVIEW ───────────────────────
+
+from tests.test_auto_buy_us_engine import _open_position  # noqa: E402
+
+
+def _review_rows(env):
+    return env.q("SELECT state FROM abu_positions WHERE ticker='AAA' ORDER BY id")
+
+
+def test_p2_jump_reconfirm_invalid_goes_to_needs_review(env):
+    _open_position(env)
+    seq = iter([D(60), None])                     # 100 → 60 급변, 재조회는 무효 시세
+    env.market.set_price("AAA", lambda t: next(seq))
+    env.tick(at(TUE, 10, 0))
+    assert {r["state"] for r in _review_rows(env)} == {"NEEDS_REVIEW"}
+    assert env.orders(side="SELL") == [] and env.q("SELECT * FROM abu_fills WHERE order_id IN "
+                                                    "(SELECT id FROM abu_orders WHERE side='SELL')") == []
+    ev = env.events("POSITION_NEEDS_REVIEW")
+    assert ev and "JUMP_RECONFIRM_INVALID" in ev[0]["details_json"] and "first_price" in ev[0]["details_json"]
+
+
+def test_p2_jump_reconfirm_rate_limited_goes_to_needs_review(env):
+    _open_position(env)
+    env.market.set_price("AAA", 60)
+    calls = {"n": 0}
+
+    def hook(kind, ticker):
+        if kind == "quote":
+            calls["n"] += 1
+            if calls["n"] == 2:                      # 두 번째(재확인) 조회가 429
+                from trading.auto_buy_us.limiter import RateLimited
+                raise RateLimited("usa20101: HTTP 429")
+    env.market.hook = hook
+    env.tick(at(TUE, 10, 0))
+    assert {r["state"] for r in _review_rows(env)} == {"NEEDS_REVIEW"}
+    ev = env.events("POSITION_NEEDS_REVIEW")
+    assert ev and "JUMP_RECONFIRM_FAILED" in ev[0]["details_json"]
+
+
+def test_p2_jump_reconfirm_success_still_triggers_stop(env):
+    _open_position(env)
+    seq = iter([D(60), D(60)])
+    env.market.set_price("AAA", lambda t: next(seq))
+    env.tick(at(TUE, 10, 0))
+    assert {r["state"] for r in _review_rows(env)} == {"CLOSED"}
+    assert {(o["kind"], o["state"], o["limit_price"]) for o in env.orders(side="SELL")} == {("STOP_EXIT", "FILLED", "60")}
+    assert env.events("POSITION_NEEDS_REVIEW") == []
+
+
+# ── P2-6: 인증 실패 감지·복구 ─────────────────────────────────────────
+
+NY_1002 = at(TUE, 10, 2)
+
+
+def _mrig(script, t=NY_1002):
+    from trading.auto_buy_us.limiter import CallBudget, ThrottledSession
+    from trading.auto_buy_us.market import KiwoomMarketData
+    from trading.auto_stop.brokers import LiveStopSellBroker
+    from trading.kiwoom_readonly import KiwoomConfig, KiwoomReadOnlyClient
+    clock = FakeClock(t)
+    budget = CallBudget(_settings(), clock=clock, sleep=clock.sleep)
+    session = ThrottledSession(budget)
+    fake = FakeKiwoomAdapter(clock, script).mount(session)
+    config = KiwoomConfig("k", "s", "real")
+    reader = LiveStopSellBroker(config, client=KiwoomReadOnlyClient(config, session=session), token="T",
+                                allow_orders=False)
+    budget.start_tick()
+    return KiwoomMarketData(reader, budget, _settings(), clock=clock), fake
+
+
+AUTH_8005 = {"return_code": 8005, "return_msg": "Token이 유효하지 않습니다"}
+
+
+def test_p2_quote_http_401_is_detected_as_auth_failure():
+    market, _ = _mrig({"usa20101": (401, {"return_code": -1, "return_msg": "unauthorized"})})
+    try:
+        market.quote("AAPL", "ND")
+    except Exception:
+        pass
+    assert market.token_invalid is True
+
+
+def test_p2_exchange_probe_8005_is_detected_as_auth_failure():
+    market, _ = _mrig({"usa20101": (200, AUTH_8005)})
+    try:
+        market.resolve_exchange("AAPL")
+    except Exception:
+        pass
+    assert market.token_invalid is True
+
+
+def test_p2_non_auth_errors_are_not_auth_failures():
+    """최신 main 분류 계약: 8005·HTTP 401 만 토큰 무효. 1903(조회 없음)·403·500 은 인증 오류가 아니다."""
+    from tests.auto_buy_us_fakes import NOT_FOUND
+    for script in ({"usa20101": (200, NOT_FOUND)}, {"usa20101": (403, {"return_code": -1})},
+                   {"usa20101": (500, {"return_code": -1})}):
+        market, _ = _mrig(script)
+        ev = market.quote("AAPL", "ND")
+        assert ev.valid is False and market.token_invalid is False
+
+
+def test_p2_exchange_probe_still_resolves_single_exchange():
+    from tests.auto_buy_us_fakes import NOT_FOUND
+
+    def answer(body):
+        if body.get("stex_tp") == "NY":
+            return 200, orderbook(body["stk_cd"], "NY", "10", NY_1002)
+        return 200, NOT_FOUND
+    market, fake = _mrig({"usa20101": answer})
+    assert market.resolve_exchange("IBM") == "NY" and fake.count("usa20101") == 3
+    assert market.token_invalid is False
+
+
+def _auth_error(status=401):
+    from trading.kiwoom_readonly import KiwoomError
+    err = KiwoomError(f"OAuth 토큰 발급 HTTP 오류: {status}")
+    err.kind, err.http_status, err.token_issue = "http", status, True
+    return err
+
+
+def test_p2_market_build_oauth_401_is_not_reported_as_normal_tick(env):
+    env.plan_monday(("AAA",))
+    calls = []
+
+    def factory(budget, force):
+        calls.append(force)
+        raise _auth_error(401)
+    eng = env.new_engine("A")
+    eng.market_factory = factory
+    out = env.tick(at(TUE, 9, 31), eng)
+    assert out["status"] != "OK"
+    with env.store.read() as db:
+        assert (Store.get_runtime(db, "consecutive_errors") or 0) >= 1
+    assert env.events("AUTH_FAILED")
+
+
+def test_p2_auth_failure_bounded_retry_and_recovery(env):
+    env.plan_monday(("AAA",))
+    env.market.set_price("AAA", 100)
+    env.tick(at(TUE, 9, 26))                           # 장전 검사(rev4 H2)는 정상 토큰으로 먼저 끝낸다
+    state = {"fail": True}
+    calls = []
+
+    def factory(budget, force):
+        calls.append(force)
+        if state["fail"]:
+            raise _auth_error(401)
+        return env.market
+    eng = env.new_engine("A")
+    eng.market_factory = factory
+    assert env.tick(at(TUE, 9, 31), eng)["status"] == "AUTH_ERROR"
+    env.tick(at(TUE, 9, 31, 30), eng)                  # 재발급 쉬는 시간(60초) 안: 시장 어댑터를 만들지 않는다
+    assert len(calls) == 1
+    state["fail"] = False
+    out = env.tick(at(TUE, 9, 32, 31), eng)
+    assert len(calls) == 2 and out["status"] == "OK"
+    with env.store.read() as db:
+        assert not (Store.get_runtime(db, "auth_state") or {}).get("open")
+    assert env.events("AUTH_RECOVERED")
+
+
+def test_p2_quote_auth_failure_stops_tick_and_forces_refresh_next(env):
+    env.plan_monday(("AAA", "BBB"))
+    env.market.set_price("AAA", 100)
+    env.market.set_price("BBB", 100)
+    env.tick(at(TUE, 9, 26))                           # 장전 검사(rev4 H2)는 기본 엔진으로 먼저 끝낸다
+    forced = []
+    eng = env.new_engine("A")
+
+    def factory(budget, force):
+        forced.append(force)
+        return env.market
+    eng.market_factory = factory
+
+    def hook(kind, ticker):
+        from trading.auto_buy_us.market import AuthFailed
+        if kind == "quote" and len(forced) == 1:
+            env.market.token_invalid = True
+            raise AuthFailed("usa20101 HTTP 401")
+    env.market.hook = hook
+    out = env.tick(at(TUE, 9, 31), eng)
+    assert out["status"] == "AUTH_ERROR"
+    assert len([c for c in env.market.calls if c[1] == "quote"]) == 1      # 무효 토큰으로 더 조회하지 않는다
+    env.market.hook = None
+    env.market.token_invalid = False
+    env.tick(at(TUE, 9, 32, 31), eng)
+    assert forced == [False, True]                                          # 다음 tick 에 1회 강제 갱신
+
+
+# ── P2-7: Migration 외래키 검사·파일 권한 ─────────────────────────────
+
+import os  # noqa: E402
+import sqlite3  # noqa: E402
+import stat  # noqa: E402
+
+
+def _fk_violating_journal(tmp_path):
+    from trading.auto_buy_us.schema import upgrade_journal
+    p = str(tmp_path / "fk.sqlite")
+    upgrade_journal(p, allow_create=True)
+    db = sqlite3.connect(p)
+    db.execute("PRAGMA foreign_keys=OFF")
+    db.execute("INSERT INTO abu_order_events(order_id, seq, at, from_state, to_state, evidence_json) "
+               "VALUES(999, 1, 1.0, NULL, 'PLANNED', '{}')")
+    db.commit()
+    db.close()
+    return p
+
+
+def test_p2_check_mode_fails_on_foreign_key_violation(tmp_path):
+    from scripts.auto_buy_us_journal_migrate import main
+    p = _fk_violating_journal(tmp_path)
+    before = open(p, "rb").read()
+    code = main(["--journal", p, "--backup-dir", str(tmp_path / "bk"), "--check"])
+    assert code == 2
+    assert open(p, "rb").read() == before                      # --check 는 읽기 전용
+    assert not (tmp_path / "bk").exists() or not list((tmp_path / "bk").glob("*.sqlite3"))
+
+
+def test_p2_migration_refuses_foreign_key_violation_and_keeps_db(tmp_path):
+    from scripts.auto_buy_us_journal_migrate import main
+    p = _fk_violating_journal(tmp_path)
+    before = open(p, "rb").read()
+    code = main(["--journal", p, "--backup-dir", str(tmp_path / "bk")])
+    assert code == 2
+    assert open(p, "rb").read() == before                      # 자동 수정 없이 중단
+
+
+def test_p2_new_journal_is_0600_under_umask_022(tmp_path):
+    from scripts.auto_buy_us_journal_migrate import main
+    old = os.umask(0o022)
+    try:
+        p = tmp_path / "new.sqlite"
+        assert main(["--journal", str(p), "--backup-dir", str(tmp_path / "bk"), "--allow-create"]) == 0
+    finally:
+        os.umask(old)
+    assert stat.S_IMODE(os.stat(p).st_mode) == 0o600
+    for side in ("-wal", "-shm", "-journal"):
+        q = tmp_path / ("new.sqlite" + side)
+        if q.exists():
+            assert stat.S_IMODE(os.stat(q).st_mode) == 0o600
+
+
+def test_p2_migration_refuses_symlink_target(tmp_path):
+    from scripts.auto_buy_us_journal_migrate import main
+    real = tmp_path / "real.sqlite"
+    link = tmp_path / "link.sqlite"
+    link.symlink_to(real)
+    assert main(["--journal", str(link), "--backup-dir", str(tmp_path / "bk"), "--allow-create"]) == 2
+    assert not real.exists()
+
+
+def test_p2_migration_refuses_world_readable_existing_journal(tmp_path):
+    from scripts.auto_buy_us_journal_migrate import main
+    from trading.auto_buy_us.schema import upgrade_journal
+    p = tmp_path / "wide.sqlite"
+    upgrade_journal(str(p), allow_create=True)
+    os.chmod(p, 0o644)
+    assert main(["--journal", str(p), "--backup-dir", str(tmp_path / "bk"), "--check"]) == 2
+
+
+def test_p2_migration_refuses_hard_linked_shared_file(tmp_path):
+    from scripts.auto_buy_us_journal_migrate import main
+    from trading.auto_buy_us.schema import upgrade_journal
+    p = tmp_path / "a.sqlite"
+    upgrade_journal(str(p), allow_create=True)
+    os.link(p, tmp_path / "b.sqlite")
+    assert main(["--journal", str(p), "--backup-dir", str(tmp_path / "bk"), "--check"]) == 2
+
+
+def test_p2_off_mode_creates_no_file(tmp_path, monkeypatch):
+    from trading.auto_buy_us import runner
+    p = tmp_path / "off.sqlite"
+    monkeypatch.setenv("AUTO_BUY_US_RT_MODE", "OFF")
+    monkeypatch.setenv("AUTO_BUY_US_RT_JOURNAL_PATH", str(p))
+    assert runner.auto_buy_us_tick()["status"] == "OFF"
+    assert not p.exists()
