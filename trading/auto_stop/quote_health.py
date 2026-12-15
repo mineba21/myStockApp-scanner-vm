@@ -79,7 +79,9 @@ def _from_kiwoom(exc) -> dict:
         out["category"] = "response_format"
     elif kind == "api":
         # 8005 = 'Token이 유효하지 않습니다' (web/kiwoom_holdings._is_invalid_token_error 와 같은 해석)
-        out["category"] = "auth" if str(code) == "8005" else "kiwoom_api_error"
+        # 운영 실측 형식(HTTP 200 + return_code=3 + 메시지 안의 '8005:Token이 유효하지 않')도 인증 오류다 (token_invalid 와 같은 판정)
+        from trading.auto_stop.auth_recovery import token_invalid
+        out["category"] = "auth" if str(code) == "8005" or token_invalid(exc) else "kiwoom_api_error"
     else:
         out["category"] = "kiwoom_error"
     return out

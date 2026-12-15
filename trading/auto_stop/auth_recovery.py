@@ -1,7 +1,9 @@
 """자동 손절 읽기 전용 API 의 인증 오류 복구 (M1)와 인증 장애 기록 (M2), API 안정성 보완.
 
 - 대상: 시세(일반 감시·회복 조회·주문 직전)·잔고·주문 상태 대조·주문내역 조회. 주문·취소 API 는 재시도하지 않는다.
-- 판정(token_invalid): 키움 업무 응답 코드 8005, HTTP 401. HTTP 403·그 밖의 권한 오류는 토큰 만료로 보지 않는다.
+- 판정(token_invalid): 키움 업무 응답 코드 8005, HTTP 401, 그리고 운영 실측 형식인 HTTP 200 + return_code=3 + 메시지 안의
+  명시적 '8005:Token이 유효하지 않' (2026-12-14 G7). 다른 return_code=3 오류는 아니다. HTTP 403·그 밖의 권한 오류는 토큰
+  만료로 보지 않는다.
   구조화 속성(kiwoom_readonly._parse_response 의 kind/http_status/return_code)을 우선하고, 속성이 없는 기존 형식의
   오류는 '(8005)'·'Token이 유효하지 않' 문구만 인정한다 (web.kiwoom_holdings._is_invalid_token_error 와 같은 해석).
 - 복구: web.kiwoom_holdings.get_token_entry(force=True, stale_gen=실패한 요청의 토큰 세대) 로 재발급 → 브로커 토큰 갱신
@@ -33,10 +35,14 @@ log = logging.getLogger(__name__)
 EVENTS_KEY = "auth_events"
 EVENTS_KEEP = 50
 _TOKEN_TEXT = re.compile(r"\(8005\)|Token이 유효하지 않")
+# 운영 실측 형식 (2026-12-14 S01 G7, 시세 오류 172건): HTTP 200 + return_code=3 +
+# return_msg "인증에 실패했습니다[8005:Token이 유효하지 않습니다]". return_code=3 만으로는 판정하지 않고,
+# 메시지 안에 독립된 코드 8005 바로 뒤에 ':' 와 토큰 무효 문구가 있어야 한다 (18005·'주문번호 8005' 등은 제외).
+_RC3_TOKEN_TEXT = re.compile(r"(?<!\d)8005\s*:\s*Token이 유효하지 않")
 
 
 def token_invalid(exc) -> dict | None:
-    """토큰 무효로 확인된 오류면 {http_status, return_code}, 아니면 None. 감싼 예외(__cause__)까지 본다."""
+    """토큰 무효로 확인된 오류면 {http_status, return_code[, auth_code]}, 아니면 None. 감싼 예외(__cause__)까지 본다."""
     seen, e = set(), exc
     while e is not None and id(e) not in seen:
         seen.add(id(e))
@@ -47,6 +53,8 @@ def token_invalid(exc) -> dict | None:
                 return {"http_status": status, "return_code": "8005"}
             if status == 401:
                 return {"http_status": 401, "return_code": None if code is None else str(code)}
+            if kind == "api" and status == 200 and str(code) == "3" and _RC3_TOKEN_TEXT.search(str(e)):
+                return {"http_status": 200, "return_code": "3", "auth_code": "8005"}
             if kind is None and status is None and code is None and _TOKEN_TEXT.search(str(e)):
                 return {"http_status": None, "return_code": "8005"}
         e = e.__cause__
@@ -61,7 +69,7 @@ def responded(exc) -> bool:
         if getattr(e, "responded", False):
             return True
         if isinstance(e, KiwoomError) and getattr(e, "kind", None) == "api" \
-                and str(getattr(e, "return_code", None)) != "8005":
+                and str(getattr(e, "return_code", None)) != "8005" and not token_invalid(e):
             return True
         e = e.__cause__
     return False
