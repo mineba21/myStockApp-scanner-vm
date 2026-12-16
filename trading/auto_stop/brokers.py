@@ -16,6 +16,7 @@ import uuid
 from datetime import datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 
+from trading.auto_stop.quote_capture import capture_quote
 from trading.auto_stop.quotes import Quote, QuoteUnavailable
 from trading.auto_stop.us_calendar import NEW_YORK
 from trading.kiwoom_allocation_live_broker import KiwoomAllocationLiveBroker, orderbook_side_prices
@@ -316,7 +317,7 @@ class LiveStopSellBroker:
             diag["duration_sec"] = round(diag["finished_at"] - diag["started_at"], 3)
 
     def _quote_once(self, ticker, exchange, diag) -> Quote:
-        raw, last = None, None
+        raw, last, received_at = None, None, None
         for delay in ((0, 2, 4, 8) if getattr(self, "quote_retry_429", True) else (0,)):
             if delay:
                 if not self._budget_allows(delay):
@@ -331,6 +332,7 @@ class LiveStopSellBroker:
             diag["attempts"] += 1
             try:
                 raw = self.client.get_overseas_orderbook(self.token, exchange=exchange, ticker=ticker)["quote"]
+                received_at = time.time()     # G7 기록용 수신 시각 (self.clock 소비 순서는 바꾸지 않는다)
                 break
             except KiwoomError as exc:
                 if getattr(exc, "http_status", None) == 429 or "HTTP 오류: 429" in str(exc):
@@ -349,11 +351,15 @@ class LiveStopSellBroker:
                 raise QuoteUnavailable(f"{ticker}: 시세 조회 시간 예산 소진", info=info) from last
             raise QuoteUnavailable(f"{ticker}: 시세 조회 호출 제한(429) 재시도 소진", info=info) from last
         try:
-            return _parse_orderbook(raw, ticker, exchange)
+            quote = _parse_orderbook(raw, ticker, exchange)
         except QuoteUnavailable as exc:
+            capture_quote(raw, ticker, exchange, received_at, parse_ok=False)
             exc.info = {**self._diag_info(diag), **exc.info}
             exc.responded = True          # 증권사가 응답했다 (인증은 통과, 시세 내용 문제)
             raise
+        # G7 일회성 원본 필드 기록 (기본 꺼짐, 예외를 내보내지 않음, 결과 Quote 에 영향 없음). 검증 후 제거.
+        capture_quote(raw, ticker, exchange, received_at, parse_ok=True)
+        return quote
 
     @staticmethod
     def _diag_info(diag) -> dict:
