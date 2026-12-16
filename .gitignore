@@ -26,3 +26,6 @@ funnel_*.json
 
 # Playwright 브라우저 테스트 산출물
 output/playwright/
+
+# S01 G7 일회성 usa20101 원본 필드 기록 (trading/auto_stop/quote_capture.py) — 계약 검증 증거로 별도 보존
+g7_usa20101_capture.jsonl
