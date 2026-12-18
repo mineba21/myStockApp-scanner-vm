@@ -134,7 +134,10 @@ def broker_factory(mode):
 def notifier(severity, text):
     from notifications.slack import send_slack_message
     from notifications.telegram import send_telegram_message
+    from trading.auto_stop.first_sell import HEADER
     prefix = {"URGENT": "🚨 ", "WARN": "⚠️ ", "INFO": ""}.get(severity, "")
+    if text.startswith(HEADER):  # Slack 실패를 Telegram 성공으로 덮지 않는다.
+        return send_slack_message(prefix + text)
     sent = False
     for fn in (lambda: send_slack_message(prefix + text),
                lambda: send_telegram_message(prefix + text, parse_mode="")):
