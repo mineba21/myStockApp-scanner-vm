@@ -5,6 +5,8 @@ import os
 from dataclasses import dataclass, field
 from decimal import Decimal
 
+from trading.auto_stop import alternative
+
 MODES = ("OFF", "SHADOW", "LIVE")
 SHADOW_FILL_MODELS = ("IMMEDIATE", "NEXT_QUOTE", "STRESS")
 MAX_ORDER_HTTP_TIMEOUT_SEC = 30.0     # 주문·취소 HTTP 응답 대기 상한 (lease 90초보다 충분히 짧게)
@@ -87,6 +89,7 @@ class Settings:
     journal_path: str = ""
     shadow_fill_model: str = "NEXT_QUOTE"
     verified_contracts: frozenset = field(default_factory=frozenset)
+    sell_alternative: str = ""  # 검증 완료 목록에 넣지 않는 별도 승인 범위. 빈 값은 비활성.
 
     def verified(self, name: str) -> bool:
         return name in self.verified_contracts
@@ -94,14 +97,30 @@ class Settings:
     def replace_enabled_for(self, mode: str) -> bool:
         """모드별 재주문 스위치. LIVE 는 REPLACE_ENABLED 만, SHADOW 는 SHADOW_REPLACE_ENABLED 만 본다."""
         if mode == "LIVE":
-            return self.replace_enabled
+            return self.replace_enabled and not self.sell_alternative
         if mode == "SHADOW":
             return self.shadow_replace_enabled
         return False
 
-    def live_qty_cap(self) -> int:
-        """1주 실매도 검증 전에는 LIVE 주문을 1주로 제한한다."""
+    def live_qty_cap(self, ticker=None) -> int:
+        """수량 상한만 반환한다. 대체 승인 원본과 최초 주문 여부는 별도로 대조한다."""
+        if self.sell_alternative:
+            if self.alternative_block_reason():
+                return 0
+            limits = {t: rule[0] for t, rule in alternative.APPROVED.items()}
+            return min(self.max_order_qty, max(limits.values()) if ticker is None else limits.get(ticker, 0))
         return self.max_order_qty if self.verified("UST20001_SELL") else 1
+
+    def alternative_block_reason(self):
+        if not self.sell_alternative:
+            return None
+        if self.sell_alternative != alternative.SCOPE or self.verified("UST20001_SELL"):
+            return "대체 매도 승인 범위가 잘못되었거나 직접 검증과 충돌합니다."
+        if self.replace_enabled or self.verified("POST_CLOSE_EXPIRY"):
+            return "대체 검증은 자동취소·재주문·이월 재전송을 허용하지 않습니다."
+        if self.max_consecutive_errors != 5 or self.quote_max_age_sec > 120:
+            return "대체 검증은 연속 오류 5회와 시세 신선도 120초 이내가 필요합니다."
+        return None
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -112,6 +131,7 @@ class Settings:
         return cls(
             shadow_fill_model=model if model in SHADOW_FILL_MODELS else "NEXT_QUOTE",
             verified_contracts=contracts,
+            sell_alternative=os.getenv("AUTO_STOP_US_SELL_ALTERNATIVE", "").strip(),
             mode=mode if mode in MODES else "OFF",
             replace_enabled=_flag("AUTO_STOP_US_REPLACE_ENABLED"),
             shadow_replace_enabled=_flag("AUTO_STOP_US_SHADOW_REPLACE_ENABLED"),
@@ -169,7 +189,7 @@ def live_order_block_reason(settings: Settings | None = None) -> str | None:
     missing = [c for c in LIVE_REQUIRED if not settings.verified(c)]
     if missing:
         return "미검증 API 계약: " + ", ".join(missing) + " (AUTO_STOP_US_VERIFIED_CONTRACTS)"
-    return None
+    return settings.alternative_block_reason()
 
 
 def live_cancel_block_reason(settings: Settings | None = None) -> str | None:

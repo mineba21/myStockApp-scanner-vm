@@ -11,6 +11,7 @@ import time
 from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 
+from trading.auto_stop import alternative
 from trading.auto_stop import quote_health as QH
 from trading.auto_stop import settings as S
 from trading.auto_stop.quotes import MIN_AUTO_PRICE, QuoteUnavailable, validate
@@ -103,6 +104,8 @@ def register(store, reader, *, scan: dict, holding_id: str, managed_qty: int, mo
     if not isinstance(managed_qty, int) or managed_qty < 1:
         raise Refused("관리 수량은 1주 이상 정수여야 합니다.")
     if mode == "LIVE":
+        if settings.sell_alternative:
+            raise Refused("대체 검증에서는 승인된 SHADOW 포지션만 전환할 수 있습니다.")
         block = S.live_order_block_reason(settings)
         if block:
             raise Refused(f"LIVE 등록 불가: {block}")
@@ -206,14 +209,20 @@ def promote(store, reader, pid, *, confirmation_ticker, now=None, settings=None,
     block = S.live_order_block_reason(settings)
     if block:
         raise Refused(f"LIVE 전환 불가: {block}")
+    alt = bool(settings.sell_alternative)
+    if alt and not alternative.approved_shadow(src):
+        raise Refused("대체 검증 승인 원본·관리 수량·손절가가 일치하지 않습니다.")
     try:
         held = reader.holdings().get(src["ticker"])
     except Exception as exc:
         raise Refused("잔고를 완전하게 확인하지 못했습니다.") from exc
     qty = src["initial_managed_qty"]
-    if qty > settings.live_qty_cap():
+    if qty > settings.live_qty_cap(src["ticker"]):
+        if alt:
+            raise Refused("대체 검증 포지션이 주문 수량 상한을 넘습니다.")
         raise Refused("UST20001_SELL 1주 실매도 검증 전에는 1주 포지션만 LIVE로 전환할 수 있습니다.")
-    _single_live_position_guard(store, settings)
+    if not alt:
+        _single_live_position_guard(store, settings)
     if not held or held["qty"] < qty:
         raise Refused(f"실제 보유 수량({held['qty'] if held else 0})이 관리 수량({qty})보다 적습니다.")
     q, _ = _quote_for_registration(reader, src["ticker"], settings, now, exchange=src["exchange"])
@@ -222,7 +231,8 @@ def promote(store, reader, pid, *, confirmation_ticker, now=None, settings=None,
     try:
         new_id = store.insert_position(
             now, mode="LIVE", ticker=src["ticker"], exchange=src["exchange"], source="PROMOTED",
-            source_ref=f"shadow:{pid}", scan_result_id=src["scan_result_id"],
+            source_ref=f"{alternative.PREFIX}{src['id']}" if alt else f"shadow:{pid}",
+            scan_result_id=src["scan_result_id"],
             signal_snapshot=json.loads(src["signal_snapshot"]), stop_price=stop, qty=qty,
             broker_qty=held["qty"], avg_cost=str(held["avg_cost"]) if held.get("avg_cost") else None,
             quote_price=str(q.price), quote_at=q.as_of, max_active=settings.max_active_positions,
@@ -230,9 +240,10 @@ def promote(store, reader, pid, *, confirmation_ticker, now=None, settings=None,
             review_reason=f"LIVE 전환 시점 현재가 {q.price} ≤ 손절가 {stop}" if below else None)
     except ClaimRefused as exc:
         raise Refused(str(exc)) from exc
-    record_watch_end(store, src["mode"], store.position(pid), now)
-    store.update_position(pid, now, expect_states=("ACTIVE",), state="DISABLED",
-                          review_reason=f"LIVE 포지션 {new_id}로 전환")
+    record_watch_end(store, src["mode"], src if alt else store.position(pid), now)
+    if not alt:  # 대체 검증은 LIVE 생성과 같은 트랜잭션에서 원본을 종료했다.
+        store.update_position(pid, now, expect_states=("ACTIVE",), state="DISABLED",
+                              review_reason=f"LIVE 포지션 {new_id}로 전환")
     store.audit(now, actor, "promote", pid, {"live_position_id": new_id, "below_stop": below})
     store.enqueue_alert(now, f"position:{new_id}:promoted", "URGENT" if below else "INFO",
                         f"[자동손절] {src['ticker']} SHADOW→LIVE 전환 ({qty}주, 손절가 {stop}, 현재가 {q.price})"
@@ -316,6 +327,8 @@ def health(store, settings=None, now=None) -> dict:
         "kill_switch": kill,
         "shadow_fill_model": settings.shadow_fill_model,
         "verified_contracts": sorted(settings.verified_contracts),
+        "sell_alternative": settings.sell_alternative == alternative.SCOPE,
+        "direct_sell_verified": settings.verified("UST20001_SELL"),
         "missing_live_contracts": [c for c in S.LIVE_REQUIRED if not settings.verified(c)],
         "missing_replace_contracts": [c for c in S.REPLACE_REQUIRED if not settings.verified(c)],
         "live_qty_cap": settings.live_qty_cap(),

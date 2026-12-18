@@ -12,6 +12,8 @@ from contextlib import contextmanager
 from decimal import Decimal
 from pathlib import Path
 
+from trading.auto_stop import alternative
+
 UNRESOLVED = ("SENDING", "SUBMITTED", "PARTIAL_FILLED", "CANCEL_SENDING", "CANCEL_PENDING",
               "CANCEL_UNKNOWN", "UNKNOWN")
 TERMINAL = ("FILLED", "CANCELLED", "REJECTED", "NOT_SENT")
@@ -252,6 +254,17 @@ class AutoStopStore:
     # ── positions ───────────────────────────────────────────────
     def insert_position(self, now, **f) -> int:
         with self.tx() as db:
+            alt = f["mode"] == "LIVE" and f["source"] == "PROMOTED" and alternative.tagged(f)
+            if alt:
+                ref = f["source_ref"]
+                src = db.execute("SELECT * FROM auto_stop_positions WHERE id=?",
+                                 (ref[len(alternative.PREFIX):],)).fetchone()
+                if (not alternative.approved_shadow(src) or ref != f"{alternative.PREFIX}{src['id']}"
+                        or any(src[k] != f[k] for k in ("ticker", "exchange", "scan_result_id"))
+                        or src["stop_price"] != str(f["stop_price"]) or src["initial_managed_qty"] != f["qty"]
+                        or db.execute("SELECT 1 FROM auto_stop_positions WHERE mode='LIVE' AND source_ref=?",
+                                      (ref,)).fetchone()):
+                    raise ClaimRefused("대체 검증 원본 변경 또는 중복 전환입니다.")
             active = db.execute(f"SELECT COUNT(*) c FROM auto_stop_positions WHERE mode=? AND state IN "
                                 f"{_in(POSITION_LIVE_STATES)}", (f["mode"],)).fetchone()["c"]
             if active >= f.pop("max_active"):
@@ -274,6 +287,10 @@ class AutoStopStore:
                      json.dumps(_initial_details(f, now), default=str)))
             except sqlite3.IntegrityError as exc:
                 raise ClaimRefused("이미 자동 손절이 등록된 종목입니다.") from exc
+            if alt:
+                db.execute(f"UPDATE auto_stop_positions SET state='DISABLED', review_reason=?, updated_at=?, "
+                           f"{WATCH_END_SET} WHERE id=? AND state='ACTIVE'",
+                           (f"LIVE 포지션 {cur.lastrowid}로 전환", now, now, "state:DISABLED", src["id"]))
             return cur.lastrowid
 
     def position(self, pid):
@@ -478,6 +495,12 @@ class AutoStopStore:
                 raise ClaimRefused("주문 수량이 관리 잔여 수량과 맞지 않습니다.")
             if pos["initial_managed_qty"] != pos["remaining_managed_qty"] + pos["total_filled_qty"]:
                 raise ClaimRefused("관리 수량 무결성 위반")
+            if pos["mode"] == "LIVE" and (settings.sell_alternative or alternative.tagged(pos)):
+                if gate is None or ev["mode"] != "LIVE":
+                    raise ClaimRefused("대체 검증 실행 게이트 또는 모드 불일치")
+                reason = alternative.claim_block(db, settings, pos, kind, qty)
+                if reason:
+                    raise ClaimRefused(reason)
             busy = db.execute(f"SELECT 1 FROM auto_stop_orders WHERE mode=? AND ticker=? AND state IN "
                               f"{_in(UNRESOLVED)}", (ev["mode"], pos["ticker"])).fetchone()
             if busy:
@@ -532,6 +555,11 @@ class AutoStopStore:
             o = db.execute("SELECT * FROM auto_stop_orders WHERE id=?", (order_id,)).fetchone()
             if o is None or o["state"] != expect_state or o["cancel_rejected"] or not o["order_number"]:
                 raise ClaimRefused("취소 조건이 맞지 않습니다.")
+            if o["mode"] == "LIVE":
+                pos = db.execute("SELECT p.source_ref FROM auto_stop_positions p JOIN auto_stop_exit_events e "
+                                 "ON p.id=e.position_id WHERE e.id=?", (o["exit_event_id"],)).fetchone()
+                if pos is None or alternative.tagged(pos):
+                    raise ClaimRefused("대체 검증 주문은 자동취소하지 않습니다.")
             details = json.loads(o["details"])
             details["cancel_from_state"] = expect_state
             if evidence:

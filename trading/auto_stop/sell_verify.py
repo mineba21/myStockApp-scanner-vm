@@ -128,6 +128,8 @@ def parse_approval(approval, ticker, price) -> dict:
 
 def order_switch_block_reason() -> str | None:
     """주문 경로 공통 스위치 (다른 주문 경로와 같은 기준). 자동 손절 MODE·검증 플래그는 보지 않는다."""
+    if os.getenv("AUTO_STOP_US_SELL_ALTERNATIVE", "").strip():
+        return "대체 검증 적용 중에는 별도 검증 매도를 실행하지 않습니다."
     for name in ("KIWOOM_WEB_ENABLED", "KIWOOM_TRADING_ENABLED", "ACCOUNT1_ORDER_ENABLED"):
         if os.getenv(name, "false").strip().lower() != "true":
             return f"{name}가 꺼져 있습니다."

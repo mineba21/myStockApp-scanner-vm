@@ -26,6 +26,7 @@ from datetime import date
 from decimal import Decimal
 
 from trading.auto_stop import quote_health as QH
+from trading.auto_stop import alternative
 from trading.auto_stop import settings as S
 from trading.auto_stop.brokers import BalanceUnavailable
 from trading.auto_stop import order_consistency as OC
@@ -1472,7 +1473,9 @@ class Engine:
     # ── 6. 청산 진행 ─────────────────────────────────────────────
     # 공통 실행 게이트: 신규 매도·재주문(claim_sell)과 재주문 목적 취소(claim_cancel)의 선점 트랜잭션 안에서,
     # 쓰기 잠금을 얻은 뒤의 실제 현재 시각으로 다시 확인하는 불변 조건 (docs/auto_stop_sell.md "공통 실행 게이트").
-    _SNAP_POS = ("state", "auto_paused", "remaining_managed_qty", "total_filled_qty", "initial_managed_qty")
+    _SNAP_POS = ("state", "auto_paused", "remaining_managed_qty", "total_filled_qty", "initial_managed_qty",
+                 "mode", "account_profile", "market", "ticker", "exchange", "source", "source_ref",
+                 "scan_result_id", "stop_price")
     _SNAP_EV = ("state", "next_order_kind", "session_replace_count", "event_replace_count")
     _SNAP_ORDER = ("state", "filled_qty", "remaining_order_qty", "requested_qty", "order_number", "cancel_rejected")
 
@@ -1541,6 +1544,12 @@ class Engine:
                     return "position: 청산 진행 상태가 아니거나 일시중지됨"
                 if ev is None or ev["state"] != "OPEN":
                     return "event: 청산 이벤트가 OPEN 이 아님"
+                if ev["position_id"] != position_id or ev["mode"] != mode or pos["mode"] != mode:
+                    return "position: 이벤트와 포지션 귀속 불일치"
+                if mode == "LIVE":
+                    reason = alternative.order_block(settings, pos, kind)
+                    if reason:
+                        return f"alternative: {reason}"
                 for k, v in snapshot["position"].items():
                     if pos[k] != v:
                         return f"stale_precheck: position.{k} {v} → {pos[k]}"
@@ -1576,8 +1585,8 @@ class Engine:
                     return "order_size: 수량·가격 없음"
                 if int(qty) > settings.max_order_qty or Decimal(limit_price) * int(qty) > settings.max_order_notional_usd:
                     return f"order_cap: 주문 상한 초과 ({qty}주 × {limit_price})"
-                if mode == "LIVE" and int(qty) > settings.live_qty_cap():
-                    return f"order_cap: LIVE 수량 제한 {settings.live_qty_cap()}주 ({qty}주)"
+                if mode == "LIVE" and int(qty) > settings.live_qty_cap(pos["ticker"]):
+                    return f"order_cap: LIVE 수량 제한 {settings.live_qty_cap(pos['ticker'])}주 ({qty}주)"
                 if quote_as_of is None:
                     return "quote: 시세 시각 없음"
                 if ny_date(quote_as_of) != mc.session.day or quote_as_of < mc.session.open_ts:
@@ -1873,7 +1882,9 @@ class Engine:
                 self._recheck_hold_alert(ev, pos, "symbol_hold: 종목 시세 장애·회복 확인 중")
             return "blocked", "symbol_hold: 종목 시세 장애·회복 확인 중"
         if mode == "LIVE":
-            reason = S.live_order_block_reason(self.settings_loader())
+            settings = self.settings_loader()
+            reason = (S.live_order_block_reason(settings)
+                      or alternative.order_block(settings, pos, ev["next_order_kind"]))
             if reason:
                 self._alert(f"event:{ev['id']}:blocked:{mc.session.day}", "WARN",
                             f"[자동손절] {pos['ticker']} 매도 대기 — 실거래 스위치 차단: {reason}")
@@ -1961,8 +1972,8 @@ class Engine:
         if qty > self.settings.max_order_qty or price * qty > self.settings.max_order_notional_usd:
             self._review_event(ev, f"주문 상한 초과 ({qty}주 × {price})")
             return "review", "order_cap"
-        if mode == "LIVE" and qty > self.settings.live_qty_cap():
-            self._review_event(ev, f"UST20001_SELL 1주 실매도 검증 전에는 LIVE 주문을 1주로 제한합니다 ({qty}주)")
+        if mode == "LIVE" and qty > self.settings.live_qty_cap(pos["ticker"]):
+            self._review_event(ev, f"LIVE 주문 수량 상한 {self.settings.live_qty_cap(pos['ticker'])}주 초과 ({qty}주)")
             return "review", "order_cap"
         kind = ev["next_order_kind"]
         # 가상 체결 모델을 주문마다 고정 기록한다: 모델이 바뀌어도 이 주문은 만든 모델로 판정·집계한다.
@@ -1981,6 +1992,9 @@ class Engine:
                                      quote_as_of=q.as_of, snapshot=snapshot, qty=qty, limit_price=price))
         except ClaimRefused as exc:
             log.info("[자동손절] 매도 선점 거부: %s %s", pos["ticker"], exc)
+            if mode == "LIVE" and alternative.tagged(pos):
+                self._alert(f"event:{ev['id']}:alternative_block:{mc.session.day}", "URGENT",
+                            f"[자동손절] {pos['ticker']} 대체 검증 매도 보류 — {exc}")
             self._stat("claim_refused", str(exc).split(":")[0])
             return "blocked", str(exc)
         sent_at = order["sent_at"]
@@ -2031,7 +2045,7 @@ class Engine:
         self._alert(f"order:{o['id']}:stale", "WARN",
                     f"[자동손절] {o['ticker']} 주문 {o['order_number']} {int((now - o['sent_at']) // 60)}분 미체결 "
                     f"(체결 {o['filled_qty']}/{o['requested_qty']}주)")
-        if o["cancel_rejected"] or not mc.before_cutoff:
+        if o["cancel_rejected"] or not mc.before_cutoff or (ev["mode"] == "LIVE" and alternative.tagged(pos)):
             return
         blocked = self._cancel_guard(ev["mode"])()
         if blocked:
