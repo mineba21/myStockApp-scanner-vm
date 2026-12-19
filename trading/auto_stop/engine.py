@@ -572,6 +572,14 @@ class Engine:
             if self.settings.mode in ("SHADOW", "LIVE") and mc.after_close and not self.schema_block:
                 self._close_session_slots(mc)
                 self._session_summary(mc)
+            if self.settings.mode == "LIVE" and not self.schema_block:
+                try:
+                    from trading.auto_stop.first_sell import report
+                    report(self.store, self._brokers.get("LIVE"), self.now, self._renew)
+                except LeaseLost:
+                    raise
+                except Exception:
+                    log.warning("[자동손절] 최초 매도 대조 보고 실패 (다음 tick 재확인)")
             self.store.runtime_set("last_tick_ok_at", self.now(), self.now())
         except LeaseLost:
             # lease 를 잃은 작업자는 heartbeat·알림 전송을 포함한 모든 쓰기를 멈춘다. 예외: 이미 보낸 HTTP 요청 수는

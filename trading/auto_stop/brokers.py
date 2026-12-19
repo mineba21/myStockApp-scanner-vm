@@ -16,11 +16,12 @@ import uuid
 from datetime import datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 
+from trading.auto_stop.first_sell import StopEvidence
 from trading.auto_stop.quote_capture import capture_quote
 from trading.auto_stop.quotes import Quote, QuoteUnavailable
 from trading.auto_stop.us_calendar import NEW_YORK
 from trading.kiwoom_allocation_live_broker import KiwoomAllocationLiveBroker, orderbook_side_prices
-from trading.kiwoom_execution_evidence import KST, ExecutionEvidence, quantity
+from trading.kiwoom_execution_evidence import KST, quantity
 from trading.kiwoom_orders import KiwoomOrderClient
 from trading.auto_stop.settings import MAX_ORDER_HTTP_TIMEOUT_SEC
 from trading.kiwoom_readonly import REAL_BASE_URL, KiwoomError, KiwoomReadOnlyClient
@@ -154,7 +155,7 @@ class LiveStopSellBroker:
         else:
             self.token, self.token_gen = str(self.client.issue_token()["token"]), None
         # 주문내역·상태 조회의 429 백오프(sleeper)도 조회 시간 예산 안에서만 기다린다 (자동 손절 전용 인스턴스)
-        self.evidence = evidence or ExecutionEvidence(self.client, self.token, account="account1",
+        self.evidence = evidence or StopEvidence(self.client, self.token, account="account1",
                                                       sleeper=self._budget_sleep)
         self.orders = (orders or KiwoomOrderClient(config, self.client.session)) if allow_orders else None
 
@@ -393,6 +394,26 @@ class LiveStopSellBroker:
             balance = self._read_retry(lambda: self.client.get_overseas_account_balance(self.token))
         except KiwoomError as exc:
             raise BalanceUnavailable("잔고 조회 실패") from exc
+        return self._parse_holdings(balance)
+
+    def report_holdings(self):
+        """기존 토큰만, 인증 복구·429 재시도 없이 ust21070 한 번. 연속조회도 시간 예산에 포함."""
+        if not self.token:
+            raise BalanceUnavailable("기존 토큰 없음")
+        meter = self._meter
+        previous = meter.deadline
+        try:
+            deadline = self.clock() + 3
+            meter.deadline = deadline if previous is None else min(previous, deadline)
+            balance = self.client.get_overseas_account_balance(self.token)
+            if not isinstance(balance.get("holdings"), list):
+                raise BalanceUnavailable("잔고 목록 없음")
+            return self._parse_holdings(balance)
+        finally:
+            meter.deadline = previous
+
+    @staticmethod
+    def _parse_holdings(balance):
         if balance.get("complete") is not True:
             raise BalanceUnavailable("잔고 조회가 완전하지 않습니다.")
         out = {}
