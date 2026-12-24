@@ -14,6 +14,7 @@ from trading.auto_buy_us import report
 from trading.auto_buy_us.engine import Engine
 from trading.auto_buy_us.limiter import CallBudget
 from trading.auto_buy_us.market import build_market_data
+from trading.auto_buy_us.s01_guard import s01_tick_active
 from trading.auto_buy_us.schema import schema_status
 from trading.auto_buy_us.settings import Settings
 from trading.auto_buy_us.store import Store
@@ -30,7 +31,7 @@ _SCHEMA_NOTICES: dict = {}
 def _budget(settings) -> CallBudget:
     global _BUDGET
     if _BUDGET is None:
-        _BUDGET = CallBudget(settings)
+        _BUDGET = CallBudget(settings, s01_active=s01_tick_active)
     return _BUDGET
 
 

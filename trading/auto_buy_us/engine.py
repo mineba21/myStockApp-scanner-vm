@@ -53,7 +53,7 @@ from trading.auto_buy_us.decision import (OpenVerdict, Reprice, chase_hit, confi
                                           plan_entries, reprice_check, stop_check)
 from trading.auto_buy_us.executor import ShadowExecutor
 from trading.auto_buy_us.fill_model import has_gap
-from trading.auto_buy_us.limiter import BudgetExhausted, CallBudget, RateLimited
+from trading.auto_buy_us.limiter import BudgetExhausted, CallBudget, RateLimited, S01Yield
 from trading.auto_buy_us.market import (AFTER_CLOSE, PREOPEN_NOT_SENT_SOURCE, PREOPEN_SENT_SOURCE, PREOPEN_SOURCE,
                                         AccountSnapshot, AuthFailed, QuoteEvidence, ReadBlocked, auth_failure,
                                         close_guard)
@@ -1197,6 +1197,11 @@ class Engine:
         s = self.settings
         try:
             q2 = close_guard(market.quote(ticker, ex), clk.session)
+        except S01Yield:
+            # S01 에 양보해 보내지 않았을 뿐이다: 로트는 OPEN 그대로 두고 다음 tick 의 새 시세로 급변 판정부터 다시 한다
+            self.actions["confirm_deferred_s01"] += 1
+            self._record_deferred_confirm(ticker, items, clk)
+            raise
         except (RateLimited, BudgetExhausted, AuthFailed) as exc:
             # 재확인 조회 실패: 급변을 확인할 수 없으므로 자동 판정을 멈추고 운영자 확인으로 넘긴다 (가상 체결 없음)
             self._review_unconfirmed(ticker, items, "JUMP_RECONFIRM_FAILED", f"{type(exc).__name__}: {exc}", None)
@@ -1225,6 +1230,20 @@ class Engine:
                             self._stop_exit(db, pos_id, v.ref, q2_id, now, late)   # 기준 시세 = 두 번째 유효 시세
         except Exception as exc:
             self._note_error("confirm_tx", {"ticker": ticker}, exc)
+
+    def _record_deferred_confirm(self, ticker, items: list, clk):
+        """미뤄진 급변 확인을 남긴다 (알림은 로트마다 하루 1건). 확인 전에 마감하면 그날 평가는 미평가다 (report.close_day)."""
+        now, day = self.clock(), clk.session.day.isoformat()
+        try:
+            with self.store.tx() as db:
+                for pos_id, first in items:
+                    seen = db.execute("SELECT 1 FROM abu_system_events WHERE kind='JUMP_CONFIRM_DEFERRED' "
+                                      "AND json_extract(details_json,'$.position_id')=? "
+                                      "AND json_extract(details_json,'$.day')=? LIMIT 1", (pos_id, day)).fetchone()
+                    Store.event(db, "INFO" if seen else "WARN", "JUMP_CONFIRM_DEFERRED", now, position_id=pos_id, day=day,
+                                ticker=ticker, first_price=str(first))
+        except Exception as exc:
+            self._note_error("confirm_deferred_tx", {"ticker": ticker}, exc)
 
     def _review_unconfirmed(self, ticker, items: list, code: str, detail, q2):
         """급변 재확인이 무효·실패: OPEN 포지션을 NEEDS_REVIEW 로 (실패 근거 보존, 청산·체결 없음)."""

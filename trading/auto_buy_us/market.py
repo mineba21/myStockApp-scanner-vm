@@ -17,10 +17,12 @@ from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 import requests
 
 from trading.auto_buy_us.decision import preopen_reason
-from trading.auto_buy_us.limiter import BudgetExhausted, CallBudget, RateLimited, ThrottledSession
+from trading.auto_buy_us.limiter import BudgetExhausted, CallBudget, RateLimited, S01Yield, ThrottledSession
+from trading.auto_buy_us.s01_guard import s01_issue_cooldown_sec, s01_watching
 from trading.auto_buy_us.settings import ACCOUNT_PROFILE, PREOPEN_TOKEN
-from trading.auto_stop.brokers import US_EXCHANGES, BalanceUnavailable, LiveStopSellBroker
-from trading.auto_stop.quotes import QuoteUnavailable, validate
+from trading.auto_stop.brokers import (US_EXCHANGES, BalanceUnavailable, LiveStopSellBroker, QuoteUnavailable,
+                                       _parse_orderbook)
+from trading.auto_stop.quotes import validate
 from trading.auto_stop.us_calendar import market_clock
 from trading.kiwoom_readonly import KiwoomConfig, KiwoomError, KiwoomReadOnlyClient
 
@@ -29,8 +31,12 @@ PREOPEN_SOURCE = "PREOPEN"            # 장전 관측 (abu_quotes.source). 엔�
 PREOPEN_SENT_SOURCE = "PREOPEN_SENT"          # 장전 조회 시도 표지 (HTTP 전에 남긴다, valid=0)
 PREOPEN_NOT_SENT_SOURCE = "PREOPEN_NOT_SENT"  # 표지를 남겼지만 보내지 않은 것이 확실함 (표지 무효화, valid=0)
 TOKEN_REASON = "auto_buy_us_tick"     # 토큰 발급 기록(S01 저널 auth_token_events 에도 쌓임)에서 SHADOW 발급을 구분
+SHADOW_HTTP_TIMEOUT_SEC = 5.0         # 이미 나간 SHADOW 요청(발급 잠금 포함)이 S01 을 기다리게 하는 시간의 상한
 # SHADOW 조회가 마지막으로 쓴 토큰 발급 세대 (프로세스 메모리, web.kiwoom_holdings 세대와 같은 범위).
 _LAST_TOKEN_GEN: int | None = None
+# 정규장 S01 감시 중 토큰이 필요한데 없던 구간 (처음, 마지막 관측). 이만큼 아무도 발급을 시도하지 않으면 S01 이 토큰을 쓰지 않는 것이다.
+S01_TOKEN_IDLE_SEC = 120
+_TOKEN_NEED: tuple[float, float] | None = None
 _READ_ERRORS = (KiwoomError, requests.RequestException)
 
 
@@ -131,6 +137,24 @@ class _OrderbookClient(KiwoomReadOnlyClient):
         report = super().get_overseas_orderbook(token, exchange=exchange, ticker=ticker)
         self.last_orderbook[(ticker.strip().upper(), exchange.strip().upper())] = dict(report.get("summary") or {})
         return report
+
+
+class ShadowReader(LiveStopSellBroker):
+    """S01 조회 대역. `_quote_once` 만 바꾼다: S01 은 받은 응답을 G7 증거 파일에 기록하므로(capture_quote), 그대로 쓰면
+    SHADOW 시세가 S01 LIVE 검증 증거에 섞이고 파일 상한(줄 수)을 함께 소모한다. 429 재시도도 하지 않는다(예산 예외로 정지)."""
+
+    def _quote_once(self, ticker, exchange, diag):
+        diag["attempts"] += 1
+        try:
+            raw = self.client.get_overseas_orderbook(self.token, exchange=exchange, ticker=ticker)["quote"]
+        except Exception as exc:
+            raise QuoteUnavailable(f"{ticker}: 시세 조회 실패", info=self._diag_info(diag)) from exc
+        try:
+            return _parse_orderbook(raw, ticker, exchange)
+        except QuoteUnavailable as exc:
+            exc.info = {**self._diag_info(diag), **exc.info}
+            exc.responded = True          # 증권사가 응답했다 (인증은 통과, 시세 내용 문제)
+            raise
 
 
 def _budget_cause(exc: BaseException) -> BaseException | None:
@@ -287,6 +311,28 @@ class KiwoomMarketData:
                                net is not None, " / ".join(reasons) or None)
 
 
+def _shared_token(kh, config, now: float, stale: int | None):
+    """정규장 S01 감시 중: 공용 캐시의 토큰만 쓴다. 쓸 토큰이 없으면 발급하지 않고 S01Yield.
+
+    SHADOW 의 발급이 실패하면 같은 잠금을 기다리던 S01 이 peer_failed 로 발급 cooldown 에 들어가 시세 조회가 멈춘다(2026-12-24
+    독립 리뷰 P1). 감시할 포지션이 있는 S01 은 토큰이 없으면 tick 마다(실패 뒤에는 cooldown 마다) 발급을 시도한다. 그래서
+    max(S01_TOKEN_IDLE_SEC, S01 cooldown + 60초) 동안 시도가 하나도 없을 때만 None 을 돌려줘 직접 발급하게 한다: S01 이 토큰을
+    쓰지 않거나, S01 은 정상인데 SHADOW 요청만 인증 오류를 받은 경우다.
+    """
+    idle = max(S01_TOKEN_IDLE_SEC, s01_issue_cooldown_sec() + 60)
+    global _TOKEN_NEED
+    hit = kh.peek_entry(ACCOUNT_PROFILE, config)
+    if hit is not None and hit.gen != stale:
+        _TOKEN_NEED = None
+        return hit
+    since = _TOKEN_NEED[0] if _TOKEN_NEED and now - _TOKEN_NEED[1] <= S01_TOKEN_IDLE_SEC else now
+    _TOKEN_NEED = (since, now)
+    last = kh._TOKEN_LAST_ATTEMPT.get(kh._token_key(ACCOUNT_PROFILE, config)) or {}
+    if now - max(since, last.get("requested_at") or 0) >= idle:
+        return None
+    raise S01Yield("oauth: 정규장 S01 감시 중이라 토큰을 발급하지 않고 공용 캐시가 갱신되기를 기다립니다.")
+
+
 def build_market_data(settings, budget: CallBudget, *, force_token: bool = False) -> KiwoomMarketData:
     """tick 마다 새 조회 어댑터를 만든다. 전용 세션이라 S01 의 세션 객체와 공유하지 않는다."""
     from trading.auto_stop.settings import read_access_block_reason
@@ -296,13 +342,17 @@ def build_market_data(settings, budget: CallBudget, *, force_token: bool = False
     from web import kiwoom_holdings      # 무거운 web 모듈은 실제 조립 시에만
     global _LAST_TOKEN_GEN
     config = KiwoomConfig.from_profile(ACCOUNT_PROFILE)
+    config = dataclasses.replace(config, timeout_seconds=min(config.timeout_seconds, SHADOW_HTTP_TIMEOUT_SEC))
     client = _OrderbookClient(config, session=ThrottledSession(budget))
     # 강제 재발급은 SHADOW 가 실제로 쓴 토큰 세대를 stale_gen 으로 넘긴다: S01 등 다른 경로가 이미 새 세대를 발급했으면
     # 발급하지 않고 그 토큰을 쓴다. 이 프로세스에서 쓴 세대를 모르면(재시작 직후) 캐시 토큰은 무효 관측 이후에
     # 발급된 것이므로 강제하지 않는다. S01 의 발급 cooldown(gate)·조회 예산(lock_timeout)은 S01 전용이라 넘기지 않는다.
+    # 정규장에 S01 이 감시 중이면 발급(일반·강제)은 S01 몫이다: `_shared_token` 참고.
     stale = _LAST_TOKEN_GEN if force_token else None
-    entry = kiwoom_holdings.get_token_entry(ACCOUNT_PROFILE, config, client, force=stale is not None,
-                                            reason=TOKEN_REASON, stale_gen=stale)
+    entry = _shared_token(kiwoom_holdings, config, budget.clock(), stale) if s01_watching(budget.clock()) else None
+    if entry is None:
+        entry = kiwoom_holdings.get_token_entry(ACCOUNT_PROFILE, config, client, force=stale is not None,
+                                                reason=TOKEN_REASON, stale_gen=stale)
     _LAST_TOKEN_GEN = entry.gen
-    reader = LiveStopSellBroker(config, client=client, token=entry.token, token_gen=entry.gen, allow_orders=False)
+    reader = ShadowReader(config, client=client, token=entry.token, token_gen=entry.gen, allow_orders=False)
     return KiwoomMarketData(reader, budget, settings, clock=budget.clock)

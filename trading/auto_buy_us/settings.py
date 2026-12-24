@@ -75,8 +75,12 @@ def _verified(name: str) -> frozenset:
     return frozenset(out)
 
 
-def _same_path(a: str, b: str) -> bool:
-    return Path(a).expanduser().resolve() == Path(b).expanduser().resolve()
+def _same_path(a: str, b: str) -> bool | None:
+    """같은 파일인가. 경로를 해석할 수 없으면 None (예외를 내면 스케줄러 시작을 막는다)."""
+    try:
+        return Path(a).expanduser().resolve() == Path(b).expanduser().resolve()
+    except (OSError, RuntimeError, ValueError):
+        return None
 
 
 @dataclass(frozen=True)
@@ -122,8 +126,9 @@ class Settings:
             mode = "OFF"
             block = (f"AUTO_BUY_US_RT_MODE={raw} 는 허용되지 않습니다 (LIVE 포함). OFF 로 처리합니다."
                      if raw == "LIVE" else f"알 수 없는 AUTO_BUY_US_RT_MODE={raw}. OFF 로 처리합니다.")
-        elif journal and s01 and _same_path(journal, s01):
-            mode, block = "OFF", "RT 저널 경로가 S01 주문 저널(SCANNER_ORDER_JOURNAL_PATH)과 같아 OFF 로 처리합니다."
+        elif journal and s01 and (same := _same_path(journal, s01)) is not False:
+            mode, block = "OFF", ("RT 저널 경로가 S01 주문 저널(SCANNER_ORDER_JOURNAL_PATH)과 같아 OFF 로 처리합니다." if same
+                                  else "저널 경로를 해석할 수 없어 OFF 로 처리합니다 (AUTO_BUY_US_RT_JOURNAL_PATH 확인).")
         elif r1 or r2:
             mode, block = "OFF", r1 or r2
         return cls(mode=mode, mode_block=block, journal_path=journal,

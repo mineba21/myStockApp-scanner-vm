@@ -146,7 +146,7 @@ def test_throttled_session_passes_timeout_guard():
     s = ThrottledSession(b)
     for kw, want in (({"timeout": 5}, 6), ({"timeout": (3, 7)}, 11), ({}, 11)):
         try:
-            s.request("GET", "http://127.0.0.1:9/x", headers={"api-id": "a"}, **kw)
+            s.request("GET", "http://127.0.0.1:9/x", headers={"api-id": "usa20101"}, **kw)
         except Exception:
             pass
     assert seen == [6, 11, 11]

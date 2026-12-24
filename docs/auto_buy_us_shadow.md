@@ -1,6 +1,6 @@
 # account1 미국 자동매수 LIVE-Oriented SHADOW (RT1)
 
-2026-11-29 작성, 2026-11-30 단순화 구조(abu0002)로 개정, 2026-12-01 rev4(재주문 0회·장전 7% 검사)로 개정. rev4 설계: `docs/superpowers/specs/2026-12-01-auto-buy-rev4-design.md`(rev3와 다른 부분은 rev4가 우선, 부록 B에 테스트 변경 목록). rev3 설계: `docs/superpowers/specs/2026-11-30-auto-buy-simplification-design.md`(rev3, 이전 설계 `2026-11-28-kiwoom-live-oriented-shadow-design.md`와 충돌하면 이 문서가 우선). 사용자 승인 범위는 **개발**이다.
+2026-11-29 작성, 2026-11-30 단순화 구조(abu0002)로 개정, 2026-12-01 rev4(재주문 0회·장전 7% 검사)로 개정, 2026-12-24 S01 LIVE와 통합(S01 양보·토큰 정책·모니터 화면, 전략 변경 없음). VM 배포안: `docs/auto_buy_us_vm_deploy.md`. rev4 설계: `docs/superpowers/specs/2026-12-01-auto-buy-rev4-design.md`(rev3와 다른 부분은 rev4가 우선, 부록 B에 테스트 변경 목록). rev3 설계: `docs/superpowers/specs/2026-11-30-auto-buy-simplification-design.md`(rev3, 이전 설계 `2026-11-28-kiwoom-live-oriented-shadow-design.md`와 충돌하면 이 문서가 우선). 사용자 승인 범위는 **개발**이다.
 VM 배포, 저널 Migration 실행, SHADOW 활성화는 **하지 않았고** 각각 별도 승인이 필요하다. LIVE는 구현하지 않았다.
 
 ## 무엇을 하나
@@ -43,6 +43,8 @@ VM 배포, 저널 Migration 실행, SHADOW 활성화는 **하지 않았고** 각
 | `trading/auto_buy_us/decision.py` | 진입 계획, 개장 검사, 7% 상한(`cap7`)·재주문 검사(재주문 경로는 비활성: `max_replaces_per_session = 0`), 종료 조건, 손절 판정 (순수 함수) |
 | `trading/auto_buy_us/market.py` | 조회 전용 어댑터. 시세·거래소 확정·계좌 스냅샷. S01 브로커를 `allow_orders=False`로 재사용하되 전용 클라이언트·세션 |
 | `trading/auto_buy_us/limiter.py` | SHADOW 호출 제한(`CallBudget`, 메모리 간격·429 쿨다운·재시작 쿨다운)과 `ThrottledSession` |
+| `trading/auto_buy_us/s01_guard.py` | S01 tick 진행 여부·정규장 감시 여부 확인 (읽기만) |
+| `trading/auto_buy_us/monitor.py`, `web/auto_buy_us_api.py` | AUTO BUY MONITOR 조회 (`GET /api/auto-buy-us/monitor`, 저널 `mode=ro`, 쓰기 엔드포인트 없음) |
 | `trading/auto_buy_us/worker.py` | 수명 flock `WorkerLock`, 복구 정합성 점검 `consistency_problems` |
 | `trading/auto_buy_us/fill_model.py` | `CUR_V1` 체결 근거, 관측 공백(`has_gap`) |
 | `trading/auto_buy_us/executor.py` | `ShadowExecutor`(브로커 호출 없음, 취소는 즉시 확인). LIVE는 생성 거부 |
@@ -173,7 +175,7 @@ VM 배포, 저널 Migration 실행, SHADOW 활성화는 **하지 않았고** 각
 
 ### 검증 토큰과 VM 확인 절차
 
-`AUTO_BUY_US_RT_VERIFIED_CONTRACTS`(쉼표 구분, 기본 빈 집합)에는 **실제 VM 증거를 확인한 뒤에만** 토큰을 넣는다. 키움이 프리마켓 시세를 지원할 수 있다는 것(지원 가능성)은 응답 계약을 검증했다는 것과 다르다. 토큰이 없으면 그 시세는 검증되지 않은 것으로 보고, 모르는 토큰은 무시하며 경고를 남긴다. S01의 `AUTO_STOP_US_VERIFIED_CONTRACTS`와 같은 방식이다. VM 확인은 조회 전용(주문 없음)이고 별도 승인 후 운영자가 한다.
+`AUTO_BUY_US_RT_VERIFIED_CONTRACTS`(쉼표 구분, 기본 빈 집합)에는 **실제 VM 증거를 확인한 뒤에만** 토큰을 넣는다. 키움이 프리마켓 시세를 지원할 수 있다는 것(지원 가능성)은 응답 계약을 검증했다는 것과 다르다. 토큰이 없으면 그 시세는 검증되지 않은 것으로 보고, 모르는 토큰은 무시하며 경고를 남긴다. S01의 `AUTO_STOP_US_VERIFIED_CONTRACTS`와 같은 방식이다. VM 확인은 조회 전용(주문 없음)이고 별도 승인 후 운영자가 한다. **S01 LIVE 중에는 별도 프로세스에서 토큰을 발급하지 않는다**(`scripts/auto_stop_readonly_probe.py` 사용 금지, `docs/auto_stop_sell.md` G7). 실행 중인 서버의 스캔 카드 매수 창 시세(`GET /api/scanner-orders/quote`, 공용 토큰, `usa20101`)로 확인한다. 절차는 `docs/auto_buy_us_vm_deploy.md` 3단계.
 
 | 토큰 | VM에서 확인할 것 | 결과의 의미 |
 |---|---|---|
@@ -189,7 +191,7 @@ VM 배포, 저널 Migration 실행, SHADOW 활성화는 **하지 않았고** 각
 - **오류 보류 해제 첫 시세(#4):** 연속 오류 보류 뒤 처음 받은 유효 시세(회복 시세)는 그 시세로 손절·급변 재확인을 적용한다. 단 **새 매수 시작은 그 시세에서도 보류**(`BLOCKED(ERROR_HOLD)`)한다.
 - **인증 재시도 시각(#7):** 인증 실패의 60초 재시도 제한은 tick 시작이 아니라 실패를 관측한 시각 기준이다.
 - **WorkerLock fork 안전(#5):** 잠금을 획득한 PID(`owner_pid`)를 기록하고, fork된 자식은 부모의 flock을 쥔 것으로 보지 않으며 fd만 닫고 **부모의 잠금을 풀지 않는다**(`os.register_at_fork`).
-- **KST 09:00 가드(#6):** `[09:00 − 여유, 10:00)` KST에 HTTP를 보내지 않는다. 여유 = 요청 timeout + 1초. 요청 timeout은 `KiwoomConfig.timeout_seconds`(기본 15초, 환경변수 `KIWOOM_TIMEOUT_SECONDS`)이므로 기본 여유는 16초다. 10초는 timeout이 전달되지 않을 때만 쓰는 폴백이다.
+- **KST 09:00 가드(#6):** `[09:00 − 여유, 10:00)` KST에 HTTP를 보내지 않는다. 여유 = 요청 timeout + 1초. SHADOW 요청 timeout은 `min(KIWOOM_TIMEOUT_SECONDS, 5초)`이므로(2026-12-24, 이전 15초) 여유는 6초다. 10초는 timeout이 전달되지 않을 때만 쓰는 폴백이다.
 - **abu0002 Migration(#3):** v2 구조 검증을 커밋 전(리비전 트랜잭션 안)에 한다. 커밋 뒤 단계(권한 정리·스키마 검증·사후 검증)가 실패하면(`PostCommitVerifyFailed`) 롤백·자동 복원하지 않고 종료 코드 4와 백업 경로를 출력하며, 운영자가 **백업에서 복원**하고 그동안 런타임은 `SCHEMA_NOT_READY`로 막는다.
 - **미확정 BUY 사이클(#8):** 열린 BUY(`PLANNED`·`WORKING`·`CANCEL_REQUESTED`·`UNKNOWN`)가 남은 사이클은 청산 집계에서 제외한다(현금·실현손익·MDD 불변).
 - **보고서(R4):** 직전 마감 세션 하루만 생성, 누락일은 `누락 거래일: … (N일)`로 표시만(정상 거래일·손익 0으로 보지 않음), 손절 감시 공백(간격 >300초)은 `손절 감시 공백: N건 [종목]`과 날짜 `INCOMPLETE`(`데이터 부족: 성과 확정 불가`).
@@ -322,6 +324,28 @@ account1 App Key 단위 조회 한도(초당 5회, 피크 3회)를 S01·주문·
 
 예상 호출량(매수 5종목, 포지션 10개): 하루 약 4,500회(단순화 전 약 5,850회).
 
+### S01 LIVE 통합: 양보·토큰·조회 허용 목록 (2026-12-24)
+
+S01 코드는 바꾸지 않았다. 모두 SHADOW 쪽 규칙이며, 아래 2026-11-29 절과 다르면 이 절이 우선한다.
+
+| 항목 | 처리 |
+|---|---|
+| S01 tick 양보 | S01 tick이 프로세스 잠금을 쥔 동안 SHADOW는 HTTP를 보내지 않는다. 최대 8초 기다린 뒤에도 진행 중이면 그 호출을 포기한다(`budget_skip`). 상태를 확인할 수 없으면 진행 중으로 본다. 전송 직전에도 한 번 더 확인한다 |
+| 토큰 발급 중 양보 | 발급은 공용 발급 잠금을 쥔 채 일어나므로 기다리지 않고 바로 포기한다(서로 기다리는 상황 방지) |
+| 시작 시각 | SHADOW 작업의 첫 실행을 45초 뒤로 잡아 S01 tick과 15초 어긋나게 한다. 실행 지연이 있으면 어긋남은 줄 수 있고, 그때는 위 양보가 막는다 |
+| 요청 상한 | SHADOW 요청 timeout 5초(연결과 각 읽기에 따로 적용). 보통은 겹침이 5초 안에 끝나지만, 응답이 조금씩 오면 총시간은 더 길 수 있다 |
+| 토큰 | 별도 토큰을 발급하지 않고 서버 공용 캐시를 쓴다. 정규장에 S01이 감시 중이면 **일반·강제 발급을 모두 하지 않고** 캐시가 갱신되기를 기다린다. SHADOW 발급이 실패하면 같은 잠금을 기다리던 S01이 `peer_failed`로 60초 발급 쿨다운에 들어가 시세 조회가 멈추기 때문이다(독립 리뷰 P1). 감시할 포지션이 없어 S01이 토큰을 쓰지 않는 날에는, `max(120초, S01 발급 쿨다운 + 60초)` 동안 아무 발급 시도도 없었을 때만 SHADOW가 발급한다. S01은 정상인데 SHADOW만 8005를 받은 경우도 같다. 이 예외 발급이 실패하는 몇 초 사이에 S01이 처음 토큰을 요청하면 위 문제가 다시 생길 수 있다(가능성 매우 낮음) |
+| 급변 재확인 중 양보 | 재확인 조회를 S01에 양보해 못 보내면 `NEEDS_REVIEW`로 넘기지 않고 다음 tick의 새 시세로 다시 판정한다(`JUMP_CONFIRM_DEFERRED`, 알림은 로트마다 하루 1건). 확인하지 못한 채 마감하면 그 로트는 미평가, 그날은 `INCOMPLETE`다. 429·인증 실패·무효 시세는 이전처럼 `NEEDS_REVIEW`다 |
+| 작업 등록 격리 | SHADOW 작업 등록이 실패해도 S01과 스캔 작업은 시작된다. 해석할 수 없는 저널 경로는 OFF로 처리한다 |
+| 조회 허용 목록 | 전용 세션은 `usa20101`, `ust21110`, `ust21120`, `ust21070`과 토큰 발급만 보낸다. 주문·취소를 포함한 그 밖의 TR과 주문 경로(`ordr`)는 세션과 전송 어댑터 두 곳에서 `OrderPathRefused`로 거부한다 |
+| S01 증거 파일 | SHADOW 시세는 S01 G7 증거 파일(`g7_usa20101_capture.jsonl`)에 기록되지 않는다 |
+
+**남는 한계 — S01 우선권 미보장:** 이미 나간 SHADOW 요청 1건(보통 5초 이내)과 S01 호출의 겹침, 같은 초에 합산된 호출로 S01이 받을 수 있는 429는 막지 못한다. 양보는 같은 프로세스 안에서만 유효하다(uvicorn worker 1개 전제). 화면·수동 주문 호출은 대상이 아니다. 정규장 밖에서는 SHADOW가 발급할 수 있어, 그 발급이 실패하며 겹치면 S01의 장외 미확정 주문 대조가 60초 늦어질 수 있다. 완전한 보장은 App Key 공통 승인기(S01 변경, 별도 승인)가 필요하다.
+
+### AUTO BUY MONITOR 화면 (2026-12-24)
+
+웹 화면의 `AUTO BUY MONITOR` 탭. 모드, heartbeat(180초 넘으면 강조), 복구 보류, 전략별 현금·평가액·누적 수익률(기준일 표시)·진입/청산, 가상 포지션·주문, 경고, 최신 일일 보고 원문, SHADOW가 아닌 주문 수(항상 0이어야 함)를 보여 준다. 조회 전용이며 누적 수익률은 보고서와 같이 `COMPLETE`인 날만 쓴다. PR #14의 같은 이름 화면은 다른 저널용이라 가져오지 않았다.
+
 ### 최신 S01(PR #15, main 71a14a3) 호환과 API 경합 (2026-11-29)
 
 SHADOW 쪽에서 맞춘 것 (S01 코드는 바꾸지 않음):
@@ -394,7 +418,7 @@ python -m scripts.auto_buy_us_journal_migrate --journal "$AUTO_BUY_US_RT_JOURNAL
 | 종료 코드 | 의미 |
 |---|---|
 | 0 | 성공 (`--check`는 `CHECK_ONLY`) |
-| 2 | 사전 점검 실패 (경로 없음, 저널 없음+`--allow-create` 없음, 무결성 실패, **외래키 위반**, 대상 거부, 백업 실패) |
+| 2 | 사전 점검 실패 (경로 없음, 백업 폴더 쓰기 불가, 저널 없음+`--allow-create` 없음, 무결성 실패, **외래키 위반**, 대상 거부, 백업 실패) |
 | 3 | Migration 실패 (트랜잭션 롤백, 저널 원본 유지) |
 | 4 | 사후 검증 실패 — 운영 배포를 진행하지 말 것 |
 

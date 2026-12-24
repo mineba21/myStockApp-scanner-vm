@@ -15,7 +15,11 @@ QuoteUnavailable 변환을 타지 않고 호출자까지 그대로 올라간다 
   예산을 거친다. 전송마다 'sent' 를 세고, 보내지 않은 호출은 'budget_skip' 으로만 센다.
 - 실제 전송 경계: 장착된 어댑터(`_SendGuardAdapter`)가 send() 진입에서 피크 시간·쿨다운을 대기 없이 다시 검사한다
   (`check_send`). acquire 통과 뒤 전송 전에 금지 시간에 들어가면 보내지 않는다(BudgetExhausted, not_sent).
-이 보장은 SHADOW 자체 호출 제한이다. account1 App Key 전체에서 S01 우선권을 보장하지는 않는다.
+- 조회 TR 만 보낸다(`READ_API_IDS`). 주문·취소를 포함한 그 밖의 요청은 세션과 어댑터 양쪽에서 거부한다(OrderPathRefused).
+- S01 양보: `s01_active()` 가 참이면 보내지 않는다. 최대 `S01_WAIT_SEC` 기다렸다가 그래도 진행 중이면 BudgetExhausted.
+  토큰 발급(oauth)은 공용 발급 잠금을 쥔 채 불리므로 **기다리지 않고** 바로 포기한다(기다리면 그 잠금을 기다리는 S01 과 맞물린다).
+이 보장은 SHADOW 자체 호출 제한과 양보다. 이미 나간 요청 1건과의 겹침은 남으므로 account1 App Key 전체에서 S01 우선권을
+보장하지는 않는다.
 """
 from __future__ import annotations
 
@@ -25,11 +29,14 @@ import time
 from collections import Counter
 from datetime import datetime
 from typing import Callable
+from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
 import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
+
+from trading.kiwoom_readonly import TOKEN_PATH
 
 log = logging.getLogger(__name__)
 
@@ -38,6 +45,22 @@ PEAK_START_HOUR, PEAK_END_HOUR = 9, 10
 OAUTH_API_ID = "oauth"
 OUTCOMES = ("sent", "ok", "err", "http_429", "timeout", "budget_skip")
 _MAX_WAIT_ROUNDS = 8
+S01_WAIT_SEC, S01_POLL_SEC = 8.0, 0.5
+# SHADOW 가 보낼 수 있는 TR 전부: 시세, 예수금, 통화별 평가, 잔고, 토큰 발급
+READ_API_IDS = frozenset({OAUTH_API_ID, "usa20101", "ust21110", "ust21120", "ust21070"})
+
+
+class OrderPathRefused(RuntimeError):
+    """조회 허용 목록에 없는 요청 (주문 TR 포함). SHADOW 세션으로는 보내지 않는다."""
+
+
+def _checked_api_id(headers, url) -> str:
+    api_id, path = (headers or {}).get("api-id"), urlsplit(str(url)).path
+    if not api_id and path == TOKEN_PATH:
+        return OAUTH_API_ID
+    if api_id not in READ_API_IDS or api_id == OAUTH_API_ID or "ordr" in path.lower():
+        raise OrderPathRefused(f"자동매수 SHADOW 는 조회 TR 만 보낼 수 있습니다 (api-id={api_id!r}).")
+    return api_id
 
 
 class RateLimited(Exception):
@@ -53,11 +76,16 @@ class BudgetExhausted(Exception):
     not_sent = True
 
 
+class S01Yield(BudgetExhausted):
+    """S01 자동손절에 양보해 보내지 않았다 (시세·계좌 상태에 대해 아무것도 말해 주지 않는다. 다음 tick 에 다시 시도)."""
+
+
 class CallBudget:
     """SHADOW 호출 예산. 프로세스당 하나(runner): 429 쿨다운·간격·not_before 가 tick 을 넘어 유지된다."""
 
-    def __init__(self, settings, clock=time.time, sleep=time.sleep):
+    def __init__(self, settings, clock=time.time, sleep=time.sleep, s01_active: Callable[[], bool] | None = None):
         self.settings = settings
+        self.s01_active = s01_active         # S01 tick 진행 여부 (runner 가 s01_guard.s01_tick_active 를 넘긴다)
         self.clock, self.sleep = clock, sleep
         self.calls_this_tick = 0
         self.cooldown_until = -math.inf
@@ -92,16 +120,29 @@ class CallBudget:
         return start <= now < end
 
     def _gate_time(self, api_id: str, now: float, guard_sec: float) -> None:
-        """피크 시간·쿨다운 검사 (대기 없음). 위반이면 BudgetExhausted(not_sent)."""
+        """피크 시간·쿨다운·S01 진행 검사 (대기 없음). 위반이면 BudgetExhausted(not_sent)."""
         if self._in_peak(now, guard_sec):
             self._skip(api_id, "KST 09:00~10:00 피크 시간에는 SHADOW 조회를 하지 않습니다.")
         hold = max(self.cooldown_until, self.not_before)
         if now < hold:
             what = "429 쿨다운" if self.cooldown_until >= self.not_before else "재시작 쿨다운(잠금 획득 후 대기)"
             self._skip(api_id, f"{what} 중입니다 ({int(hold - now) + 1}초 남음).")
+        if self._s01_busy():
+            self._stats[(api_id, "budget_skip")] += 1
+            raise S01Yield(f"{api_id}: S01 자동손절 tick 이 진행 중이라 양보합니다.")
+
+    def _s01_busy(self) -> bool:
+        """S01 상태를 확인할 수 없으면 진행 중으로 본다 (보내지 않는 쪽)."""
+        if self.s01_active is None:
+            return False
+        try:
+            return bool(self.s01_active())
+        except Exception:
+            log.warning("[자동매수 SHADOW] S01 진행 여부 확인 실패, 이번 조회를 보내지 않습니다", exc_info=True)
+            return True
 
     def check_send(self, api_id: str, guard_sec: float = 0.0) -> None:
-        """실제 전송 경계(어댑터 send 진입)에서 한 번 더: 피크 시간·쿨다운만 대기 없이 검사한다 (Codex rev4 A4)."""
+        """실제 전송 경계(어댑터 send 진입)에서 한 번 더: 피크 시간·쿨다운·S01 진행을 대기 없이 검사한다 (Codex rev4 A4)."""
         self._gate_time(api_id, self.clock(), guard_sec)
 
     def _gate(self, api_id: str, now: float, guard_sec: float = 0.0) -> None:
@@ -113,7 +154,11 @@ class CallBudget:
     def acquire(self, api_id: str, *, guard_sec: float = 0.0) -> None:
         gap_any = 1.0 / self.settings.calls_per_sec
         gap_tr = 1.0 / self.settings.per_tr_per_sec
+        s01_wait = 0.0 if api_id == OAUTH_API_ID else S01_WAIT_SEC
         for _ in range(_MAX_WAIT_ROUNDS):
+            while s01_wait > 0 and self._s01_busy():
+                self.sleep(S01_POLL_SEC)
+                s01_wait -= S01_POLL_SEC
             now = self.clock()
             self._gate(api_id, now, guard_sec)
             wait = max(self._last_any + gap_any, self._last_by_tr.get(api_id, -math.inf) + gap_tr) - now
@@ -177,7 +222,7 @@ class _SendGuardAdapter(HTTPAdapter):
                                            raise_on_redirect=False, raise_on_status=False))
 
     def send(self, request, **kw):
-        api_id = request.headers.get("api-id") or OAUTH_API_ID
+        api_id = _checked_api_id(request.headers, request.url)
         self.budget.check_send(api_id, guard_sec=_request_timeout(kw.get("timeout")) + 1.0)
         return super().send(request, **kw)
 
@@ -197,7 +242,7 @@ class ThrottledSession(requests.Session):
         self.mount("http://", _no_retry_adapter(budget))
 
     def request(self, method, url, *args, headers=None, **kw):
-        api_id = (headers or {}).get("api-id") or OAUTH_API_ID
+        api_id = _checked_api_id(headers, url)
         kw["allow_redirects"] = False
         self.budget.acquire(api_id, guard_sec=_request_timeout(kw.get("timeout")) + 1.0)
         try:

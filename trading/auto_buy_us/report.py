@@ -203,6 +203,13 @@ def stop_watch_gaps(db, day: str, strategy: str | None = None, calendar=None) ->
     return out
 
 
+def _jump_unconfirmed(db, p, day: str) -> bool:
+    """마지막 유효가 뒤에 확인하지 못한 급변 시세가 있는가: 그 유효가는 그날의 평가 근거가 될 수 없다."""
+    return db.execute("SELECT 1 FROM abu_system_events WHERE kind='JUMP_CONFIRM_DEFERRED' AND at>=? "
+                      "AND json_extract(details_json,'$.position_id')=? AND json_extract(details_json,'$.day')=? LIMIT 1",
+                      (p["last_valid_at"], p["id"], day)).fetchone() is not None
+
+
 # ── 일 마감 ──────────────────────────────────────────────────
 def close_day(db, session_day: str, now: float, *, late: bool = False, calendar=None) -> list[dict]:
     """전략별 abu_daily_perf 한 행. 이미 있으면 쓰지 않고 기존 행을 돌려준다. late 면 항상 INCOMPLETE."""
@@ -216,7 +223,7 @@ def close_day(db, session_day: str, now: float, *, late: bool = False, calendar=
         open_value, unpriced = Decimal(0), 0
         for p in db.execute("SELECT * FROM abu_positions WHERE strategy=? AND state!='CLOSED' AND opened_day<=?",
                             (strat, session_day)):
-            if priced_on(p, session_day):
+            if priced_on(p, session_day) and not _jump_unconfirmed(db, p, session_day):
                 open_value += p["qty"] * Decimal(p["last_valid_price"])
             else:
                 unpriced += 1                       # 평가가 없는 포지션은 0 도 진입가도 대입하지 않는다

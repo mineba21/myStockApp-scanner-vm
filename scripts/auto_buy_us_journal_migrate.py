@@ -76,6 +76,14 @@ def runtime_digest(db) -> tuple:
     return n, h.hexdigest()
 
 
+def _writable_dir(directory) -> bool:
+    """directory(없으면 가장 가까운 기존 상위 폴더)에 파일을 만들 수 있는가. 만들지는 않는다."""
+    p = Path(directory).expanduser().absolute()
+    while not p.exists() and p != p.parent:
+        p = p.parent
+    return p.is_dir() and os.access(p, os.W_OK | os.X_OK)
+
+
 def run(journal, backup_dir, *, allow_create=False, check=False, report_dir=None) -> dict:
     rep = {"journal": str(journal), "expected_schema_version": EXPECTED_SCHEMA_VERSION, "started_at": time.time()}
     if not journal:
@@ -88,6 +96,8 @@ def run(journal, backup_dir, *, allow_create=False, check=False, report_dir=None
     rep["journal_exists"] = exists
     if not exists and not allow_create:
         raise Abort(2, f"저널 파일이 없습니다: {journal}. 새 저널을 만들려면 --allow-create (경로를 다시 확인할 것).")
+    if not _writable_dir(backup_dir):          # 커밋 뒤에 보고서·백업을 못 쓰는 상황을 미리 막는다 (--check 포함)
+        raise Abort(2, f"백업 폴더에 쓸 수 없습니다: {backup_dir}")
     rep["status_before"] = schema_status(journal)
     pre = None
     if exists:
@@ -193,10 +203,14 @@ def _verify(journal, pre, rep) -> list:
 def _write(rep, directory):
     if not directory:
         return
-    Path(directory).mkdir(parents=True, exist_ok=True)
     out = Path(directory) / f"auto_buy_us_migrate-{time.strftime('%Y%m%dT%H%M%S')}-{time.time_ns() % 10**9:09d}.json"
-    out.write_text(json.dumps(rep, ensure_ascii=False, indent=2, default=str))
-    os.chmod(out, 0o600)
+    try:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(json.dumps(rep, ensure_ascii=False, indent=2, default=str))
+        os.chmod(out, 0o600)
+    except OSError as exc:       # 보고서는 부가물이다: Migration 결과(종료 코드)를 가리지 않는다
+        print(f"[경고] 보고서를 쓰지 못했습니다: {exc}", file=sys.stderr)
+        return
     rep["report_file"] = str(out)
 
 

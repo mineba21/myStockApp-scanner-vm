@@ -145,3 +145,25 @@ def test_new_journal_creation_still_works(tmp_path):
     assert main(["--journal", p, "--backup-dir", str(tmp_path / "bk"), "--allow-create"]) == 0
     assert preflight_problems(p) == []
     assert upgrade_journal(p) == "abu0002"
+
+
+@pytest.mark.parametrize("extra", [["--check"], []])
+def test_unwritable_backup_dir_refused_before_any_change(tmp_path, capsys, extra):
+    """커밋 뒤에 보고서를 못 써서 결과가 가려지지 않게, 시작 전에 거부한다."""
+    import os
+    if os.geteuid() == 0:
+        pytest.skip("root 는 권한 검사를 받지 않는다")
+    locked = tmp_path / "locked"
+    locked.mkdir(mode=0o500)
+    journal = tmp_path / "j" / "n.sqlite"
+    journal.parent.mkdir()
+    assert main(["--journal", str(journal), "--backup-dir", str(locked / "bk"), "--allow-create", *extra]) == 2
+    assert "백업 폴더에 쓸 수 없습니다" in capsys.readouterr().err and not journal.exists()
+
+
+def test_report_write_failure_does_not_hide_success(tmp_path, capsys, monkeypatch):
+    from pathlib import Path
+    monkeypatch.setattr(Path, "write_text", lambda *a, **k: (_ for _ in ()).throw(OSError("disk full")))
+    journal = tmp_path / "n.sqlite"
+    assert main(["--journal", str(journal), "--backup-dir", str(tmp_path / "bk"), "--allow-create"]) == 0
+    assert "보고서를 쓰지 못했습니다" in capsys.readouterr().err and journal.exists()
