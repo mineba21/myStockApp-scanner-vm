@@ -15,7 +15,7 @@ import sqlite3
 from functools import lru_cache
 from pathlib import Path
 
-from trading.auto_buy_us.paths import SIDE_SUFFIXES, journal_conflict, spelling_problem
+from trading.auto_buy_us.paths import SIDE_SUFFIXES, journal_conflict, journal_path_problem, new_journal_problem
 
 EXPECTED_SCHEMA_VERSION = "abu0002"
 VERSION_TABLE = "abu_alembic_version"
@@ -164,7 +164,7 @@ def target_problem(path: str) -> str | None:
     거부: 심볼릭 링크 · S01 주문 저널 경로 · 본체·보조·잠금 파일이 다른 주문 저널의 파일과 겹침(paths.journal_conflict) · 하드 링크가 여럿인 파일(공유 DB) · 다른 사용자 소유 · 그룹/기타 권한이
     있는 기존 파일(0600 보다 넓음) · 같은 이름의 -wal/-shm/-journal 이 심볼릭 링크 · abu_ 가 아닌 사용자 객체.
     """
-    problem = spelling_problem(path)           # 가장 먼저: 아래 검사와 upgrade_journal 이 같은 파일을 보게 한다
+    problem = journal_path_problem(path)       # 가장 먼저: 아래 검사와 upgrade_journal 이 같은 파일을 보게 한다
     if problem:
         return problem
     raw = Path(path)
@@ -219,14 +219,15 @@ def preflight_problems(path: str) -> list[str]:
 
     순서: 대상 거부(target_problem, 경로는 resolve 전 값) → [기존 파일이면] 무결성 → abu_ 외래키 → abu0002 비호환
     (abu0002 가 아닌 저널) 또는 기대 v2 구조 불일치(abu0002 로 표시된 저널, structure_diff).
-    대상 거부·무결성 실패는 그 뒤 검사가 의미 없으므로 거기서 멈춘다. 파일이 없으면 대상 거부만 본다.
+    대상 거부·무결성 실패는 그 뒤 검사가 의미 없으므로 거기서 멈춘다. 파일이 없으면 대상 거부와 만들 폴더만 본다.
     """
     problem = target_problem(path)
     if problem:
         return [problem]
     resolved = str(Path(path).expanduser().resolve())
     if not os.path.isfile(resolved):
-        return []
+        problem = new_journal_problem(resolved)
+        return [problem] if problem else []
     out: list[str] = []
     try:
         db = _ro_connect(resolved)

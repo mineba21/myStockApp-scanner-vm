@@ -405,14 +405,14 @@ SHADOW 쪽에서 맞춘 것 (S01 코드는 바꾸지 않음):
 
 ```bash
 # 1) 사전 점검만 (백업·변경 없음)
-python -m scripts.auto_buy_us_journal_migrate --journal "$AUTO_BUY_US_RT_JOURNAL_PATH" --backup-dir /var/backups/mystockapp/auto_buy_us --check
+.venv/bin/python -m scripts.auto_buy_us_journal_migrate --backup-dir /var/backups/mystockapp/auto_buy_us --check
 # 2) 새 저널이면 --allow-create, 기존 저널이면 생략
-python -m scripts.auto_buy_us_journal_migrate --journal "$AUTO_BUY_US_RT_JOURNAL_PATH" --backup-dir /var/backups/mystockapp/auto_buy_us [--allow-create]
+.venv/bin/python -m scripts.auto_buy_us_journal_migrate --backup-dir /var/backups/mystockapp/auto_buy_us [--allow-create]
 ```
 
 | 옵션 | 의미 |
 |---|---|
-| `--journal` | 저널 경로. 기본값은 `AUTO_BUY_US_RT_JOURNAL_PATH` |
+| `--journal` | 저널 경로. 기본값은 `AUTO_BUY_US_RT_JOURNAL_PATH`. 앱과 같은 방법(`config.py`의 `load_dotenv()`, 이미 있는 환경변수가 우선)으로 `.env`에서 읽으므로 셸에서 `.env`를 실행하지 않는다 |
 | `--backup-dir` | 필수. **자동매수 전용** 백업 폴더. 저널 폴더·S01 저널 폴더·심볼릭 링크이거나 다른 파일이 하나라도 있으면 거부(`--check` 포함) |
 | `--allow-create` | 저널 파일이 없을 때 새로 만든다 (경로를 다시 확인할 것) |
 | `--check` | 사전 점검만. 백업·변경 없음 |
@@ -422,14 +422,14 @@ python -m scripts.auto_buy_us_journal_migrate --journal "$AUTO_BUY_US_RT_JOURNAL
 | 종료 코드 | 의미 |
 |---|---|
 | 0 | 성공 (`--check`는 `CHECK_ONLY`) |
-| 2 | 사전 점검 실패 (경로 없음, 백업 폴더 쓰기 불가, 저널 없음+`--allow-create` 없음, 무결성 실패, **외래키 위반**, 대상·백업 폴더 거부, 점검·백업 중 SQLite·파일 오류). 저널 변경 없음 |
+| 2 | 사전 점검 실패 (설정 읽기 실패, 경로 없음, 저널을 둘 폴더가 없거나 쓰기 불가, 백업 폴더 쓰기 불가, 저널 없음+`--allow-create` 없음, 무결성 실패, **외래키 위반**, 대상·백업 폴더 거부, 점검·백업 중 SQLite·파일 오류). 저널 변경 없음 |
 | 3 | Migration 실패 (트랜잭션 롤백, 저널 원본 유지) |
 | 4 | 사후 검증 실패 — 운영 배포를 진행하지 말 것 |
 
 - 실패해도 백업으로 자동 복원하지 않는다. 복원은 운영자가 판단한다.
 - 스케줄러·웹·store는 저널 스키마를 자동 생성하지 않는다. 준비되지 않으면 tick은 `SCHEMA_NOT_READY`로 건너뛴다.
 - 저널 경로가 S01 `SCANNER_ORDER_JOURNAL_PATH`와 같으면 OFF로 처리한다. 두 저널은 반드시 다른 파일이다. 본체뿐 아니라 `-wal`·`-shm`·`-journal`·`.lock`이 S01 저널이나 `ALLOCATION_JOURNAL_PATH`의 파일과 하나라도 겹치면(심볼릭 링크·하드 링크 포함) SHADOW는 OFF, Migration·백업은 종료 코드 2이고 모니터도 그 파일을 열지 않는다(`trading/auto_buy_us/paths.py`). 잠금 파일 자리에 다른 내용이 있으면 지우지 않고 `LOCK_REFUSED`로 끝낸다.
-- Migration·백업 명령은 `SCANNER_ORDER_JOURNAL_PATH`가 없으면 겹침을 확인할 수 없으므로 종료 코드 2로 거부한다. `~`로 시작하는 저널 경로, 앞뒤에 공백이 있는 경로, `-wal`·`-shm`·`-journal`·`.lock`으로 끝나는 이름도 거부한다. `./~/x`나 `x-wal/.`처럼 다르게 써도 정리한 이름으로 판단하며 `--check`·실제 실행·`upgrade_journal` 직접 호출이 같은 사유로 거부한다.
+- Migration·백업 명령은 `SCANNER_ORDER_JOURNAL_PATH`가 없으면 겹침을 확인할 수 없으므로 종료 코드 2로 거부한다. 저널 경로의 허용 기준은 `paths.journal_path_problem` 한 곳이다: ① 이미 정리된 절대경로(`~`·상대경로·`.`·`..`·`//`·끝의 `/` 불가) ② 폴더·파일 이름마다 앞뒤 공백·제어문자 없음 ③ `-wal`·`-shm`·`-journal`·`.lock`으로 끝나지 않음(링크를 해석한 경로에도 적용). SHADOW 설정·모니터·백업·`--check`·실제 실행·`upgrade_journal` 직접 호출이 같은 기준을 쓴다. 새 저널은 둘 폴더가 이미 있고 쓸 수 있어야 하며, 폴더를 대신 만들지 않는다.
 - Migration도 대상을 거부한다(종료 코드 2, `--check` 포함): 대상 경로가 `SCANNER_ORDER_JOURNAL_PATH`와 같거나, 기존 파일에 `abu_`로 시작하지 않는 사용자 테이블·인덱스·트리거·뷰가 있으면(`sqlite_*` 제외) 진행하지 않는다. `schema.upgrade_journal`도 같은 검사로 `ValueError`를 낸다.
 - 사전 점검 기준은 `schema.preflight_problems(path)` 한 곳이다(대상 거부 → 무결성 → `abu_` 외래키 → abu0002 비호환 순서. 이미 abu0002 로 표시된 저널은 비호환 대신 기대 v2 구조와 비교(`structure_diff`)해 필수 객체 누락·예상 밖 객체·정의 불일치가 있으면 백업·Migration 전에 거부하며, 자동 복구하지 않는다). `--check`·실제 실행·`upgrade_journal` 직접 호출이 같은 함수를 써서 같은 사유 문구로 거부한다(종료 코드 2 / `ValueError`). 직접 호출도 심볼릭 링크 경로를 resolve 전에 판정한다.
 - 무결성 (Codex P2, 2026-11-30):

@@ -20,6 +20,18 @@ from trading.auto_buy_us.paths import BACKUP_PREFIX, SIDE_SUFFIXES, backup_dir_p
 from trading.auto_buy_us.schema import schema_status, target_problem
 
 
+def load_app_env() -> str | None:
+    """앱과 같은 방법으로 .env 를 읽는다: config.py 의 load_dotenv() 를 그대로 쓴다 (이미 있는 환경변수가 우선).
+
+    실패하면 사유를 돌려준다. 설정값이 섞일 수 있는 예외 문구는 넣지 않는다.
+    """
+    try:
+        import config  # noqa: F401
+    except Exception as exc:
+        return f"앱 설정(config.py·.env)을 읽지 못했습니다: {type(exc).__name__}"
+    return None
+
+
 class BackupRefused(RuntimeError):
     """백업 폴더나 결과가 안전하지 않다. 원본은 바뀌지 않았다."""
 
@@ -68,8 +80,11 @@ def backup(src: str, dest_dir: str) -> Path:
 
 
 def main(argv=None):
+    if problem := load_app_env():
+        print(f"[중단] {problem}", file=sys.stderr)
+        return 2
     p = argparse.ArgumentParser(description="자동매수 저널 온라인 백업 (전용 폴더, 자동 삭제 없음)")
-    p.add_argument("--src", default=os.getenv("AUTO_BUY_US_RT_JOURNAL_PATH", ""))
+    p.add_argument("--src", default=os.getenv("AUTO_BUY_US_RT_JOURNAL_PATH", "").strip())
     p.add_argument("--dest", required=True, help="자동매수 전용 백업 폴더")
     args = p.parse_args(argv)
     if not args.src:

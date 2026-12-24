@@ -346,7 +346,8 @@ def _tree(root):
 @pytest.mark.parametrize("owner", ["foreign", "s01"])
 @pytest.mark.parametrize("spelling", ["~/db.sqlite3", "./~/db.sqlite3", ".//~/./db.sqlite3", "{cwd}/db.sqlite3-wal",
                                       "{cwd}/db.sqlite3-wal/.", "{cwd}/x/../db.sqlite3-shm/", "{cwd}/db.sqlite3.lock/x/..",
-                                      "{cwd}/db.sqlite3 ", " {cwd}/db.sqlite3"])
+                                      "{cwd}/db.sqlite3 ", " {cwd}/db.sqlite3", "{cwd}/db.sqlite3 /.", "{cwd}/db.sqlite3/",
+                                      "{cwd}/./db.sqlite3", "{cwd}/x/../db.sqlite3", "/{cwd}/db.sqlite3", "db.sqlite3"])
 def test_respelled_path_is_refused_the_same_way_by_every_entry_point(tmp_path, monkeypatch, capsys, owner, spelling):
     home, cwd = tmp_path / "home", tmp_path / "app"
     home.mkdir()
@@ -369,10 +370,72 @@ def test_respelled_path_is_refused_the_same_way_by_every_entry_point(tmp_path, m
     assert _tree(tmp_path) == before
 
 
-@pytest.mark.parametrize("spelling", ["{d}/buy.sqlite3", "{d}/./buy.sqlite3", "{d}/../buy/buy.sqlite3"])
+@pytest.mark.parametrize("spelling", ["{d}/buy.sqlite3", "{d}/my buy$US.sqlite3", "{d}/매수.sqlite3"])
 def test_normal_absolute_paths_still_migrate(tmp_path, spelling):
     (tmp_path / "buy").mkdir()
     path = spelling.format(d=tmp_path / "buy")
     args = ["--journal", path, "--backup-dir", str(tmp_path / "bk"), "--allow-create"]
     assert mig.main([*args, "--check"]) == 0 and mig.main(args) == 0 and mig.main(args) == 0
     assert upgrade_journal(path) == "abu0002"
+
+
+# ── 공통 경로 기준: 표기를 어떻게 바꿔도 모든 진입점의 판정이 같다 ──────────────
+def _verdicts(path, backup, capsys):
+    """(--check, 실제 실행, 직접 호출) 결과. 거부는 사유 문구, 통과는 None."""
+    out = []
+    for extra in (["--check"], []):
+        code = mig.main(["--journal", path, "--backup-dir", str(backup), "--allow-create", *extra])
+        err = capsys.readouterr().err
+        assert code in (0, 2), (path, code, err)          # 경로 문제를 3·4 로 미루지 않는다
+        out.append(err.strip().removeprefix("[중단] ") if code else None)
+    try:
+        upgrade_journal(path, allow_create=True)
+        out.append(None)
+    except ValueError as exc:
+        out.append(str(exc))
+    return out
+
+
+@pytest.mark.parametrize("name,allowed", [
+    ("buy.sqlite3", True), ("buy$US.sqlite3", True), ("my buy.sqlite3", True), ("매수.sqlite3", True), ("~buy.sqlite3", True),
+    ("buy.sqlite3 ", False), (" buy.sqlite3", False), ("buy.sqlite3\t", False), ("buy.sqlite3\u3000", False),
+    ("buy\n.sqlite3", False), ("buy.sqlite3-wal", False), ("buy.sqlite3.lock", False)])
+def test_every_spelling_of_a_path_gets_one_verdict(tmp_path, monkeypatch, capsys, name, allowed):
+    from trading.auto_buy_us.schema import schema_status
+    for n, (prefix, suffix) in enumerate((p, s) for p in ("{d}/", "{d}/./", "{d}/x/../", "", "./")
+                                         for s in ("", "/", "/.", "//./", "/x/..")):
+        d = tmp_path / str(n) / "data"
+        (d / "x").mkdir(parents=True)
+        monkeypatch.chdir(d)
+        path, before = prefix.format(d=d) + name + suffix, _tree(d)
+        got = _verdicts(path, tmp_path / str(n) / "bk", capsys)
+        assert len(set(got)) == 1, (path, got)
+        if allowed and (prefix, suffix) == ("{d}/", ""):          # 정리된 절대경로만 허용한다
+            assert got[0] is None, (path, got)
+            assert {k.split("-")[0] for k in _tree(d)} == {name} and schema_status(str(d / name))["schema_ready"]
+        else:
+            assert got[0], path
+            assert _tree(d) == before and not (tmp_path / str(n) / "bk").exists()
+            _env(monkeypatch, path)
+            if path == path.strip():                      # 앞뒤 공백은 앱이 .env 를 읽을 때 이미 지운다
+                assert Settings.from_env().mode == "OFF" and not schema_status(path)["schema_ready"]
+
+
+@pytest.mark.parametrize("case", ["missing", "nested_missing", "file", "read_only", "target_is_folder"])
+def test_new_journal_needs_a_usable_parent_folder(tmp_path, capsys, case):
+    """`--check` 가 통과한 뒤 실제 실행이 폴더 때문에 실패하지 않는다. 폴더를 대신 만들지도 않는다."""
+    parent = tmp_path / "data"
+    if case == "nested_missing":
+        parent = parent / "a" / "b"
+    elif case == "file":
+        parent.write_text("x")
+    elif case == "read_only":
+        parent.mkdir(mode=0o500)
+        if os.access(parent, os.W_OK):
+            pytest.skip("root 는 권한 검사를 받지 않는다")
+    elif case == "target_is_folder":
+        (parent / "buy.sqlite3").mkdir(parents=True)
+    before = sorted(str(p) for p in tmp_path.rglob("*"))
+    got = _verdicts(str(parent / "buy.sqlite3"), tmp_path / "bk", capsys)
+    assert got[0] and len(set(got)) == 1
+    assert sorted(str(p) for p in tmp_path.rglob("*")) == before

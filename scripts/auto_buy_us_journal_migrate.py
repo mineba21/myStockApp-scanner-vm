@@ -8,6 +8,7 @@
 기존 데이터 보존·신규 객체 확인. 앱을 멈춘 상태에서 실행한다. 실패해도 백업으로 자동 복원하지 않는다.
 보고서에는 테이블 이름·건수·해시·스키마만 남기고 행 내용은 남기지 않는다.
 
+경로는 앱과 같은 방법(config.py 의 load_dotenv)으로 .env 에서 읽는다. 셸에서 .env 를 실행하지 않는다.
 백업 폴더는 자동매수 전용이어야 한다 (다른 파일이 있으면 거부). 기존 백업은 지우거나 덮어쓰지 않는다.
 
 종료 코드: 0 성공 · 2 커밋 전 실패(대상 거부·abu0002 비호환 상태·점검·백업 중 오류 포함, 저널 변경 없음) · 3 Migration 실패(롤백) · 4 사후 검증 실패
@@ -23,7 +24,7 @@ import sys
 import time
 from pathlib import Path
 
-from scripts.auto_buy_us_journal_backup import backup
+from scripts.auto_buy_us_journal_backup import backup, load_app_env
 from trading.auto_buy_us.journal_migrations.ddl_v2 import REBUILT, REMOVED_RUNTIME_KEYS
 from trading.auto_buy_us.paths import backup_dir_problem, s01_path_missing
 from trading.auto_buy_us.schema import (EXPECTED_SCHEMA_VERSION, PostCommitVerifyFailed, VERSION_TABLE, expected_objects,
@@ -228,8 +229,11 @@ def _write(rep, directory):
 
 
 def main(argv=None):
+    if problem := load_app_env():
+        print(f"[중단] {problem}", file=sys.stderr)
+        return 2
     p = argparse.ArgumentParser(description="자동매수 RT1 저널 스키마 Migration (명시적 배포 작업)")
-    p.add_argument("--journal", default=os.getenv("AUTO_BUY_US_RT_JOURNAL_PATH", ""))
+    p.add_argument("--journal", default=os.getenv("AUTO_BUY_US_RT_JOURNAL_PATH", "").strip())
     p.add_argument("--backup-dir", required=True, help="자동매수 전용 백업 폴더 (저널 폴더·S01 백업 폴더와 다른 곳)")
     p.add_argument("--allow-create", action="store_true", help="저널 파일이 없을 때 새로 만든다")
     p.add_argument("--check", action="store_true", help="사전 점검만 (백업·변경 없음)")

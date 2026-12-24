@@ -64,20 +64,26 @@ S01 저널과 다른 새 파일이다. 경로는 1단계에서 확인한 폴더�
 백업 폴더는 **자동매수 전용**(`/var/backups/mystockapp/auto_buy_us`)이다. S01 백업이 있는 상위 폴더를 지정하면 `exit=2`로 거부된다.
 저널에 이미 `abu_` 테이블이 있으면 새로 만들지 말고 멈추고 보고한다.
 
-앱을 멈춘 뒤 `.env`에 `AUTO_BUY_US_RT_JOURNAL_PATH=<새 저널 절대경로>`만 추가하고, 앱 사용자로 실행한다.
+앱을 멈춘 뒤 `.env`에 `AUTO_BUY_US_RT_JOURNAL_PATH=<새 저널 절대경로>`만 추가하고, 앱 폴더에서 앱 사용자로 새 셸을 열어 실행한다.
+명령이 앱과 같은 방법(`config.py`의 python-dotenv)으로 `.env`를 읽으므로 **`.env`를 셸에서 불러오지 않는다**. 앱처럼 이미 설정된 환경변수가 `.env`보다 우선하므로, 출력의 `journal`이 `.env`에 적은 경로와 같은지 확인한다.
+경로는 정리된 절대경로만 받는다(`~`, 상대경로, `./`, `../`, `//`, 끝의 `/`, 이름 앞뒤 공백은 거부). 저널을 둘 폴더는 미리 만들어 둔다.
 
 ```bash
-( set -a; . ./.env; set +a; .venv/bin/python -m scripts.auto_buy_us_journal_migrate --backup-dir /var/backups/mystockapp/auto_buy_us --allow-create --check; echo "exit=$?" )
+( .venv/bin/python -m scripts.auto_buy_us_journal_migrate --backup-dir /var/backups/mystockapp/auto_buy_us --allow-create --check; rc=$?; echo "exit=$rc"; exit "$rc" )
 ```
 
 ```bash
-( set -a; . ./.env; set +a; .venv/bin/python -m scripts.auto_buy_us_journal_migrate --backup-dir /var/backups/mystockapp/auto_buy_us --allow-create; echo "exit=$?" )
+( .venv/bin/python -m scripts.auto_buy_us_journal_migrate --backup-dir /var/backups/mystockapp/auto_buy_us --allow-create; rc=$?; echo "exit=$rc"; exit "$rc" )
 ```
 
-- 첫 명령은 `CHECK_ONLY`·`exit=0`, 둘째는 `result: OK`·`schema_version: abu0002`·`exit=0`이어야 한다. 파일 권한은 600.
-- `exit=2`는 커밋 전 실패(저널 변경 없음, 경로·백업 폴더 거부와 백업 실패 포함), `3`은 롤백됨, `4`는 커밋 후 검증 실패다. 모두 멈추고 보고한다. 모드는 OFF이므로 앱(S01 포함)은 다시 시작해도 된다.
-- 새 저널은 그 시점까지 백업할 내용이 없다. 이후 정기 백업은 위 명령처럼 `.env`를 불러온 뒤 `python -m scripts.auto_buy_us_journal_backup --dest /var/backups/mystockapp/auto_buy_us`를 쓴다(S01 저널 경로를 모르면 거부, 자동 삭제가 없으므로 용량은 사람이 관리). S01용 `scripts.auto_stop_journal_backup`은 자동매수 저널에 쓰지 않는다.
+- 첫 명령이 `CHECK_ONLY`·`exit=0`일 때만 둘째를 실행한다. 둘째는 `result: OK`·`schema_version: abu0002`·`exit=0`이어야 한다. 파일 권한은 600.
+- 화면의 `exit=`는 명령의 실제 종료 코드이며 셸에도 그대로 전달된다. `exit=2`는 커밋 전 실패(저널 변경 없음, 설정 읽기 실패, 경로·저널 폴더·백업 폴더 거부와 백업 실패 포함), `3`은 롤백됨, `4`는 커밋 후 검증 실패다. 모두 멈추고 보고한다. 모드는 OFF이므로 앱(S01 포함)은 다시 시작해도 된다.
+- 새 저널은 그 시점까지 백업할 내용이 없다. 이후 정기 백업은 아래 명령을 쓴다(`.env` 읽기는 위와 같음, S01 저널 경로를 모르면 거부, 자동 삭제가 없으므로 용량은 사람이 관리). S01용 `scripts.auto_stop_journal_backup`은 자동매수 저널에 쓰지 않는다.
 - 앱 시작 후 S01 health를 다시 확인하고, 모니터에 저널 준비됨·`OFF`가 보이는지 본다.
+
+```bash
+( .venv/bin/python -m scripts.auto_buy_us_journal_backup --dest /var/backups/mystockapp/auto_buy_us; rc=$?; echo "exit=$rc"; exit "$rc" )
+```
 
 ## 5단계. ⛔ SHADOW 전환 (현재 차단됨)
 
@@ -131,7 +137,9 @@ A에도 좁은 경합이 남는다: 예외 발급이 실패하는 몇 초 사이
 | P3 백업 실패 종료 코드 | 커밋 전 실패는 모두 2 |
 | P3 토큰 발급 설명 | 3단계의 토큰 주의로 정정 |
 
-이후 재리뷰를 두 번 받아 P1 4건, P2 8건(중복 제외)을 더 고쳤다: Migration URL의 `?` 해석, 링크·`~`·보조 파일 이름, S01 경로를 모르는 실행, S01 저널 백업·열람 거부, 미확인 표시의 날짜별 보존과 재시작 표지 보호, 돌아오지 않는 전송과 거절된 긴급 알림, 빈 저널의 종료 코드. 그 마지막 수정(`1cad004`)만 다시 리뷰해 나온 2건(P2 경로 표기 변형에 따른 Migration 검사 우회, P3 늦게 성공한 알림이 채널 대기를 초기화)도 고쳤다. **이 2건의 수정은 회귀 테스트로만 확인했고, 최종 배포 검토는 별도로 진행한다.**
+이후 재리뷰를 두 번 받아 P1 4건, P2 8건(중복 제외)을 더 고쳤다: Migration URL의 `?` 해석, 링크·`~`·보조 파일 이름, S01 경로를 모르는 실행, S01 저널 백업·열람 거부, 미확인 표시의 날짜별 보존과 재시작 표지 보호, 돌아오지 않는 전송과 거절된 긴급 알림, 빈 저널의 종료 코드. 그 마지막 수정(`1cad004`)만 다시 리뷰해 나온 2건(P2 경로 표기 변형에 따른 Migration 검사 우회, P3 늦게 성공한 알림이 채널 대기를 초기화)도 고쳤다. 
+
+그 수정(`03bce3f`)과 PR 전체를 마지막으로 리뷰해 나온 4건도 고쳤다: P2 경로 이름 끝 공백 뒤 `/.`(허용 기준을 "정리된 절대경로"로 통일), P2 문서 명령과 앱의 `.env` 해석 차이, P3 문서 명령의 종료 코드 유실, P3 저널을 둘 폴더 미확인. **이 4건의 수정은 회귀 테스트와 문서 명령 리허설로 확인했고 Codex 재리뷰는 받지 않았다.**
 
 남긴 P3: 전일 보고가 다음 날 계획 뒤로 밀리면 Heat에 다음 날 예약이 섞일 수 있음 · 하루에 여러 번 끊긴 손절 감시 공백이 포지션당 1건으로 집계됨 · 잠금 파일 내용 검사가 "숫자 두 개" 형식이면 모두 허용함.
 

@@ -33,7 +33,7 @@ def _identity(path: str) -> set:
     try:
         st = os.stat(path)
         out.add(("inode", st.st_dev, st.st_ino))
-    except FileNotFoundError:
+    except (FileNotFoundError, NotADirectoryError):
         pass
     return out
 
@@ -46,21 +46,36 @@ def s01_path_missing() -> str | None:
     """S01 저널 경로를 모르면 겹침을 확인할 수 없다: 배포 명령(Migration·백업)은 진행하지 않는다."""
     if os.getenv(S01_JOURNAL_ENV, "").strip():
         return None
-    return f"{S01_JOURNAL_ENV} 가 없어 S01 저널과 겹치는지 확인할 수 없습니다 (서비스와 같은 .env 를 불러온 뒤 실행할 것)."
+    return f"{S01_JOURNAL_ENV} 가 없어 S01 저널과 겹치는지 확인할 수 없습니다 (앱 폴더의 .env 에 있어야 합니다)."
 
 
-def spelling_problem(journal: str) -> str | None:
-    """검사한 파일과 여는 파일이 달라질 수 있는 경로 표기면 사유. `./`·끝의 `/.`·`..`·링크를 정리한 이름으로 본다.
+def journal_path_problem(journal: str) -> str | None:
+    """저널 경로의 공통 허용 기준. 앱·모니터·Migration(`--check`·실제 실행·직접 호출)·백업이 모두 이 함수로 판정한다.
 
-    `~` 로 시작하는 경로를 여기서 거부하므로 통과한 경로는 expanduser 를 하든 안 하든 같은 파일이다.
+    허용: ① 이미 정리된 절대경로(`~`·상대경로·`.`·`..`·`//`·끝의 `/` 없음) ② 폴더·파일 이름마다 앞뒤 공백과 제어문자 없음
+    ③ 파일 이름이 다른 저널의 보조·잠금 파일 꼴이 아님. ②③은 링크를 해석한 경로에도 적용한다. 그래서 통과한 경로는
+    누가 어떻게 열어도 같은 파일이고, 해석한 경로로 다시 검사해도 판정이 같다.
     """
-    raw, real = Path(journal), Path(journal).resolve()
-    if str(journal) != str(journal).strip():
-        return f"저널 경로의 앞뒤에 공백이 있습니다: {str(journal)!r}"
-    if raw.parts and raw.parts[0].startswith("~"):
-        return f"저널 경로에 ~ 를 쓸 수 없습니다 (절대경로로 지정할 것): {journal}"
-    if any(p.name.endswith((*SIDE_SUFFIXES, LOCK_SUFFIX)) for p in (raw, real)):
-        return f"저널 이름이 다른 저널의 보조·잠금 파일 이름과 같은 꼴입니다: {journal}"
+    raw = str(journal)
+    if not raw.startswith("/") or raw.startswith("//") or "\0" in raw or os.path.normpath(raw) != raw:
+        return f"저널은 정리된 절대경로여야 합니다 (상대경로, ~, ., .., //, 끝의 / 불가): {raw!r}"
+    for p in (Path(raw), Path(raw).resolve()):
+        if any(part != part.strip() or not part.isprintable() for part in p.parts):
+            return f"저널 경로의 이름에 앞뒤 공백이나 제어문자가 있습니다: {raw!r}"
+        if p.name.endswith((*SIDE_SUFFIXES, LOCK_SUFFIX)):
+            return f"저널 이름이 다른 저널의 보조·잠금 파일 이름과 같은 꼴입니다: {raw!r}"
+    return None
+
+
+def new_journal_problem(target: str) -> str | None:
+    """아직 없는 저널을 만들 수 없는 사유. 폴더를 대신 만들지 않는다 (경로 오타를 새 폴더로 굳히지 않는다)."""
+    if os.path.lexists(target):
+        return f"저널 경로에 일반 파일이 아닌 것이 있습니다: {target}"
+    parent = os.path.dirname(target)
+    if not os.path.isdir(parent):
+        return f"저널을 둘 폴더가 없습니다 (먼저 만들고 다시 실행할 것): {parent}"
+    if not os.access(parent, os.W_OK | os.X_OK):
+        return f"저널을 둘 폴더에 쓸 수 없습니다: {parent}"
     return None
 
 
@@ -76,7 +91,7 @@ def journal_conflict(journal: str) -> str | None:
             for f, mine in own.items():
                 if mine & ident:
                     return f"자동매수 파일 {f} 이(가) {label}({env})의 파일 {other} 과(와) 겹칩니다"
-    return spelling_problem(journal)
+    return journal_path_problem(journal)
 
 
 def backup_dir_problem(journal: str, directory: str) -> str | None:
