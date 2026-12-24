@@ -228,6 +228,25 @@ def test_manual_resolve_refuses_incomplete_external_cancel(h, label, filled):
     assert h.orders()[0]["state"] == "UNKNOWN"
 
 
+def test_numberless_unknown_tells_operator_to_retry_and_then_books_late_fill(h):
+    """주문번호 없는 UNKNOWN 은 자동 대조되지 않는다: 거부 안내가 재시도를 요구하고, 재시도하면 늦은 체결이 반영된다."""
+    n, pid = start(h), h.live["CINF"]
+    o = h.orders()[0]
+    h.store.transition(o["id"], h.clock(), frm=("SUBMITTED",), to="UNKNOWN", order_number=None)
+    resolve = lambda: service.resolve_unknown(h.store, h.broker, o["id"], order_number=n,
+                                              confirmation_ticker="CINF", now=h.clock())
+    raw(h, n, ord_stat_nm="취소완료", cntr_qty="0", cncl_qty="0")
+    with pytest.raises(service.Refused, match="자동으로 대조되지 않습니다.*다시 해제하세요"):
+        resolve()
+    assert h.orders()[0]["state"] == "UNKNOWN" and h.orders()[0]["order_number"] is None
+    with pytest.raises(service.Refused):              # 잠금 유지
+        service.disable(h.store, pid, now=h.clock())
+    raw(h, n, ord_stat_nm="취소완료")                 # 체결 2 · 취소 3 반영
+    resolve()
+    assert h.orders()[0]["state"] == "CANCELLED" and h.pos(pid)["total_filled_qty"] == 2
+    assert h.event(pid)["state"] == "NEEDS_REVIEW" and len(h.broker.sells) == 1
+
+
 def test_plain_rejection_still_closes_at_once(h):
     n = start(h)
     raw(h, n, cntr_qty="0", cncl_qty="0")

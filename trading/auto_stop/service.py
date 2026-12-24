@@ -280,8 +280,11 @@ def resolve_unknown(store, broker, order_id, *, order_number: str | None, confir
     owner = store.position(store.event(full["exit_event_id"])["position_id"])
     row = alternative.own_cancel_row(full, owner, row)
     if alternative.cancel_unproven(full, owner, row):
+        # 거부된 요청의 주문번호는 저장하지 않는다. 번호 없는 주문은 자동 대조 대상이 아니므로 다시 해제해야 반영된다.
         raise Refused(f"체결 {row['filled_quantity']}주와 취소 수량의 합이 주문 수량과 맞지 않습니다. 체결 반영이 늦을 수 "
-                      "있어 해제하지 않고 계속 대조합니다.")
+                      "있어 해제하지 않습니다. " + ("계속 자동으로 대조합니다." if o["order_number"] else
+                      "이 주문은 주문번호가 기록되지 않아 자동으로 대조되지 않습니다. 키움 앱에서 체결 수량을 확인한 뒤 "
+                      "다시 해제하세요."))
     if o["state"] == "CANCEL_UNKNOWN" and alternative.tagged(owner) and row["state"] in ("OPEN", "PARTIAL"):
         # 일반 접수 상태로 되돌리면 늦게 처리된 취소를 외부 취소로 읽어 취소 증거 검사를 건너뛴다.
         raise Refused("원주문이 아직 미체결로 보입니다. 취소 결과를 알 수 없어 해제하지 않고 계속 대조합니다. "
