@@ -190,16 +190,19 @@ def test_void_partial_cancel_not_ours_stays_rejected(h, scope):
 @pytest.mark.parametrize("scope", [alt.REPLACE_SCOPE, ""])
 @pytest.mark.parametrize("label,final", [("무효주문", "REJECTED"), ("취소완료", "CANCELLED")])
 @pytest.mark.parametrize("closed", [False, True])
-def test_external_cancel_keeps_tracking_late_fill(h, scope, label, final, closed):
+@pytest.mark.parametrize("filled,cancelled", [(0, 3), (1, 0), (0, 0)])
+def test_external_cancel_keeps_tracking_late_fill(h, scope, label, final, closed, filled, cancelled):
     """앱에서 직접 취소: 체결이 빠진 행으로 종결하지 않고, 바로 알리고, 늦은 체결을 반영한 뒤 재주문 없이 끝낸다."""
+    if label == "무효주문" and filled == cancelled == 0:
+        pytest.skip("실제 거부와 구분할 수 없는 행 — test_plain_rejection_still_closes_at_once")
     h.set(replace_alternative=scope, replace_enabled=bool(scope))
     n, pid = start(h), h.live["CINF"]
     if closed:
         h.clock.set(ts(2026, 11, 23, 16, 5))
-    raw(h, n, ord_stat_nm=label, cntr_qty="0", cncl_qty="3")
+    raw(h, n, ord_stat_nm=label, cntr_qty=str(filled), cncl_qty=str(cancelled))
     h.tick(3)
     o = h.orders()[0]
-    assert (o["state"], o["broker_state"]) == ("SUBMITTED", "CANCEL_UNPROVEN")
+    assert o["broker_state"] == "CANCEL_UNPROVEN" and o["state"] in ("SUBMITTED", "PARTIAL_FILLED")
     assert h.event(pid)["state"] == "NEEDS_REVIEW"
     assert len([k for k in h.alert_keys() if k == f"event:{h.event(pid)['id']}:review"]) == 1
     with pytest.raises(service.Refused):              # 늦은 체결을 기다리는 동안 관리 해제 불가
@@ -211,6 +214,18 @@ def test_external_cancel_keeps_tracking_late_fill(h, scope, label, final, closed
     assert h.orders()[0]["state"] == final and h.orders()[0]["filled_qty"] == 2
     assert h.pos(pid)["total_filled_qty"] == 2 and h.pos(pid)["remaining_managed_qty"] == 3
     assert h.event(pid)["state"] == "NEEDS_REVIEW" and len(h.broker.sells) == 1 and not h.broker.cancels
+
+
+@pytest.mark.parametrize("label,filled", [("취소완료", "0"), ("무효주문", "1")])
+def test_manual_resolve_refuses_incomplete_external_cancel(h, label, filled):
+    """전송 결과 불명 주문도 취소 수량이 비어 있는 취소 행으로는 수동 종결할 수 없다."""
+    n = start(h)
+    o = h.orders()[0]
+    h.store.transition(o["id"], h.clock(), frm=("SUBMITTED",), to="UNKNOWN")
+    raw(h, n, ord_stat_nm=label, cntr_qty=filled, cncl_qty="0")
+    with pytest.raises(service.Refused, match="합이 주문 수량과 맞지 않습니다"):
+        service.resolve_unknown(h.store, h.broker, o["id"], order_number=n, confirmation_ticker="CINF", now=h.clock())
+    assert h.orders()[0]["state"] == "UNKNOWN"
 
 
 def test_plain_rejection_still_closes_at_once(h):

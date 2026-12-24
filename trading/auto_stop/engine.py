@@ -806,7 +806,7 @@ class Engine:
             self._stat("cancel_unproven", o["ticker"])
             if o["state"] not in ("CANCEL_PENDING", "CANCEL_UNKNOWN"):
                 self._review_event(ev, f"주문이 외부에서 취소된 것으로 보이지만 체결 {row['filled_quantity']}주와 취소 "
-                                       f"{row['cancelled_quantity']}주의 합이 주문 {o['requested_qty']}주와 다릅니다 — "
+                                       f"{row.get('cancelled_quantity') or 0}주의 합이 주문 {o['requested_qty']}주와 다릅니다 — "
                                        "늦은 체결을 계속 대조합니다")
             return row
         if state == "FILLED":
