@@ -176,6 +176,18 @@ class OAuthTests(unittest.TestCase):
         self.assertEqual(r.json()['error'],'invalid_client')
         self.assertEqual(self.grant_rows(),before)  # family kept, no "used" marker, no new tokens
 
+    def test_registration_capacity_is_an_oauth_error(self):
+        import time
+        with self.provider.db() as db:
+            for i in range(499):  # setUp registered one; the limit is 500
+                self.provider.put(db,'client','filler-%d'%i,{},time.time()+3600)
+        r=self.client.post('/register',json={'client_name':'One too many','redirect_uris':['https://client.example/callback'],
+            'grant_types':['authorization_code','refresh_token'],'response_types':['code'],'token_endpoint_auth_method':'none','scope':'scanner:read'})
+        self.assertEqual(r.status_code,400,r.text)
+        self.assertEqual(r.json()['error'],'invalid_client_metadata')
+        with self.provider.db() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM objects WHERE kind='client'").fetchone()[0],500)
+
     def start_flow(self):
         a=self.authorize(); page=self.client.get(a.headers['location'])
         return {k:re.search('name="'+k+'" value="([^"]+)"',page.text).group(1) for k in ('flow','csrf')}

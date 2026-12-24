@@ -61,10 +61,10 @@ class OwnerProvider:
             db.execute('PRAGMA synchronous=FULL')
             db.execute('BEGIN IMMEDIATE')
             try: yield db
-            except TokenError as error:
-                # Rolled back by sqlite3. The SDK error is a frozen dataclass and
-                # contextlib cannot reset its traceback (500 instead of 400).
-                raise TokenError(error.error,error.error_description) from None
+            except (TokenError,RegistrationError) as error:
+                # Rolled back by sqlite3. SDK errors are frozen dataclasses and
+                # contextlib cannot reset their traceback (500 instead of 400).
+                raise type(error)(error.error,error.error_description) from None
 
     def put(self, db, kind, key, data, expires, family=''):
         db.execute('DELETE FROM objects WHERE expires < ?', (time.time(),))
