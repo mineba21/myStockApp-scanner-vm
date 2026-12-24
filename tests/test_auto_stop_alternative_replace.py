@@ -187,6 +187,39 @@ def test_void_partial_cancel_not_ours_stays_rejected(h, scope):
     assert h.event(h.live["CINF"])["state"] == "NEEDS_REVIEW" and len(h.broker.sells) == 1
 
 
+@pytest.mark.parametrize("scope", [alt.REPLACE_SCOPE, ""])
+@pytest.mark.parametrize("label,final", [("무효주문", "REJECTED"), ("취소완료", "CANCELLED")])
+@pytest.mark.parametrize("closed", [False, True])
+def test_external_cancel_keeps_tracking_late_fill(h, scope, label, final, closed):
+    """앱에서 직접 취소: 체결이 빠진 행으로 종결하지 않고, 바로 알리고, 늦은 체결을 반영한 뒤 재주문 없이 끝낸다."""
+    h.set(replace_alternative=scope, replace_enabled=bool(scope))
+    n, pid = start(h), h.live["CINF"]
+    if closed:
+        h.clock.set(ts(2026, 11, 23, 16, 5))
+    raw(h, n, ord_stat_nm=label, cntr_qty="0", cncl_qty="3")
+    h.tick(3)
+    o = h.orders()[0]
+    assert (o["state"], o["broker_state"]) == ("SUBMITTED", "CANCEL_UNPROVEN")
+    assert h.event(pid)["state"] == "NEEDS_REVIEW"
+    assert len([k for k in h.alert_keys() if k == f"event:{h.event(pid)['id']}:review"]) == 1
+    with pytest.raises(service.Refused):              # 늦은 체결을 기다리는 동안 관리 해제 불가
+        service.disable(h.store, pid, now=h.clock())
+    h.broker.holding["CINF"].update(qty=3, sellable=3)
+    raw(h, n, ord_stat_nm=label)
+    h.clock.advance(400)
+    h.tick(3)
+    assert h.orders()[0]["state"] == final and h.orders()[0]["filled_qty"] == 2
+    assert h.pos(pid)["total_filled_qty"] == 2 and h.pos(pid)["remaining_managed_qty"] == 3
+    assert h.event(pid)["state"] == "NEEDS_REVIEW" and len(h.broker.sells) == 1 and not h.broker.cancels
+
+
+def test_plain_rejection_still_closes_at_once(h):
+    n = start(h)
+    raw(h, n, cntr_qty="0", cncl_qty="0")
+    h.tick()
+    assert h.orders()[0]["state"] == "REJECTED" and h.event(h.live["CINF"])["state"] == "NEEDS_REVIEW"
+
+
 @pytest.mark.parametrize("block", ["kill", "hold", "closed"])
 def test_stuck_cancel_alert_even_when_advance_is_skipped(h, block):
     cancel_requested(h)

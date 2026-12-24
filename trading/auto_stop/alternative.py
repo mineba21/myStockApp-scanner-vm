@@ -82,10 +82,16 @@ def own_cancel_row(o, pos, row):
 
 
 def cancel_unproven(o, pos, row):
-    """승인 포지션의 취소 진행 중 주문이 종결처럼 보이지만(무효주문·취소) 확정 증거가 없는 행인지."""
-    return (tagged(pos) and o["mode"] == "LIVE" and o["cancel_sent_at"]
-            and o["state"] in ("CANCEL_PENDING", "CANCEL_UNKNOWN")
-            and row.get("state") in ("REJECTED", "CANCELLED") and cancel_proof(row) is None)
+    """승인 포지션의 주문이 종결처럼 보이지만(무효주문·취소) 늦은 체결이 더 올 수 있는 행인지.
+
+    우리가 취소를 보낸 주문은 확정 증거가 없으면 모두 해당한다. 그 밖(앱에서 직접 취소 등)은 취소 수량이 있는데 체결+취소가
+    주문 수량과 다를 때만 해당한다. 취소 수량이 0인 무효주문은 실제 거부와 구분할 수 없어 기존대로 종결한다."""
+    if not tagged(pos) or o["mode"] != "LIVE" or row.get("state") not in ("REJECTED", "CANCELLED"):
+        return False
+    if o["cancel_sent_at"] and o["state"] in ("CANCEL_PENDING", "CANCEL_UNKNOWN"):
+        return cancel_proof(row) is None
+    cancelled = row.get("cancelled_quantity") or 0
+    return cancelled > 0 and row["filled_quantity"] + cancelled != row["quantity"]
 
 
 def _closed(o):

@@ -804,6 +804,10 @@ class Engine:
             # 체결+취소 ≠ 주문: 체결 반영이 늦은 행일 수 있다. 종결하면 늦은 체결을 놓치므로 계속 대조한다.
             self.store.set_order_fields(o["id"], now, broker_state="CANCEL_UNPROVEN")
             self._stat("cancel_unproven", o["ticker"])
+            if o["state"] not in ("CANCEL_PENDING", "CANCEL_UNKNOWN"):
+                self._review_event(ev, f"주문이 외부에서 취소된 것으로 보이지만 체결 {row['filled_quantity']}주와 취소 "
+                                       f"{row['cancelled_quantity']}주의 합이 주문 {o['requested_qty']}주와 다릅니다 — "
+                                       "늦은 체결을 계속 대조합니다")
             return row
         if state == "FILLED":
             self.store.transition(o["id"], now, frm=UNRESOLVED, to="FILLED", broker_state=state,
