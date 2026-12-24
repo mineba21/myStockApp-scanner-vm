@@ -211,3 +211,46 @@ def test_direct_urgent_is_tracked_per_channel(env, monkeypatch):  # noqa: F811
     env.tick(at(MON, 17, 0, 30))
     env.tick(at(MON, 17, 1))
     assert ch.sent["telegram"].count("TICK_ERROR") == 1 and ch.sent["slack"].count("TICK_ERROR") == 1
+
+
+def test_rejected_urgent_does_not_block_reports(env):  # noqa: F811
+    """계속 거절되는 긴급 알림 여러 건이 있어도 일반 알림이 나가고, 새 긴급 알림은 여전히 먼저다."""
+    ch = Channels(slack=lambda text: not text.startswith("BAD"))
+    eng = _engine(env, ch)
+    for i in range(3):
+        _event(env, "URGENT", f"BAD{i}")
+    for i in range(3):
+        _event(env, "WARN", f"W{i}")
+    _pump(env, eng, 240)                                       # 두 시간
+    assert ch.sent["slack"] == ["W0", "W1", "W2"]
+    _event(env, "URGENT", "NEW")
+    _pump(env, eng)
+    assert ch.sent["slack"][-1] == "NEW" and _pending(env) == ["BAD0", "BAD1", "BAD2"]
+
+
+def test_channel_recovers_from_a_sender_that_never_returns(env, monkeypatch):  # noqa: F811
+    from trading.auto_buy_us import notify
+    monkeypatch.setattr(notify, "NOTIFY_WAIT_SEC", 0.05)
+    monkeypatch.setattr(notify, "STUCK_SEC", 0.1, raising=False)
+    monkeypatch.setattr(notify, "MAX_STUCK", 3, raising=False)
+    gate, sent = threading.Event(), []
+
+    def send(level, text):
+        if text.startswith("HANG") and not gate.is_set():
+            gate.wait(20)
+            return False
+        sent.append(text.split()[0])
+        return True
+    eng = _engine(env, send)
+    try:
+        _event(env, "URGENT", "FIRST")
+        _event(env, "URGENT", "HANG")
+        _pump(env, eng, 2)
+        assert _pending(env) == ["HANG"]                       # 같은 묶음에서 먼저 끝난 결과는 바로 기록한다
+        _event(env, "URGENT", "NEW")
+        _pump(env, eng, 6)
+        assert sent == ["FIRST", "NEW"]
+        _pump(env, eng, 60)                                    # 계속 멈춰도 스레드가 무한히 쌓이지 않는다
+        assert sum(t.name.startswith("auto-buy-notify") for t in threading.enumerate()) <= notify.MAX_STUCK + 1
+    finally:
+        gate.set()

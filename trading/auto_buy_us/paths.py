@@ -19,9 +19,10 @@ BACKUP_PREFIX = "auto_buy_us-"
 _OWN_BACKUP_FILE = re.compile(r"auto_buy_us(-.+\.sqlite3(-wal|-shm|-journal)?|_migrate-.+\.json)")
 
 
-def _family(path, *, lock: bool = False) -> list[str]:
-    base = str(Path(path).expanduser())
-    return [base] + [base + s for s in SIDE_SUFFIXES] + ([base + LOCK_SUFFIX] if lock else [])
+def _family(path) -> list[str]:
+    """본체·보조 파일·잠금 파일 경로. 본체가 링크면 SQLite 는 해석한 이름 옆에 보조 파일을 만들므로 두 이름을 모두 본다."""
+    raw = Path(path).expanduser()
+    return [base + s for base in dict.fromkeys((str(raw), str(raw.resolve()))) for s in ("", *SIDE_SUFFIXES, LOCK_SUFFIX)]
 
 
 def _identity(path: str) -> set:
@@ -43,9 +44,9 @@ def journal_conflict(journal: str) -> str | None:
 
     경로를 해석할 수 없으면 OSError·RuntimeError·ValueError 가 올라간다 (호출 측이 거부한다).
     """
-    own = {f: _identity(f) for f in _family(journal, lock=True)}
+    own = {f: _identity(f) for f in _family(journal)}
     for env, label, value in _protected():
-        for other in _family(value, lock=True):
+        for other in _family(value):
             ident = _identity(other)
             for f, mine in own.items():
                 if mine & ident:
@@ -65,11 +66,11 @@ def backup_dir_problem(journal: str, directory: str) -> str | None:
     ident = _identity(str(raw))
     if ident & _identity(str(Path(journal).expanduser().resolve().parent)):
         return "백업 위치는 원본 폴더와 달라야 합니다."
-    files = _family(journal, lock=True)
+    files = _family(journal)
     for env, label, value in _protected():
         if ident & _identity(str(Path(value).expanduser().resolve().parent)):
             return f"백업 폴더가 {label}({env}) 폴더와 같습니다: {raw}"
-        files += _family(value, lock=True)
+        files += _family(value)
     if any(ident & _identity(f) for f in files):
         return f"백업 폴더 경로가 저널·잠금 파일 경로와 같습니다: {raw}"
     if not raw.exists():

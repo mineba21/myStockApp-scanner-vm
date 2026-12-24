@@ -119,6 +119,13 @@ def schema_status(path: str | None) -> dict:
     if not path:
         st["schema_error"] = "AUTO_BUY_US_RT_JOURNAL_PATH가 설정되지 않았습니다."
         return st
+    try:
+        conflict = journal_conflict(path)          # 다른 주문 저널과 겹치면 읽기로도 열지 않는다 (모니터 포함)
+    except (OSError, RuntimeError, ValueError) as exc:
+        conflict = f"저널 경로를 해석할 수 없습니다: {exc}"
+    if conflict:
+        st["schema_error"] = conflict
+        return st
     if not os.path.isfile(path):
         st["schema_error"] = "자동매수 저널 파일이 없습니다 (Migration 필요)."
         return st

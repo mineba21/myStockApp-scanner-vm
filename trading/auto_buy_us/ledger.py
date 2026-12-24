@@ -141,7 +141,7 @@ def init_sleeves(db, snapshot: AccountSnapshot, now: float) -> Decimal:
     return initial
 
 
-RT_UNCONFIRMED = "unconfirmed_price"     # {로트 id: {"day", "at"}}: 마지막 유효가 뒤에 확인하지 못한 시세가 있는 로트
+RT_UNCONFIRMED = "unconfirmed_price"     # {로트 id: {날짜: 시각}}: 마지막 유효가 뒤에 확인하지 못한 시세가 있는 로트
 
 
 def mark_unconfirmed(db, position_ids, day: str, at: float) -> None:
@@ -150,13 +150,13 @@ def mark_unconfirmed(db, position_ids, day: str, at: float) -> None:
     시세를 저장하는 트랜잭션 안에서 부르므로 시세만 남고 이 표시가 빠지는 일은 없다.
     """
     marks = Store.get_runtime(db, RT_UNCONFIRMED) or {}
-    marks.update({str(i): {"day": day, "at": at} for i in position_ids})
+    for i in position_ids:                       # 날짜별로 남긴다: 다음 날의 표시가 아직 마감하지 못한 전날 표시를 지우지 않는다
+        marks.setdefault(str(i), {})[day] = at
     Store.set_runtime(db, RT_UNCONFIRMED, marks)
 
 
 def is_unconfirmed(db, position_id: int, day: str) -> bool:
-    mark = (Store.get_runtime(db, RT_UNCONFIRMED) or {}).get(str(position_id))
-    return mark is not None and mark["day"] == day
+    return day in (Store.get_runtime(db, RT_UNCONFIRMED) or {}).get(str(position_id), {})
 
 
 def set_last_price(db, position_id: int, price: Decimal, at: float) -> None:

@@ -367,7 +367,10 @@ def test_scheduler_offsets_shadow_from_s01():
 @pytest.mark.parametrize("break_it", ["path", "add"])
 def test_shadow_registration_failure_does_not_stop_other_jobs(monkeypatch, break_it):
     """SHADOW 작업 등록이 실패해도 S01 자동손절과 스캔은 시작된다."""
-    import scheduler
+    import importlib.util
+    spec = importlib.util.find_spec("scheduler")               # 다른 시험이 바꿔 둔 start_scheduler 가 아닌 원본을 쓴다
+    scheduler = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(scheduler)
     from apscheduler.schedulers.background import BackgroundScheduler
     monkeypatch.setattr(scheduler, "_sched", None)
     monkeypatch.setattr(BackgroundScheduler, "start", lambda self, *a, **k: None)

@@ -17,6 +17,7 @@ import time
 from pathlib import Path
 
 from trading.auto_buy_us.paths import BACKUP_PREFIX, SIDE_SUFFIXES, backup_dir_problem
+from trading.auto_buy_us.schema import schema_status, target_problem
 
 
 class BackupRefused(RuntimeError):
@@ -43,10 +44,10 @@ def _copy(src: Path, target: Path) -> None:
 
 
 def backup(src: str, dest_dir: str) -> Path:
-    src_path = Path(src).resolve()
-    problem = backup_dir_problem(str(src_path), dest_dir)
+    problem = target_problem(src) or backup_dir_problem(src, dest_dir)      # 다른 주문 저널은 복사하지 않는다
     if problem:
         raise BackupRefused(problem)
+    src_path = Path(src).resolve()
     dest = Path(dest_dir).expanduser().resolve()
     dest.mkdir(parents=True, exist_ok=True)
     target = dest / f"{BACKUP_PREFIX}{src_path.stem}-{_stamp()}.sqlite3"
@@ -75,6 +76,9 @@ def main(argv=None):
         print("[중단] AUTO_BUY_US_RT_JOURNAL_PATH 또는 --src 가 필요합니다.", file=sys.stderr)
         return 2
     try:
+        st = schema_status(args.src)
+        if st["schema_version"] is None:
+            raise BackupRefused(f"자동매수 저널이 아닙니다: {st['schema_error']}")
         print(backup(args.src, args.dest))
     except (BackupRefused, sqlite3.Error, OSError, ValueError) as exc:
         print(f"[중단] 백업 실패 (원본 변경 없음): {exc}", file=sys.stderr)

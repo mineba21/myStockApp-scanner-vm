@@ -213,10 +213,13 @@ class Engine:
                 return "ERROR_HOLD"
             if phase is not None:
                 with self.store.tx() as db:
-                    # 직전 작업자가 받은 시세를 기록하지 못했을 수 있다: 다음 정상 가격 전까지 보유 로트를 평가하지 않는다
+                    # 정규장이었다면 직전 작업자가 받은 시세를 기록하지 못했을 수 있다: 다음 정상 가격 전까지 보유 로트를
+                    # 평가하지 않는다. 장전·마감 뒤 조회는 로트 평가에 쓰지 않는다. 시각을 알 수 없으면 오늘 것으로 본다
                     seen = phase.get("started_at") if isinstance(phase, dict) else None
-                    seen = float(seen) if isinstance(seen, (int, float)) and 0 < seen <= now else now
-                    self._mark_unrecorded(db, None, ny_date(seen).isoformat(), seen)
+                    known = isinstance(seen, (int, float)) and 0 < seen <= now
+                    seen = float(seen) if known else now
+                    if not known or market_clock(seen, self.settings).is_open:
+                        self._mark_unrecorded(db, None, ny_date(seen).isoformat(), seen)
                     Store.event(db, "WARN", "API_PHASE_UNCLOSED", now, previous=phase,
                                 note="직전 작업자가 tick 의 응답을 다 받기 전에 끝났습니다. 잠금 획득 후 쿨다운을 적용합니다.")
         except sqlite3.OperationalError as exc:

@@ -4,7 +4,8 @@
   거둔다. 스레드는 저널에 접근하지 않는다 (쓰기는 엔진 tick 만 한다).
 - 한 묶음은 최대 `NOTIFY_BATCH` 건이고 첫 실패에서 멈춘다. 실패한 채널은 0·60·120…최대 600초 쉰다. 아직 시도하지 않은
   URGENT 는 쉬는 중에도 보낸다.
-- 순서: URGENT(시도가 적은 것 먼저, 채널 장애 중이면 최신 것 먼저) → 나머지(오래된 순, `DEMOTE_AFTER`번 이상 거절된 것은 뒤로).
+- 순서: URGENT(시도가 적은 것 먼저, 채널 장애 중이면 최신 것 먼저) → 나머지(오래된 순) → `DEMOTE_AFTER`번 이상 거절된 것.
+- 한 건이 `STUCK_SEC` 넘게 돌아오지 않으면 실패로 보고 새 스레드로 잇는다 (채널당 `MAX_STUCK` 개까지).
 - 시도 횟수와 쉬는 시각은 메모리에만 둔다. 어느 채널에 이미 보냈는지는 엔진이 저널(`notify_partial`)에 남긴다.
 """
 from __future__ import annotations
@@ -21,6 +22,8 @@ NOTIFY_WAIT_SEC = 3.0
 NOTIFY_BATCH = 20
 BACKOFF_STEP_SEC, BACKOFF_MAX_SEC = 60, 600
 DEMOTE_AFTER = 3
+STUCK_SEC = 60                   # 한 건이 이보다 오래 돌아오지 않으면 실패로 보고 채널을 새 스레드로 잇는다
+MAX_STUCK = 3                    # 채널마다 돌아오지 않은 스레드의 최대 수 (넘으면 하나가 끝날 때까지 기다린다)
 DIRECT_MAX = 50
 
 
@@ -42,6 +45,8 @@ class _Job:
     def __init__(self, name, send, items, deadline):
         self.name, self.send, self.items, self.deadline = name, send, items, deadline
         self.results: list[tuple[object, bool]] = []
+        self.taken = 0                                   # tick 이 거둔 결과 수
+        self.last = time.monotonic()                     # 마지막으로 한 건이 끝난 시각
         self.thread = threading.Thread(target=self._run, name=f"auto-buy-notify-{name}", daemon=True)
 
     def _run(self):
@@ -54,6 +59,7 @@ class _Job:
                 log.warning("[자동매수 SHADOW] %s 알림 전송 실패", self.name, exc_info=True)
                 ok = False
             self.results.append((item.key, ok))
+            self.last = time.monotonic()
             if not ok:
                 return
 
@@ -61,6 +67,7 @@ class _Job:
 class Dispatcher:
     def __init__(self):
         self._jobs: dict[str, _Job] = {}
+        self._stuck: dict[str, list[_Job]] = {}          # 포기한 작업 (늦은 결과는 쓰지 않는다: 최소 한 번 전송)
         self._tries: Counter = Counter()                 # (채널, 항목) → 실패 횟수
         self._fails: Counter = Counter()                 # 채널 → 연속 실패
         self._next: dict[str, float] = {}
@@ -83,8 +90,10 @@ class Dispatcher:
 
         def order(pair):
             n, urgent = tries[pair[1].key], pair[1].level == "URGENT"
+            if n >= DEMOTE_AFTER:                        # 계속 거절되는 알림은 등급과 관계없이 뒤로 (다른 알림을 막지 않는다)
+                return (2, n, pair[0])
             # 채널이 실패하고 있으면 새 긴급 알림부터: 오래된 실패가 새 알림을 막지 않는다. 정상이면 생긴 순서대로
-            return (0, n, -pair[0] if self._fails[name] else pair[0]) if urgent else (1, n >= DEMOTE_AFTER, pair[0])
+            return (0, n, -pair[0] if self._fails[name] else pair[0]) if urgent else (1, 0, pair[0])
         return [i for _, i in sorted(enumerate(items), key=order)][:NOTIFY_BATCH]
 
     def send(self, channels: dict, pending: dict[str, list[Item]], now: float) -> list[tuple[str, object, bool]]:
@@ -106,8 +115,19 @@ class Dispatcher:
 
     def collect(self, now: float) -> list[tuple[str, object, bool]]:
         out = []
-        for name in [n for n in self._jobs if not self.busy(n)]:
-            for key, ok in self._jobs.pop(name).results:
+        for name, job in list(self._jobs.items()):
+            alive = self.busy(name)                      # 결과를 읽기 전에 확인한다 (끝난 작업은 결과가 더 늘지 않는다)
+            results = job.results[job.taken:]
+            job.taken += len(results)
+            if not alive:
+                del self._jobs[name]
+            elif time.monotonic() - job.last >= STUCK_SEC:
+                stuck = self._stuck[name] = [j for j in self._stuck.get(name, []) if j.thread.is_alive()]
+                if len(stuck) < MAX_STUCK:
+                    log.warning("[자동매수 SHADOW] %s 알림 전송이 %d초 넘게 끝나지 않아 새로 시도합니다", name, STUCK_SEC)
+                    stuck.append(self._jobs.pop(name))
+                    results.append((job.items[job.taken].key, False))
+            for key, ok in results:
                 out.append((name, key, ok))
                 if ok:
                     self._fails[name], self._next[name] = 0, 0.0

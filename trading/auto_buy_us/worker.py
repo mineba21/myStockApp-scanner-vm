@@ -81,8 +81,6 @@ class WorkerLock:
                 raise LockFileRefused(f"잠금 파일에 하드 링크가 여러 개 있습니다: {self.path}")
             if st.st_uid != os.getuid():
                 raise LockFileRefused(f"잠금 파일의 소유자가 다릅니다: {self.path}")
-            if stat.S_IMODE(st.st_mode) & ~0o600:
-                os.fchmod(fd, 0o600)
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except OSError as e:
@@ -100,6 +98,8 @@ class WorkerLock:
                 raise LockFileRefused(f"잠금 파일이 사라졌거나 확인할 수 없습니다: {self.path} ({e})") from e
             if (cur.st_ino, cur.st_dev) != (st.st_ino, st.st_dev):
                 raise LockFileRefused(f"잠금을 거는 사이 잠금 파일이 교체되었습니다: {self.path}")
+            if stat.S_IMODE(st.st_mode) & ~0o600:        # 우리 잠금 파일임을 확인한 뒤에만 고친다
+                os.fchmod(fd, 0o600)
         except BaseException:
             try:
                 os.close(fd)

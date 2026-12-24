@@ -210,9 +210,12 @@ class FakeMarket:
         from trading.auto_stop.quotes import Quote
         requested = self.clock()
         self.calls.append((requested, "preopen", ticker))
-        self.budget.acquire("usa20101")           # 실제 순서: 전송 직전 검사 → 전송 → (hook: 응답 지연·오류) → 응답
+        delay = 0.0
         if self.hook:
             self.hook("preopen", ticker)
+            delay, self.clock.t = self.clock.t - requested, requested      # hook 이 흘린 시간은 응답 지연이다
+        self.budget.acquire("usa20101")
+        self.clock.t += delay
         self.budget.on_response("usa20101", 429 if ticker in self.preopen_rate_limited else 200)
         received = self.clock()
         spec = self.preopen_prices[ticker] if ticker in self.preopen_prices else self.prices.get(ticker)

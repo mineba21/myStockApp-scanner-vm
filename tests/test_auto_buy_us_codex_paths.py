@@ -184,3 +184,76 @@ def test_failed_copy_leaves_no_partial_backup(tmp_path, monkeypatch):
     with pytest.raises(sqlite3.OperationalError):
         bk.backup(str(j), str(tmp_path / "bk"))
     assert list((tmp_path / "bk").iterdir()) == []
+
+
+# ── 2차 리뷰: 검사한 파일과 실제로 여는 파일이 같다 ─────────────────────
+@pytest.mark.parametrize("suffix", ["?shadow", "?mode=ro", "#x", "%3Fx"])
+def test_migration_opens_exactly_the_checked_path(tmp_path, monkeypatch, suffix):
+    """경로의 특수 문자가 접속 URL 로 해석되어 S01 저널에 테이블을 만들지 않는다."""
+    s01 = tmp_path / "orders.sqlite3"
+    before = _s01(s01)
+    monkeypatch.setenv("SCANNER_ORDER_JOURNAL_PATH", str(s01))
+    target = str(s01) + suffix
+    upgrade_journal(target, allow_create=True)
+    assert s01.read_bytes() == before
+    assert sqlite3.connect(target).execute("SELECT version_num FROM abu_alembic_version").fetchone() == ("abu0002",)
+
+
+@pytest.mark.parametrize("case", ["env_same", "other_db", "unversioned"])
+def test_backup_command_refuses_a_journal_that_is_not_auto_buy(tmp_path, monkeypatch, capsys, case):
+    from scripts import auto_buy_us_journal_backup as bk
+    src = tmp_path / "src.sqlite3"
+    if case == "unversioned":
+        sqlite3.connect(src).close()
+        src.write_bytes(b"")
+    else:
+        _s01(src)
+    if case == "env_same":
+        monkeypatch.setenv("SCANNER_ORDER_JOURNAL_PATH", str(src))
+    assert bk.main(["--src", str(src), "--dest", str(tmp_path / "bk")]) == 2
+    assert "[중단]" in capsys.readouterr().err and not (tmp_path / "bk").exists()
+
+
+def test_backup_command_copies_auto_buy_journal(tmp_path):
+    from scripts import auto_buy_us_journal_backup as bk
+    j = _new_journal(tmp_path / "buy")
+    assert bk.main(["--src", str(j), "--dest", str(tmp_path / "bk")]) == 0
+    assert len(list((tmp_path / "bk").iterdir())) == 1
+
+
+@pytest.mark.parametrize("own,other", [("j", "j"), ("j", "j.lock"), ("j-wal", "j")])
+def test_monitor_never_opens_a_conflicting_journal(tmp_path, monkeypatch, own, other):
+    from trading.auto_buy_us import monitor, schema
+    _s01(tmp_path / other)
+    if own != other:
+        _s01(tmp_path / own)
+    _env(monkeypatch, tmp_path / own, s01=tmp_path / other)
+
+    def refuse(*a, **k):
+        raise AssertionError(f"열면 안 되는 저널을 열었습니다: {a[0]}")
+    monkeypatch.setattr(schema.sqlite3, "connect", refuse)
+    out = monitor.snapshot()
+    assert out["mode"] == "OFF" and not out["ready"] and out["mode_block"] and "겹" in out["schema_error"]
+
+
+@pytest.mark.parametrize("linked", ["own", "s01"])
+@pytest.mark.parametrize("suffix", ["-wal", "-shm", "-journal", ".lock"])
+def test_side_files_of_a_symlinked_journal_are_compared(tmp_path, monkeypatch, linked, suffix):
+    """SQLite 는 본체 링크를 해석한 이름 옆에 보조 파일을 만든다: 그 이름으로도 비교한다."""
+    real, alias = tmp_path / "real.db", tmp_path / "alias.db"
+    alias.symlink_to(real)
+    other = tmp_path / f"real.db{suffix}"
+    _s01(other)
+    _s01(real)
+    _env(monkeypatch, *((alias, other) if linked == "own" else (other, alias)))
+    s = Settings.from_env()
+    assert s.mode == "OFF" and "겹" in s.mode_block
+
+
+def test_refused_lock_file_keeps_its_permissions(tmp_path):
+    lock = tmp_path / "j.lock"
+    lock.write_text("메모")
+    lock.chmod(0o644)
+    with pytest.raises(LockFileRefused):
+        WorkerLock(str(tmp_path / "j")).try_acquire()
+    assert lock.stat().st_mode & 0o777 == 0o644

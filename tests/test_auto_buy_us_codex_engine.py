@@ -225,12 +225,12 @@ def test_preopen_deadline_is_rechecked_after_waiting_for_s01():
     budget.check_send("usa20101")                              # 블록을 벗어나면 정규장 조회에는 영향이 없다
 
 
-def test_engine_applies_preopen_deadline_and_blocks_only_that_plan(env):  # noqa: F811
+def test_engine_applies_preopen_deadline_and_blocks_only_that_plan(env, monkeypatch):  # noqa: F811
     env.plan_monday(("AAA",))
     env.auto_preopen = False
     env.market.set_price("AAA", 100)
-    sent = []
-    env.market.hook = lambda kind, ticker: sent.append(kind)   # 가짜 시장의 hook 은 전송 직전 검사를 통과한 뒤 불린다
+    sent, real = [], env.budget.on_response
+    monkeypatch.setattr(env.budget, "on_response", lambda *a, **k: (sent.append(a[0]), real(*a, **k))[1])
     env.budget.s01_active = lambda: env.clock() < at(TUE, 9, 29, 33)
     env.tick(at(TUE, 9, 29, 28))
     assert sent == []
@@ -248,3 +248,30 @@ def test_damaged_api_phase_does_not_stop_recovery(env, phase):  # noqa: F811
     env.lock.recovered = False
     assert env.tick(at(TUE, 10, 0))["status"] == "OK"
     assert env.lock.recovered and env.events("API_PHASE_UNCLOSED")
+
+
+def test_recovery_on_next_day_keeps_yesterdays_unconfirmed_mark(env):  # noqa: F811
+    """전일 보고가 밀린 채 다음 날 장전 조회 중 죽어도 전일 표시는 남는다."""
+    _jump_at_close(env)
+    env.run(TUE, (15, 58), (15, 59), step=1)
+    wed = at(TUE, 9, 27) + 86400
+    with env.store.tx() as db:
+        Store.set_runtime(db, "api_phase", {"started_at": wed})
+    env.lock.recovered = False
+    env.market.hook = None
+    env.clock.t = wed + 30
+    assert env.engine._recover(env.clock.t) is None
+    _assert_unvalued(env)
+
+
+@pytest.mark.parametrize("hhmm,unpriced", [((15, 59), 1), ((16, 0, 30), 0)])
+def test_unclosed_phase_marks_lots_only_if_regular_quotes_could_be_lost(env, hhmm, unpriced):  # noqa: F811
+    """마감 뒤 조회(계좌 참고·거래소 확인) 중에 죽은 것은 정규장 시세를 잃은 것이 아니다."""
+    _open_position(env)
+    env.run(TUE, (15, 57), (15, 59), step=1)
+    with env.store.tx() as db:
+        Store.set_runtime(db, "api_phase", {"started_at": at(TUE, *hhmm)})
+    env.lock.recovered = False
+    env.clock.t = at(TUE, 16, 1)
+    assert env.engine._recover(env.clock.t) is None
+    assert {row["unpriced"] for row, _ in _close(env)} == {unpriced}
