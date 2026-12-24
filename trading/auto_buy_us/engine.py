@@ -48,7 +48,7 @@ from datetime import date, datetime, time as dtime, timedelta
 from decimal import Decimal
 from typing import Callable
 
-from trading.auto_buy_us import ledger, strategy
+from trading.auto_buy_us import ledger, notify, strategy
 from trading.auto_buy_us.decision import (OpenVerdict, Reprice, chase_hit, confirm_stop, end_condition, open_check,
                                           plan_entries, reprice_check, stop_check)
 from trading.auto_buy_us.executor import ShadowExecutor
@@ -69,7 +69,7 @@ QUOTE_JITTER_SEC = 5          # 30초 tick 지터로 60초 간격 조회가 한 
 SNAPSHOT_RETRY_SEC = 300      # 불완전한 계좌 스냅샷 재시도 간격
 ERROR_DEDUPE_SEC = 3600       # 같은 (step, 오류) 알림 반복 억제
 ERROR_KEY_CHARS = 200
-NOTIFY_BATCH = 20
+PARTIAL_GIVE_UP_SEC = 86400    # 한 채널에 전달된 알림을 다른 채널에 계속 시도하는 최대 시간
 RT_ERRORS, RT_EXCHANGES = "consecutive_errors", "exchanges"
 RT_TOKEN, RT_HEARTBEAT, RT_PENDING_DAY = "token_invalid", "heartbeat", "sleeve_pending_day"
 RT_LAST_REPORT = "last_report_day"   # 마지막으로 일일 보고를 만든 세션일 (마감 트랜잭션 대신 매 tick 누락분을 채운다)
@@ -79,6 +79,7 @@ RT_ERROR_DEDUPE = "error_dedupe"
 RT_COOLDOWN = "api_cooldown_until"   # 429 쿨다운 종료 시각 (늘리기만 한다)
 RT_PHASE = "api_phase"               # 미확정 전송 표지 {pid, lock_acquired_at, started_at}
 RT_WORKER = "worker"                 # 잠금 보유자 {pid, lock_acquired_at, at}
+RT_NOTIFY = "notify_partial"          # {이벤트 id: {"ok": [보낸 채널], "at": 첫 전달 시각}}: 일부 채널에만 보낸 알림
 RT_HOLD = "recovery_hold"            # 복구 점검 실패 영속 보류 {reason, at, pid}. 사람만 지운다
 OPEN_STATES = ledger.OPEN_BUY_STATES          # 열린 BUY 주문 상태 4개 (SELL 은 생성과 동시에 FILLED 인 STOP_EXIT 뿐)
 _OPEN_MARKS = ",".join("?" * len(OPEN_STATES))
@@ -110,8 +111,10 @@ def preopen_outcome(rows) -> tuple[str, object]:
 # 주문 + 사이클 결정 값 (S=decision_price, K=stop_price, 계획 위험, 목표 수량).
 _ORDER_SQL = ("SELECT o.*, d.decision_price AS dec_price, d.stop_price AS dec_stop, d.planned_risk AS dec_risk, "
               "d.qty AS dec_qty FROM abu_orders o LEFT JOIN abu_decisions d ON d.id=o.decision_id ")
-# 저널 기록 실패 시 직접 알림의 중복 억제 (프로세스 메모리만, 저널 상태 없음): (저널 경로, 오류 키) → 마지막 전송 시각
-_DIRECT_SENT: dict[tuple[str, str], float] = {}
+# 저널 기록 실패 시 직접 알림의 중복 억제 (프로세스 메모리만, 저널 상태 없음): (저널 경로, 오류 키, 채널) → 마지막 전송 시각
+_DIRECT_SENT: dict[tuple[str, str, str], float] = {}
+# 받았지만 저널에 쓰지 못한 유효 시세 {저널 경로: {종목: (날짜, 시각)}}. 쓸 수 있게 되면 그 종목 로트를 미확인으로 남긴다
+_UNRECORDED: dict[str, dict[str, tuple[str, float]]] = {}
 
 
 def _dec(v) -> Decimal | None:
@@ -210,6 +213,10 @@ class Engine:
                 return "ERROR_HOLD"
             if phase is not None:
                 with self.store.tx() as db:
+                    # 직전 작업자가 받은 시세를 기록하지 못했을 수 있다: 다음 정상 가격 전까지 보유 로트를 평가하지 않는다
+                    seen = phase.get("started_at") if isinstance(phase, dict) else None
+                    seen = float(seen) if isinstance(seen, (int, float)) and 0 < seen <= now else now
+                    self._mark_unrecorded(db, None, ny_date(seen).isoformat(), seen)
                     Store.event(db, "WARN", "API_PHASE_UNCLOSED", now, previous=phase,
                                 note="직전 작업자가 tick 의 응답을 다 받기 전에 끝났습니다. 잠금 획득 후 쿨다운을 적용합니다.")
         except sqlite3.OperationalError as exc:
@@ -273,7 +280,8 @@ class Engine:
         last = self._last_closed_session(now)
         self._expire_due(now)
         self._settle_without_quote(now, clk)           # 재시작 직후에도 남은 CANCEL_REQUESTED/UNKNOWN 확인부터 (HTTP 없음)
-        self._catch_up_reports(now)
+        if self._flush_unrecorded():                   # 쓰지 못한 시세가 남아 있으면 그날을 마감하지 않는다 (다음 tick)
+            self._catch_up_reports(now)
         preopen = self._preopen_phase(now, clk)
         if clk.is_open:
             if preopen is not None:
@@ -307,12 +315,14 @@ class Engine:
     @contextmanager
     def _guard(self, db, step: str, **ctx):
         """항목 단위 SAVEPOINT. 실패하면 그 항목만 되돌리고 오류를 모은다 (같은 tick 에 재시도하지 않는다)."""
+        failed: list = []                              # 호출 측이 실패 여부를 볼 수 있게 넘긴다
         db.execute("SAVEPOINT abu_guard")
         try:
-            yield
+            yield failed
         except Exception as exc:
             db.execute("ROLLBACK TO abu_guard")
             db.execute("RELEASE abu_guard")
+            failed.append(exc)
             self._note_error(step, ctx, exc)
         else:
             db.execute("RELEASE abu_guard")
@@ -759,7 +769,8 @@ class Engine:
             if not self._preopen_mark(ticker, ex, PREOPEN_SENT_SOURCE):
                 break                                   # 시도 표지를 남기지 못하면 보내지 않는다 (다음 tick 재시도)
             try:
-                q = market.preopen_quote(ticker, ex)
+                with self.budget.send_until(end):       # S01·간격 대기 뒤, 실제 전송 직전에 창 끝을 다시 본다
+                    q = market.preopen_quote(ticker, ex)
             except RateLimited:
                 self.actions["rate_limited"] += 1
                 self._preopen_mark(ticker, ex, PREOPEN_NOT_SENT_SOURCE)   # 결과 없음: 표지 무효화 (실패하면 보류)
@@ -879,7 +890,12 @@ class Engine:
                 last = db.execute("SELECT MAX(requested_at) FROM abu_quotes WHERE ticker=?", (ticker,)).fetchone()[0]
                 if last is None or now - last >= s.quote_interval_sec - QUOTE_JITTER_SEC:
                     watch.append((ticker, ex))
-        return watch[:1] if held else watch[:s.max_watch]
+            if held:
+                # 보류 중에는 tick 당 1건만 본다. 가장 오래전에 조회한 종목부터 돌아가며 확인한다: 시세가 계속 무효인
+                # 한 종목이 나머지 종목의 손절 감시를 막지 않는다 (조회할 때마다 abu_quotes 행이 남아 순서가 바뀐다)
+                last = dict(db.execute("SELECT ticker, MAX(requested_at) FROM abu_quotes GROUP BY ticker").fetchall())
+                watch = sorted(watch, key=lambda w: last.get(w[0]) or 0)[:1]
+        return watch[:s.max_watch]
 
     def _regular(self, now, clk, held: bool):
         s = self.settings
@@ -903,6 +919,11 @@ class Engine:
             except BudgetExhausted:
                 self.actions["budget_skip"] += 1
                 break
+            except AuthFailed:
+                raise
+            except Exception as exc:                    # 이 종목만의 예상 밖 오류: 무효 시세로 남기고 다음 종목을 본다
+                self._note_error("quote", {"ticker": ticker}, exc, kind="QUOTE_ERROR")
+                q = self._error_quote(ticker, ex, exc)
             if q.valid:
                 valid_n += 1
             elif q.invalid_reason != AFTER_CLOSE:       # 마감 이후 시세는 조회 오류가 아니다
@@ -914,6 +935,10 @@ class Engine:
             except (RateLimited, BudgetExhausted) as exc:
                 rate_limited = rate_limited or isinstance(exc, RateLimited)
                 break
+            except AuthFailed:
+                raise
+            except Exception as exc:                    # 급변 재확인 중 오류 등: 로트는 미확인으로 남아 있다
+                self._note_error("quote_apply", {"ticker": ticker}, exc, kind="QUOTE_ERROR")
             if held and q.valid:
                 break                                   # 보류 중 조회는 1건뿐이다 (_watch 가 1건으로 제한)
         if valid_n:
@@ -921,6 +946,10 @@ class Engine:
             self._set_errors(0)
         elif invalid_n or rate_limited:
             self._set_errors(None)
+
+    def _error_quote(self, ticker, ex, exc) -> QuoteEvidence:
+        now = self.clock()
+        return QuoteEvidence(ticker, ex, now, now, None, None, "ERROR", False, f"{type(exc).__name__}: {str(exc)[:200]}")
 
     def _set_errors(self, value):
         with self.store.tx() as db:
@@ -948,6 +977,8 @@ class Engine:
                 if q.valid:
                     confirms = self._apply_quote(db, ticker, q, q_id, now, clk, held)
         except Exception as exc:
+            if q.valid:                                 # 받은 가격이 사라졌다: 옛 가격으로 그날을 확정하지 않게 기억한다
+                _UNRECORDED.setdefault(self.store.path, {})[ticker] = (clk.session.day.isoformat(), q.received_at)
             self._note_error("ticker_tx", {"ticker": ticker}, exc)
             return
         if confirms:
@@ -974,7 +1005,7 @@ class Engine:
             "SELECT * FROM abu_positions WHERE ticker=? AND state IN ('OPEN','NEEDS_REVIEW') ORDER BY id", (ticker,))]
         confirms: list = []
         for p in positions:
-            with self._guard(db, "position", position_id=p["id"], ticker=ticker):
+            with self._guard(db, "position", position_id=p["id"], ticker=ticker) as failed:
                 if p["state"] == "NEEDS_REVIEW":
                     ledger.set_last_price(db, p["id"], q.price, now)    # 가격만: 청산 없음 (자동 해소 없음)
                     continue
@@ -986,12 +1017,38 @@ class Engine:
                 v = stop_check(_LATE_STOP if late else Decimal(p["initial_stop"]), q.price,
                                _dec(p["last_valid_price"]), s)
                 if v.action == "CONFIRM":
+                    ledger.mark_unconfirmed(db, [p["id"]], today, now)      # 시세와 같은 tx: 확인되면 set_last_price 가 지운다
                     confirms.append((p["id"], q.price))
                     continue
                 ledger.set_last_price(db, p["id"], q.price, now)
                 if v.action == "TRIGGER":
                     self._stop_exit(db, p["id"], v.ref, q_id, now, late)
+            if failed:                                  # 이 로트만 되돌려졌다: 옛 가격을 오늘 평가에 쓰지 않는다
+                ledger.mark_unconfirmed(db, [p["id"]], today, now)
         return confirms
+
+    def _mark_unrecorded(self, db, ticker, day: str, at: float) -> None:
+        """at 뒤에 정상 가격을 받지 못한 보유 로트를 미확인으로 남긴다 (ticker 가 None 이면 전부)."""
+        ids = [r[0] for r in db.execute(
+            "SELECT id FROM abu_positions WHERE state!='CLOSED' AND (? IS NULL OR ticker=?) "
+            "AND (last_valid_at IS NULL OR last_valid_at<=?)", (ticker, ticker, at))]
+        if ids:
+            ledger.mark_unconfirmed(db, ids, day, at)
+
+    def _flush_unrecorded(self) -> bool:
+        """쓰지 못한 시세를 미확인 표시로 남긴다. 남길 것이 없거나 남겼으면 True."""
+        lost = _UNRECORDED.get(self.store.path)
+        if not lost:
+            return True
+        try:
+            with self.store.tx() as db:
+                for ticker, (day, at) in lost.items():
+                    self._mark_unrecorded(db, ticker, day, at)
+        except Exception as exc:
+            self._note_error("unrecorded_quote", {"tickers": sorted(lost)}, exc)
+            return False
+        del _UNRECORDED[self.store.path]
+        return True
 
     def _stop_exit(self, db, position_id, ref, q_id, now, late: bool) -> None:
         """즉시 가상 청산 (호출 측 SAVEPOINT 안). OPEN 이 아니면 원장이 StaleState 로 거부한다 (중복 청산 없음)."""
@@ -1232,7 +1289,7 @@ class Engine:
             self._note_error("confirm_tx", {"ticker": ticker}, exc)
 
     def _record_deferred_confirm(self, ticker, items: list, clk):
-        """미뤄진 급변 확인을 남긴다 (알림은 로트마다 하루 1건). 확인 전에 마감하면 그날 평가는 미평가다 (report.close_day)."""
+        """미뤄진 급변 확인을 알린다 (알림은 로트마다 하루 1건). 평가 제외는 첫 시세와 함께 남긴 표시(mark_unconfirmed)가 맡는다."""
         now, day = self.clock(), clk.session.day.isoformat()
         try:
             with self.store.tx() as db:
@@ -1289,28 +1346,23 @@ class Engine:
             Store.set_runtime(db, RT_WORKER, {"pid": os.getpid(), "lock_acquired_at": self.lock.acquired_at, "at": now})
 
     def _clear_phase(self):
+        if not self._flush_unrecorded():
+            return                                      # 받은 시세를 남기지 못했다: 표지를 두어 재시작해도 알 수 있게 한다
         with self.store.tx() as db:
             db.execute("DELETE FROM abu_runtime WHERE key=?", (RT_PHASE,))
 
     def _notify_direct(self, level: str, kind: str, key: str, **details):
-        """저널을 거치지 않고 바로 보낸다 (저널 기록 실패 시 URGENT 용, 최선 노력). 예외는 로그만 남긴다.
+        """저널을 거치지 않는 알림을 채널별 대기 목록에 넣는다 (저널 기록 실패 시 URGENT 용). 전송은 tick 끝의 `_notify` 가 한다.
 
-        같은 (저널, 오류 키)는 ERROR_DEDUPE_SEC 동안 한 번만 보낸다 (프로세스 메모리, 재시작하면 다시 보낸다).
+        같은 (저널, 오류 키, 채널)은 보낸 뒤 ERROR_DEDUPE_SEC 동안 다시 보내지 않는다 (프로세스 메모리, 재시작하면 다시 보낸다).
         """
-        if self.notifier is None:
-            return
         now = self.clock()
         for k in [k for k, t in _DIRECT_SENT.items() if now - t >= ERROR_DEDUPE_SEC]:
             del _DIRECT_SENT[k]                         # 창 밖 항목 정리
-        dk = (self.store.path, key)
-        if dk in _DIRECT_SENT:
-            return
         text = f"{kind} [저널 기록 실패, 직접 전송] {json.dumps(details, ensure_ascii=False, sort_keys=True, default=str)}"
-        try:
-            if self.notifier(level, text):
-                _DIRECT_SENT[dk] = now              # 전송 성공(truthy)일 때만 중복 억제 시작 (실패하면 다음 tick 에 다시 보낸다)
-        except Exception:
-            log.warning("[자동매수 SHADOW] 직접 알림 전송 실패", exc_info=True)
+        for name in notify.channels_of(self.notifier):
+            if (self.store.path, key, name) not in _DIRECT_SENT:
+                notify.dispatcher(self.store.path).queue_direct(name, notify.Item(("direct", key), level, text))
 
     def _notify_safely(self):
         try:
@@ -1319,30 +1371,65 @@ class Engine:
             log.error("[자동매수 SHADOW] 알림 처리 실패", exc_info=True)
 
     def _notify(self):
-        """알림은 쓰기 트랜잭션 밖에서 보내고, 보낸 뒤에만 짧은 tx 로 notified=1 을 기록한다 (최소 한 번 전송).
+        """알림을 채널별로 보내고(쓰기 트랜잭션 밖, 제한 시간까지만 대기) 결과만 짧은 tx 로 남긴다 (최소 한 번 전송).
 
-        전송 실패는 다음 tick 에 다시 보낸다. 보낸 직후 크래시하면 같은 이벤트가 중복될 수 있다.
+        설정된 모든 채널에 보낸 이벤트만 notified=1 이다. 일부 채널만 성공하면 `notify_partial` 에 남겨 실패한 채널만 다시
+        보낸다. 결과 기록이 실패하거나 보낸 직후 크래시하면 같은 이벤트가 중복될 수 있다.
         """
-        if self.notifier is None:
+        channels = notify.channels_of(self.notifier)
+        if not channels:
             return
-        with self.store.read() as db:
-            rows = [dict(r) for r in db.execute(
-                "SELECT id, level, kind, details_json FROM abu_system_events "
-                "WHERE notified=0 AND (level IN ('WARN','URGENT') OR kind='DAILY_REPORT') ORDER BY id LIMIT ?",
-                (NOTIFY_BATCH,))]
-        for r in rows:
-            text = f"{r['kind']} {r['details_json'] or ''}".strip()
-            if r["kind"] == "DAILY_REPORT":
-                text = json.loads(r["details_json"] or "{}").get("text") or text
-            try:
-                sent = self.notifier(r["level"], text)
-            except Exception:
-                log.warning("[자동매수 SHADOW] 알림 전송 실패", exc_info=True)
-                continue
-            if not sent:
-                continue
-            try:
-                with self.store.tx() as db:
-                    db.execute("UPDATE abu_system_events SET notified=1 WHERE id=? AND notified=0", (r["id"],))
-            except Exception:
-                log.warning("[자동매수 SHADOW] 알림 발송 표시 실패 (다음 tick 에 다시 보낼 수 있음)", exc_info=True)
+        d, now = notify.dispatcher(self.store.path), self.clock()
+        self._record_sent(channels, d.collect(now), now)       # 지난 tick 에서 늦게 끝난 전송
+        pending: dict[str, list] = {}
+        try:
+            with self.store.read() as db:
+                rows = db.execute(
+                    "SELECT id, level, kind, details_json FROM abu_system_events "
+                    "WHERE notified=0 AND (level IN ('WARN','URGENT') OR kind='DAILY_REPORT') ORDER BY id").fetchall()
+                partial = Store.get_runtime(db, RT_NOTIFY) or {}
+            d.forget({r["id"] for r in rows})
+            for r in rows:
+                done = (partial.get(str(r["id"])) or {}).get("ok", ())
+                item = notify.Item(r["id"], r["level"], self._event_text(r))
+                for name in channels:
+                    if name not in done:
+                        pending.setdefault(name, []).append(item)
+        except Exception:                                      # 저널을 읽지 못해도 직접 알림은 보낸다
+            log.warning("[자동매수 SHADOW] 보낼 알림을 읽지 못했습니다", exc_info=True)
+        self._record_sent(channels, d.send(channels, pending, now), now)
+
+    @staticmethod
+    def _event_text(r) -> str:
+        if r["kind"] == "DAILY_REPORT":
+            text = json.loads(r["details_json"] or "{}").get("text")
+            if text:
+                return text
+        return f"{r['kind']} {r['details_json'] or ''}".strip()
+
+    def _record_sent(self, channels, results, now) -> None:
+        sent: dict[int, set] = {}
+        for name, key, ok in results:
+            if ok and isinstance(key, int):
+                sent.setdefault(key, set()).add(name)
+            elif ok:
+                _DIRECT_SENT[(self.store.path, key[1], name)] = now
+        try:
+            with self.store.read() as db:
+                before = Store.get_runtime(db, RT_NOTIFY) or {}
+            partial, done = dict(before), []
+            for i, names in sent.items():
+                cur = partial.get(str(i)) or {"ok": [], "at": now}
+                partial[str(i)] = {"ok": sorted(names | set(cur["ok"])), "at": cur["at"]}
+            for i, cur in list(partial.items()):
+                if set(channels) <= set(cur["ok"]) or now - cur["at"] >= PARTIAL_GIVE_UP_SEC:
+                    done.append((int(i),))
+                    del partial[i]
+            if not done and partial == before:
+                return
+            with self.store.tx() as db:
+                db.executemany("UPDATE abu_system_events SET notified=1 WHERE id=? AND notified=0", done)
+                if partial != before:
+                    Store.set_runtime(db, RT_NOTIFY, partial)
+        except Exception:
+            log.warning("[자동매수 SHADOW] 알림 발송 표시 실패 (다음 tick 에 다시 보낼 수 있음)", exc_info=True)

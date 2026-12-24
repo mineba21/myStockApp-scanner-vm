@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
 """자동매수 RT1 저널 스키마 Migration (명시적 배포 작업). 스케줄러·웹 API 는 이 작업을 자동 실행하지 않는다.
 
-  python -m scripts.auto_buy_us_journal_migrate --backup-dir /var/backups/mystockapp --check           # 사전 점검만
-  python -m scripts.auto_buy_us_journal_migrate --backup-dir /var/backups/mystockapp --allow-create   # 새 저널 생성
+  python -m scripts.auto_buy_us_journal_migrate --backup-dir /var/backups/mystockapp/auto_buy_us --check          # 점검만
+  python -m scripts.auto_buy_us_journal_migrate --backup-dir /var/backups/mystockapp/auto_buy_us --allow-create  # 새 저널
 
 순서: 대상 확인 → 백업(+무결성) → 기존 데이터 건수·해시 기록 → 저널 전용 Alembic upgrade → 버전·무결성·
 기존 데이터 보존·신규 객체 확인. 앱을 멈춘 상태에서 실행한다. 실패해도 백업으로 자동 복원하지 않는다.
 보고서에는 테이블 이름·건수·해시·스키마만 남기고 행 내용은 남기지 않는다.
 
-종료 코드: 0 성공 · 2 사전 점검 실패(대상 거부·abu0002 비호환 상태·백업 실패 포함) · 3 Migration 실패(롤백) · 4 사후 검증 실패
+백업 폴더는 자동매수 전용이어야 한다 (다른 파일이 있으면 거부). 기존 백업은 지우거나 덮어쓰지 않는다.
+
+종료 코드: 0 성공 · 2 커밋 전 실패(대상 거부·abu0002 비호환 상태·점검·백업 중 오류 포함, 저널 변경 없음) · 3 Migration 실패(롤백) · 4 사후 검증 실패
 """
 from __future__ import annotations
 
@@ -21,8 +23,9 @@ import sys
 import time
 from pathlib import Path
 
-from scripts.auto_stop_journal_backup import backup
+from scripts.auto_buy_us_journal_backup import backup
 from trading.auto_buy_us.journal_migrations.ddl_v2 import REBUILT, REMOVED_RUNTIME_KEYS
+from trading.auto_buy_us.paths import backup_dir_problem
 from trading.auto_buy_us.schema import (EXPECTED_SCHEMA_VERSION, PostCommitVerifyFailed, VERSION_TABLE, expected_objects,
                                         preservation_digest, preflight_problems, schema_status, structure_diff,
                                         upgrade_journal)
@@ -84,8 +87,8 @@ def _writable_dir(directory) -> bool:
     return p.is_dir() and os.access(p, os.W_OK | os.X_OK)
 
 
-def run(journal, backup_dir, *, allow_create=False, check=False, report_dir=None) -> dict:
-    rep = {"journal": str(journal), "expected_schema_version": EXPECTED_SCHEMA_VERSION, "started_at": time.time()}
+def _prepare(rep, journal, backup_dir, allow_create, check):
+    """커밋 전 단계: 대상·백업 폴더 점검 → 기존 내용 기록 → 백업. 저널은 바꾸지 않는다. (저널 경로, 이전 상태)를 돌려준다."""
     if not journal:
         raise Abort(2, "AUTO_BUY_US_RT_JOURNAL_PATH 또는 --journal 이 필요합니다.")
     problems = preflight_problems(journal)     # --check 와 실제 실행이 같은 기준 (schema.upgrade_journal 도 같은 함수)
@@ -96,6 +99,9 @@ def run(journal, backup_dir, *, allow_create=False, check=False, report_dir=None
     rep["journal_exists"] = exists
     if not exists and not allow_create:
         raise Abort(2, f"저널 파일이 없습니다: {journal}. 새 저널을 만들려면 --allow-create (경로를 다시 확인할 것).")
+    problem = backup_dir_problem(journal, backup_dir)
+    if problem:
+        raise Abort(2, problem)
     if not _writable_dir(backup_dir):          # 커밋 뒤에 보고서·백업을 못 쓰는 상황을 미리 막는다 (--check 포함)
         raise Abort(2, f"백업 폴더에 쓸 수 없습니다: {backup_dir}")
     rep["status_before"] = schema_status(journal)
@@ -109,14 +115,20 @@ def run(journal, backup_dir, *, allow_create=False, check=False, report_dir=None
             pre["runtime"] = runtime_digest(db) if "abu_runtime" in pre["tables"] else None
         finally:
             db.close()
+    if exists and not check:
+        rep["backup"] = str(backup(journal, backup_dir))
+    return journal, pre
+
+
+def run(journal, backup_dir, *, allow_create=False, check=False, report_dir=None) -> dict:
+    rep = {"journal": str(journal), "expected_schema_version": EXPECTED_SCHEMA_VERSION, "started_at": time.time()}
+    try:
+        journal, pre = _prepare(rep, journal, backup_dir, allow_create, check)
+    except (sqlite3.Error, OSError, ValueError, RuntimeError, SystemExit) as exc:   # BackupRefused 포함
+        raise Abort(2, f"사전 점검·백업 실패 (저널 변경 없음): {type(exc).__name__}: {exc}") from exc
     if check:
         rep["result"] = "CHECK_ONLY"
         return rep
-    if exists:
-        try:
-            rep["backup"] = str(backup(journal, backup_dir))
-        except SystemExit as exc:          # 공용 백업 함수는 SystemExit 으로 실패를 알린다
-            raise Abort(2, f"백업 실패: {exc}") from None
     try:
         rep["schema_version"] = upgrade_journal(journal, allow_create=allow_create)
     except PostCommitVerifyFailed as exc:
@@ -206,8 +218,8 @@ def _write(rep, directory):
     out = Path(directory) / f"auto_buy_us_migrate-{time.strftime('%Y%m%dT%H%M%S')}-{time.time_ns() % 10**9:09d}.json"
     try:
         out.parent.mkdir(parents=True, exist_ok=True)
+        os.close(os.open(out, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))      # 기존 파일은 덮어쓰지 않는다
         out.write_text(json.dumps(rep, ensure_ascii=False, indent=2, default=str))
-        os.chmod(out, 0o600)
     except OSError as exc:       # 보고서는 부가물이다: Migration 결과(종료 코드)를 가리지 않는다
         print(f"[경고] 보고서를 쓰지 못했습니다: {exc}", file=sys.stderr)
         return
@@ -217,7 +229,7 @@ def _write(rep, directory):
 def main(argv=None):
     p = argparse.ArgumentParser(description="자동매수 RT1 저널 스키마 Migration (명시적 배포 작업)")
     p.add_argument("--journal", default=os.getenv("AUTO_BUY_US_RT_JOURNAL_PATH", ""))
-    p.add_argument("--backup-dir", required=True, help="저널 폴더와 다른 백업 폴더")
+    p.add_argument("--backup-dir", required=True, help="자동매수 전용 백업 폴더 (저널 폴더·S01 백업 폴더와 다른 곳)")
     p.add_argument("--allow-create", action="store_true", help="저널 파일이 없을 때 새로 만든다")
     p.add_argument("--check", action="store_true", help="사전 점검만 (백업·변경 없음)")
     args = p.parse_args(argv)

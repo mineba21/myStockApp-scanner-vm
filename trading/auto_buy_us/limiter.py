@@ -27,6 +27,7 @@ import logging
 import math
 import time
 from collections import Counter
+from contextlib import contextmanager
 from datetime import datetime
 from typing import Callable
 from urllib.parse import urlsplit
@@ -90,6 +91,7 @@ class CallBudget:
         self.calls_this_tick = 0
         self.cooldown_until = -math.inf
         self.not_before: float = -math.inf
+        self.send_by: float = math.inf       # 이 시각부터는 보내지 않는다 (장전 조회 기한, `send_until`)
         self.on_cooldown: Callable[[float], None] | None = None
         self._last_any = -math.inf
         self._last_by_tr: dict[str, float] = {}
@@ -101,6 +103,15 @@ class CallBudget:
     def hold_until(self, ts: float) -> None:
         """이 시각 전에는 보내지 않는다. 늘리기만 한다."""
         self.not_before = max(self.not_before, float(ts))
+
+    @contextmanager
+    def send_until(self, ts: float):
+        """블록 안의 전송 기한. 간격·S01 대기가 끝난 뒤와 어댑터 전송 직전에 다시 검사한다 (넘으면 not_sent)."""
+        previous, self.send_by = self.send_by, float(ts)
+        try:
+            yield
+        finally:
+            self.send_by = previous
 
     def wait_remaining(self, now: float) -> float:
         """429 쿨다운·not_before 가 끝날 때까지 남은 초 (0 이면 보낼 수 있다). 피크 시간·tick 상한은 보지 않는다."""
@@ -120,7 +131,9 @@ class CallBudget:
         return start <= now < end
 
     def _gate_time(self, api_id: str, now: float, guard_sec: float) -> None:
-        """피크 시간·쿨다운·S01 진행 검사 (대기 없음). 위반이면 BudgetExhausted(not_sent)."""
+        """전송 기한·피크 시간·쿨다운·S01 진행 검사 (대기 없음). 위반이면 BudgetExhausted(not_sent)."""
+        if now >= self.send_by:
+            self._skip(api_id, "전송 기한이 지나 보내지 않습니다.")
         if self._in_peak(now, guard_sec):
             self._skip(api_id, "KST 09:00~10:00 피크 시간에는 SHADOW 조회를 하지 않습니다.")
         hold = max(self.cooldown_until, self.not_before)

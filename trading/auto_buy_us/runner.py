@@ -10,7 +10,7 @@ import logging
 import threading
 import time
 
-from trading.auto_buy_us import report
+from trading.auto_buy_us import notify, report
 from trading.auto_buy_us.engine import Engine
 from trading.auto_buy_us.limiter import CallBudget
 from trading.auto_buy_us.market import build_market_data
@@ -42,29 +42,44 @@ def _worker_lock(journal_path: str) -> WorkerLock:
     return lock
 
 
-def notifier(severity, text):
-    from notifications.slack import send_slack_message
-    from notifications.telegram import send_telegram_message
-    prefix = {"URGENT": "🚨 ", "WARN": "⚠️ ", "INFO": ""}.get(severity, "")
-    msg = f"{prefix}{PREFIX}{text}"
-    sent = False
-    for fn in (lambda: send_slack_message(msg), lambda: send_telegram_message(msg, parse_mode="")):
-        try:
-            sent = bool(fn()) or sent
-        except Exception:
-            log.warning("%s알림 전송 실패", PREFIX, exc_info=True)
-    return sent
+def _channels() -> dict:
+    """설정된 알림 채널만. 설정되지 않은 채널을 실패로 세면 알림이 끝나지 않는다."""
+    from notifications import slack, telegram
+
+    def fmt(severity, text):
+        return {"URGENT": "🚨 ", "WARN": "⚠️ ", "INFO": ""}.get(severity, "") + PREFIX + text
+    out = {}
+    if (slack.SLACK_WEBHOOK_URL or "").strip():
+        out["slack"] = lambda severity, text: slack.send_slack_message(fmt(severity, text))
+    if telegram.TELEGRAM_BOT_TOKEN and telegram.TELEGRAM_CHAT_ID:
+        out["telegram"] = lambda severity, text: telegram.send_telegram_message(fmt(severity, text), parse_mode="")
+    return out
+
+
+class _Notifier:
+    channels = staticmethod(_channels)
+
+
+notifier = _Notifier()       # 채널별 전송·재시도는 trading.auto_buy_us.notify 가 맡는다
 
 
 def _schema_notice(key, severity, text):
-    """저널 테이블을 쓸 수 없으므로 직접 전송. 프로세스·하루 단위 중복 방지."""
+    """저널 테이블을 쓸 수 없으므로 직접 전송. 채널마다 하루 한 번(프로세스 메모리), 실패한 채널만 다음 tick 에 다시 보낸다."""
     day = time.strftime("%Y-%m-%d")
-    if _SCHEMA_NOTICES.get(key) == day:
-        return
-    _SCHEMA_NOTICES[key] = day
-    log.warning("%s%s", PREFIX, text)
     try:
-        notifier(severity, text)
+        channels = notify.channels_of(notifier)
+        todo = [name for name in channels if _SCHEMA_NOTICES.get((key, name)) != day]
+        if _SCHEMA_NOTICES.get(key) != day:
+            _SCHEMA_NOTICES[key] = day
+            log.warning("%s%s", PREFIX, text)
+        d, now = notify.dispatcher("runner"), time.time()
+        results = d.collect(now)
+        for name in todo:
+            if (name, ("direct", key), True) not in results:
+                d.queue_direct(name, notify.Item(("direct", key), severity, text))
+        for name, item, ok in results + d.send(channels, {}, now):
+            if ok:
+                _SCHEMA_NOTICES[(item[1], name)] = day
     except Exception:
         log.warning("%s스키마 알림 전송 실패", PREFIX, exc_info=True)
 

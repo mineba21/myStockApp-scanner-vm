@@ -9,7 +9,7 @@ from datetime import date, datetime, time as dtime, timedelta, timezone
 from decimal import ROUND_HALF_EVEN, ROUND_HALF_UP, Decimal
 
 from trading.auto_buy_us.fill_model import has_gap
-from trading.auto_buy_us.ledger import lot_cost, sleeve_inputs
+from trading.auto_buy_us.ledger import is_unconfirmed, lot_cost, sleeve_inputs
 from trading.auto_buy_us.settings import STRATEGIES, Settings
 from trading.auto_buy_us.sizing import unit_cost, unit_proceeds
 from trading.auto_buy_us.store import Store
@@ -63,6 +63,11 @@ def priced_on(p, day: str | None) -> bool:
             and ny_date(p["last_valid_at"]).isoformat() == day)
 
 
+def valued_on(db, p, day: str | None) -> bool:
+    """평가금액·평균 R·Current Heat·미평가 건수가 함께 쓰는 기준: 그날 유효가가 있고, 그 뒤에 확인하지 못한 시세(급변 등)가 없다."""
+    return priced_on(p, day) and not is_unconfirmed(db, p["id"], day)
+
+
 # ── 매수 사이클·거래 ─────────────────────────────────────────
 def _cents(x: Decimal) -> Decimal:
     return x.quantize(CENT, ROUND_HALF_UP)
@@ -108,7 +113,7 @@ def trades(db, strategy: str) -> list[dict]:
             "last_valid_at": last["last_valid_at"] if last else None,
             "opened_day": min(p["opened_day"] for p in lots),
             "closed_at": max(p["closed_at"] for p in lots if p["closed_at"] is not None) if closed else None,
-            "lots": len(lots),
+            "lots": len(lots), "live_ids": [p["id"] for p in live],
         })
     return out
 
@@ -203,13 +208,6 @@ def stop_watch_gaps(db, day: str, strategy: str | None = None, calendar=None) ->
     return out
 
 
-def _jump_unconfirmed(db, p, day: str) -> bool:
-    """마지막 유효가 뒤에 확인하지 못한 급변 시세가 있는가: 그 유효가는 그날의 평가 근거가 될 수 없다."""
-    return db.execute("SELECT 1 FROM abu_system_events WHERE kind='JUMP_CONFIRM_DEFERRED' AND at>=? "
-                      "AND json_extract(details_json,'$.position_id')=? AND json_extract(details_json,'$.day')=? LIMIT 1",
-                      (p["last_valid_at"], p["id"], day)).fetchone() is not None
-
-
 # ── 일 마감 ──────────────────────────────────────────────────
 def close_day(db, session_day: str, now: float, *, late: bool = False, calendar=None) -> list[dict]:
     """전략별 abu_daily_perf 한 행. 이미 있으면 쓰지 않고 기존 행을 돌려준다. late 면 항상 INCOMPLETE."""
@@ -223,7 +221,7 @@ def close_day(db, session_day: str, now: float, *, late: bool = False, calendar=
         open_value, unpriced = Decimal(0), 0
         for p in db.execute("SELECT * FROM abu_positions WHERE strategy=? AND state!='CLOSED' AND opened_day<=?",
                             (strat, session_day)):
-            if priced_on(p, session_day) and not _jump_unconfirmed(db, p, session_day):
+            if valued_on(db, p, session_day):
                 open_value += p["qty"] * Decimal(p["last_valid_price"])
             else:
                 unpriced += 1                       # 평가가 없는 포지션은 0 도 진입가도 대입하지 않는다
@@ -286,10 +284,11 @@ def metrics(db, strategy: str, day: str | None = None, calendar=None) -> dict:
     gain, loss = sum(x for x in pnls if x > 0), -sum(x for x in pnls if x < 0)
     r_closed = [x for x in (_r(t["exit"], t["entry"], t["stop"]) for t in closed) if x is not None]
     priced = [t for t in opened if priced_on({"last_valid_price": t["last_price"],
-                                              "last_valid_at": t["last_valid_at"]}, day)]
+                                              "last_valid_at": t["last_valid_at"]}, day)
+              and not any(is_unconfirmed(db, i, day) for i in t["live_ids"])]
     r_open = [x for x in (_r(t["last_price"], t["entry"], t["stop"]) for t in priced) if x is not None]
-    missing = sum(1 for p in db.execute("SELECT last_valid_price, last_valid_at FROM abu_positions "
-                                        "WHERE strategy=? AND state!='CLOSED'", (strategy,)) if not priced_on(p, day))
+    missing = sum(1 for p in db.execute("SELECT id, last_valid_price, last_valid_at FROM abu_positions "
+                                        "WHERE strategy=? AND state!='CLOSED'", (strategy,)) if not valued_on(db, p, day))
 
     cyc = _cycles(db, strategy, calendar)
     started = [c for c in cyc if c["started"]]
@@ -297,7 +296,7 @@ def metrics(db, strategy: str, day: str | None = None, calendar=None) -> dict:
     unobs = sum(1 for c in cyc if c["unobserved_any"])
     fill_den = len(observed)
 
-    state, _held = sleeve_inputs(db, strategy, priced=lambda p: priced_on(p, day)) if sl else (None, None)
+    state, _held = sleeve_inputs(db, strategy, priced=lambda p: valued_on(db, p, day)) if sl else (None, None)
     entry_heat = current_heat = None
     heat_status = None
     if state is not None and state.equity > 0:

@@ -68,8 +68,8 @@ VM 배포, 저널 Migration 실행, SHADOW 활성화는 **하지 않았고** 각
 3. 잠금을 처음 잡은 직후 **복구 점검**(HTTP 없음)을 한다(아래 "재시작 복구"). 통과해야 정상 tick이 시작된다. 점검 실패는 `ERROR_HOLD`, DB 잠금 대기 초과는 `RECOVERY_RETRY`.
 4. 킬스위치가 켜져 있으면 `KILLED`로 키움 호출 없이 DB 처리만 한다(기한이 지난 PLANNED → `BLOCKED(KILLED)`, 10:30 지난 WORKING 취소 확정).
 5. 처리 순서: 만료(`_expire_due`: 마감이 지난 WORKING BUY → `EXPIRED`/`EXPIRED_UNOBSERVED`, 마감까지 남은 PLANNED → `NOT_STARTED`) → 시세 없이 가능한 정리(`CANCEL_REQUESTED`·`UNKNOWN` 확인, 개장 30분 기한이 지난 PLANNED → `NOT_STARTED`, 10:30이 지난 WORKING 취소) → **직전 마감 세션 일일 보고 1건(누락일 복원 없음)** → **장전 검사 단계**(09:25:00~09:29:30 ET 창에서 판정되지 않은 계획 종목의 프리마켓 시세 1회 조회와 판정, 창이 끝나면 판정 못 한 계획 `BLOCKED(PREOPEN_UNVERIFIED)`; 아래 "장전 검사" 절. 개장 뒤에는 시세 루프 전에 남은 계획만 보류 처리) → 정규장이면 시세 조회·체결·종료 조건·재주문·가상 손절, 마감 후면 신호 수집·진입 계획(BUY `PLANNED`)·신규 종목 거래소 확정·계좌 참고 스냅샷·가상 자금 초기화(`SLEEVE_INIT_PENDING`이면 재시도).
-6. 시세 조회 대상은 매수 관리 중인 종목(매 tick, 30초)과 보유 종목(`NEEDS_REVIEW` 포함, 60초 간격)이다. 종목당 시세는 tick 안에서 한 번만 조회하고 그 종목의 모든 주문·포지션을 한 트랜잭션에서 처리한다. 종목마다 조회 전에 마감 시각을 다시 확인한다. 연속 오류 보류(`consecutive_errors` ≥ 5) 중이면 회복 조회 1건만 한다. 단 **장전 검사 조회는 보류 중에도 그대로 보낸다**(보류는 개장 뒤 정규장 시세 루프에만 적용). 그 계획들은 개장 시점에 `ERROR_HOLD` 보류로 끝난다(`BLOCKED(ERROR_HOLD)`).
-7. 오류 이벤트 기록, heartbeat(잠금 보유 PID·획득 시각 포함), 알림 outbox 전송(`WARN`/`URGENT`/`DAILY_REPORT`, 최대 20건).
+6. 시세 조회 대상은 매수 관리 중인 종목(매 tick, 30초)과 보유 종목(`NEEDS_REVIEW` 포함, 60초 간격)이다. 종목당 시세는 tick 안에서 한 번만 조회하고 그 종목의 모든 주문·포지션을 한 트랜잭션에서 처리한다. 종목마다 조회 전에 마감 시각을 다시 확인한다. 연속 오류 보류(`consecutive_errors` ≥ 5) 중이면 tick당 1건만 조회하되 가장 오래전에 조회한 종목부터 돌아간다(한 종목이 계속 무효여도 나머지 종목의 가상 손절 감시가 이어진다). 한 종목의 예상 밖 오류는 그 종목의 무효 시세(`QUOTE_ERROR`)로 남기고 다음 종목을 본다. 429·인증 실패·호출 상한은 이전처럼 그 tick의 조회를 모두 멈춘다. 단 **장전 검사 조회는 보류 중에도 그대로 보낸다**(보류는 개장 뒤 정규장 시세 루프에만 적용). 그 계획들은 개장 시점에 `ERROR_HOLD` 보류로 끝난다(`BLOCKED(ERROR_HOLD)`).
+7. 오류 이벤트 기록, heartbeat(잠금 보유 PID·획득 시각 포함), 알림 outbox 전송(`WARN`/`URGENT`/`DAILY_REPORT`, 채널마다 최대 20건, 합계 3초까지만 기다림).
 
 키움 호출은 모두 트랜잭션 밖에서 하고 결과를 받은 뒤 짧은 트랜잭션에 쓴다. 단, `ShadowExecutor`는 로컬 계산이라 종목 트랜잭션 안(주문별 SAVEPOINT)에서 `submit`/`observe`/`cancel`을 부른다.
 
@@ -113,7 +113,11 @@ VM 배포, 저널 Migration 실행, SHADOW 활성화는 **하지 않았고** 각
 
 ### 알림 전송 (최소 한 번)
 
-- 알림은 쓰기 트랜잭션 밖에서 보내고, 성공한 뒤에만 짧은 트랜잭션으로 `notified=1`로 표시한다. 실패·표시 실패는 다음 tick에 다시 보낸다.
+- 알림은 쓰기 트랜잭션 밖에서 보내고, 성공한 뒤에만 짧은 트랜잭션으로 `notified=1`로 표시한다. 실패·표시 실패는 다시 보낸다.
+- **채널 분리:** Slack과 Telegram은 설정된 것만 각각 전송하고 결과도 따로 본다. 한쪽만 성공하면 `abu_runtime.notify_partial`에 남겨 실패한 채널만 다시 보내고, 모든 채널에 보낸 뒤 `notified=1`이 된다. 한 채널에 전달된 알림을 다른 채널이 24시간 넘게 못 보내면 그만둔다. 어느 채널에도 전달되지 않은 알림은 계속 남는다.
+- **시간 제한:** 채널마다 별도 스레드가 한 묶음(20건)씩 보내고 tick은 전체 3초까지만 기다린다. 늦은 결과는 다음 tick이 거둔다. 스레드는 저널에 접근하지 않는다.
+- **재시도 순서:** 채널은 첫 실패에서 그 묶음을 멈추고 0·60·120…최대 600초 쉰다. 아직 시도하지 않은 `URGENT`는 쉬는 중에도 보낸다. 시도가 적은 `URGENT`가 먼저이고 3번 이상 거절된 일반 알림은 뒤로 보낸다.
+- 저널에 쓸 수 없을 때의 직접 알림과 설정·스키마·잠금 알림도 같은 방식으로 채널별로 보낸다(대기 목록은 프로세스 메모리).
 - 전송과 표시 사이에 프로세스가 죽으면 재시작 뒤 한 번 더 갈 수 있다. **외부 알림(Slack)은 최소 한 번 전송이며 중복될 수 있다.**
 
 - **예외 (LIVE 선행 조건):** 지금은 `executor.submit`/`observe`/`cancel`을 종목별 쓰기 트랜잭션 **안에서** 부른다. `ShadowExecutor`는 브로커를 부르지 않으므로 SHADOW에서는 문제가 없지만, LIVE Executor를 만들기 전에 이 호출을 트랜잭션 밖으로 옮기고 `SENDING`/`UNKNOWN` 같은 중간 상태를 두어야 한다. 또 같은 tick에서 `cancel()` 호출을 주문당 한 번으로 중복 제거해야 하고, 이미 있는 늦은 체결 로트에 같은 tick 두 번째 늦은 체결이 더해지는 경우를 처리해야 한다. SHADOW executor가 보고하는 체결은 **주문 누적 수량**이며 엔진은 원장 누적과의 차이만 반영한다(늦은 부분체결 중복 반영 방지).
@@ -335,7 +339,7 @@ S01 코드는 바꾸지 않았다. 모두 SHADOW 쪽 규칙이며, 아래 2026-1
 | 시작 시각 | SHADOW 작업의 첫 실행을 45초 뒤로 잡아 S01 tick과 15초 어긋나게 한다. 실행 지연이 있으면 어긋남은 줄 수 있고, 그때는 위 양보가 막는다 |
 | 요청 상한 | SHADOW 요청 timeout 5초(연결과 각 읽기에 따로 적용). 보통은 겹침이 5초 안에 끝나지만, 응답이 조금씩 오면 총시간은 더 길 수 있다 |
 | 토큰 | 별도 토큰을 발급하지 않고 서버 공용 캐시를 쓴다. 정규장에 S01이 감시 중이면 **일반·강제 발급을 모두 하지 않고** 캐시가 갱신되기를 기다린다. SHADOW 발급이 실패하면 같은 잠금을 기다리던 S01이 `peer_failed`로 60초 발급 쿨다운에 들어가 시세 조회가 멈추기 때문이다(독립 리뷰 P1). 감시할 포지션이 없어 S01이 토큰을 쓰지 않는 날에는, `max(120초, S01 발급 쿨다운 + 60초)` 동안 아무 발급 시도도 없었을 때만 SHADOW가 발급한다. S01은 정상인데 SHADOW만 8005를 받은 경우도 같다. 이 예외 발급이 실패하는 몇 초 사이에 S01이 처음 토큰을 요청하면 위 문제가 다시 생길 수 있다(가능성 매우 낮음) |
-| 급변 재확인 중 양보 | 재확인 조회를 S01에 양보해 못 보내면 `NEEDS_REVIEW`로 넘기지 않고 다음 tick의 새 시세로 다시 판정한다(`JUMP_CONFIRM_DEFERRED`, 알림은 로트마다 하루 1건). 확인하지 못한 채 마감하면 그 로트는 미평가, 그날은 `INCOMPLETE`다. 429·인증 실패·무효 시세는 이전처럼 `NEEDS_REVIEW`다 |
+| 급변 재확인 중 양보 | 재확인 조회를 S01에 양보해 못 보내면 `NEEDS_REVIEW`로 넘기지 않고 다음 tick의 새 시세로 다시 판정한다(`JUMP_CONFIRM_DEFERRED`, 알림은 로트마다 하루 1건). 첫 급변 시세를 저장하는 트랜잭션에서 로트를 `abu_runtime.unconfirmed_price`에 표시하고 다음 정상 가격이 지운다. 표시가 남은 채 마감하면 그 로트는 평가금액·평균 R·Current Heat에서 모두 미평가, 그날은 `INCOMPLETE`다. 시세를 저널에 쓰지 못했거나 직전 작업자가 `api_phase`를 남기고 죽은 경우에도 해당 로트를 같은 방식으로 표시한다. 429·인증 실패·무효 시세는 이전처럼 `NEEDS_REVIEW`다 |
 | 작업 등록 격리 | SHADOW 작업 등록이 실패해도 S01과 스캔 작업은 시작된다. 해석할 수 없는 저널 경로는 OFF로 처리한다 |
 | 조회 허용 목록 | 전용 세션은 `usa20101`, `ust21110`, `ust21120`, `ust21070`과 토큰 발급만 보낸다. 주문·취소를 포함한 그 밖의 TR과 주문 경로(`ordr`)는 세션과 전송 어댑터 두 곳에서 `OrderPathRefused`로 거부한다 |
 | S01 증거 파일 | SHADOW 시세는 S01 G7 증거 파일(`g7_usa20101_capture.jsonl`)에 기록되지 않는다 |
@@ -401,15 +405,15 @@ SHADOW 쪽에서 맞춘 것 (S01 코드는 바꾸지 않음):
 
 ```bash
 # 1) 사전 점검만 (백업·변경 없음)
-python -m scripts.auto_buy_us_journal_migrate --journal "$AUTO_BUY_US_RT_JOURNAL_PATH" --backup-dir /var/backups/mystockapp --check
+python -m scripts.auto_buy_us_journal_migrate --journal "$AUTO_BUY_US_RT_JOURNAL_PATH" --backup-dir /var/backups/mystockapp/auto_buy_us --check
 # 2) 새 저널이면 --allow-create, 기존 저널이면 생략
-python -m scripts.auto_buy_us_journal_migrate --journal "$AUTO_BUY_US_RT_JOURNAL_PATH" --backup-dir /var/backups/mystockapp [--allow-create]
+python -m scripts.auto_buy_us_journal_migrate --journal "$AUTO_BUY_US_RT_JOURNAL_PATH" --backup-dir /var/backups/mystockapp/auto_buy_us [--allow-create]
 ```
 
 | 옵션 | 의미 |
 |---|---|
 | `--journal` | 저널 경로. 기본값은 `AUTO_BUY_US_RT_JOURNAL_PATH` |
-| `--backup-dir` | 필수. 저널 폴더와 다른 백업 폴더 |
+| `--backup-dir` | 필수. **자동매수 전용** 백업 폴더. 저널 폴더·S01 저널 폴더·심볼릭 링크이거나 다른 파일이 하나라도 있으면 거부(`--check` 포함) |
 | `--allow-create` | 저널 파일이 없을 때 새로 만든다 (경로를 다시 확인할 것) |
 | `--check` | 사전 점검만. 백업·변경 없음 |
 
@@ -418,13 +422,13 @@ python -m scripts.auto_buy_us_journal_migrate --journal "$AUTO_BUY_US_RT_JOURNAL
 | 종료 코드 | 의미 |
 |---|---|
 | 0 | 성공 (`--check`는 `CHECK_ONLY`) |
-| 2 | 사전 점검 실패 (경로 없음, 백업 폴더 쓰기 불가, 저널 없음+`--allow-create` 없음, 무결성 실패, **외래키 위반**, 대상 거부, 백업 실패) |
+| 2 | 사전 점검 실패 (경로 없음, 백업 폴더 쓰기 불가, 저널 없음+`--allow-create` 없음, 무결성 실패, **외래키 위반**, 대상·백업 폴더 거부, 점검·백업 중 SQLite·파일 오류). 저널 변경 없음 |
 | 3 | Migration 실패 (트랜잭션 롤백, 저널 원본 유지) |
 | 4 | 사후 검증 실패 — 운영 배포를 진행하지 말 것 |
 
 - 실패해도 백업으로 자동 복원하지 않는다. 복원은 운영자가 판단한다.
 - 스케줄러·웹·store는 저널 스키마를 자동 생성하지 않는다. 준비되지 않으면 tick은 `SCHEMA_NOT_READY`로 건너뛴다.
-- 저널 경로가 S01 `SCANNER_ORDER_JOURNAL_PATH`와 같으면 OFF로 처리한다. 두 저널은 반드시 다른 파일이다.
+- 저널 경로가 S01 `SCANNER_ORDER_JOURNAL_PATH`와 같으면 OFF로 처리한다. 두 저널은 반드시 다른 파일이다. 본체뿐 아니라 `-wal`·`-shm`·`-journal`·`.lock`이 S01 저널이나 `ALLOCATION_JOURNAL_PATH`의 파일과 하나라도 겹치면(심볼릭 링크·하드 링크 포함) SHADOW는 OFF, Migration은 종료 코드 2다(`trading/auto_buy_us/paths.py`). 잠금 파일 자리에 다른 내용이 있으면 지우지 않고 `LOCK_REFUSED`로 끝낸다.
 - Migration도 대상을 거부한다(종료 코드 2, `--check` 포함): 대상 경로가 `SCANNER_ORDER_JOURNAL_PATH`와 같거나, 기존 파일에 `abu_`로 시작하지 않는 사용자 테이블·인덱스·트리거·뷰가 있으면(`sqlite_*` 제외) 진행하지 않는다. `schema.upgrade_journal`도 같은 검사로 `ValueError`를 낸다.
 - 사전 점검 기준은 `schema.preflight_problems(path)` 한 곳이다(대상 거부 → 무결성 → `abu_` 외래키 → abu0002 비호환 순서. 이미 abu0002 로 표시된 저널은 비호환 대신 기대 v2 구조와 비교(`structure_diff`)해 필수 객체 누락·예상 밖 객체·정의 불일치가 있으면 백업·Migration 전에 거부하며, 자동 복구하지 않는다). `--check`·실제 실행·`upgrade_journal` 직접 호출이 같은 함수를 써서 같은 사유 문구로 거부한다(종료 코드 2 / `ValueError`). 직접 호출도 심볼릭 링크 경로를 resolve 전에 판정한다.
 - 무결성 (Codex P2, 2026-11-30):
@@ -436,7 +440,7 @@ python -m scripts.auto_buy_us_journal_migrate --journal "$AUTO_BUY_US_RT_JOURNAL
   - 새 저널은 `O_CREAT|O_EXCL|O_NOFOLLOW` 0600으로 먼저 만들고, umask 077에서 upgrade한다.
   - 보조 파일(`-journal`/`-wal`/`-shm`)도 0600이다. SQLite는 보조 파일을 DB 파일 권한으로 만든다.
   - 실패로 남은 빈 새 파일은 지운다.
-  - 백업 사본은 공용 백업 함수가 0600으로 만든다.
+  - 백업 사본은 `scripts.auto_buy_us_journal_backup`이 0600, 배타 생성으로 `auto_buy_us-<저널 이름>-<시각>.sqlite3`에 만든다. 기존 백업을 덮어쓰거나 자동으로 지우지 않으며, 실패하면 이번에 만든 미완성 사본만 지운다. S01용 `scripts.auto_stop_journal_backup`은 같은 이름 앞부분의 오래된 사본을 지우므로 자동매수 저널에 쓰지 않는다.
 - 추가 거부 대상:
   - 심볼릭 링크 저널이나 심볼릭 링크 보조 파일.
   - 하드 링크가 둘 이상인 파일(공유 DB).

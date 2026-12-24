@@ -4,13 +4,18 @@ from __future__ import annotations
 import errno
 import fcntl
 import os
+import re
 import stat
 import time
 import weakref
 
 
+_CONTENT_MAX = 64
+_CONTENT = re.compile(rb"\d+ [\d.e+]+\n?")        # 이 잠금이 쓰는 내용: "<pid> <획득 시각>\n"
+
+
 class LockFileRefused(Exception):
-    """잠금 파일이 안전하지 않다(심볼릭 링크·일반 파일 아님·하드 링크·타 사용자 소유). 호출 측은 API 호출과 주문 처리를 하지 않는다."""
+    """잠금 파일이 안전하지 않다(심볼릭 링크·일반 파일 아님·하드 링크·타 사용자 소유·잠금 파일이 아닌 내용). 호출 측은 API 호출과 주문 처리를 하지 않는다."""
 
 
 _INSTANCES: "weakref.WeakSet[WorkerLock]" = weakref.WeakSet()
@@ -58,6 +63,12 @@ class WorkerLock:
         self._drop_inherited()
         if self._fd is not None:
             return True
+        try:                                             # 다른 데이터 파일(SQLite 등)이면 열지도 않는다
+            before = os.lstat(self.path)
+        except OSError:
+            before = None                                # 없거나 볼 수 없음: 아래 open 이 만들거나 거부한다
+        if before is not None and stat.S_ISREG(before.st_mode) and before.st_size > _CONTENT_MAX:
+            raise LockFileRefused(f"잠금 파일 자리에 다른 데이터 파일이 있습니다: {self.path}")
         try:
             fd = os.open(self.path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
         except OSError as e:
@@ -79,6 +90,9 @@ class WorkerLock:
                     os.close(fd)
                     return False
                 raise LockFileRefused(f"잠금(flock)을 거는 중 예상하지 못한 오류가 났습니다: {self.path} ({e})") from e
+            content = os.pread(fd, _CONTENT_MAX + 1, 0)
+            if content and not _CONTENT.fullmatch(content):
+                raise LockFileRefused(f"잠금 파일의 내용이 이 작업자가 쓴 형식이 아닙니다 (지우지 않음): {self.path}")
             # 열기와 잠금 사이에 파일이 바뀌었는지(삭제·교체) 확인한다.
             try:
                 cur = os.stat(self.path, follow_symlinks=False)

@@ -15,11 +15,12 @@ import sqlite3
 from functools import lru_cache
 from pathlib import Path
 
+from trading.auto_buy_us.paths import SIDE_SUFFIXES, journal_conflict
+
 EXPECTED_SCHEMA_VERSION = "abu0002"
 VERSION_TABLE = "abu_alembic_version"
 MIGRATIONS_DIR = Path(__file__).with_name("journal_migrations")
 OWNED_PREFIX = "abu_"
-SIDE_SUFFIXES = ("-wal", "-shm", "-journal")
 FILE_MODE = 0o600
 _OWNED_SQL = "SELECT type, name, sql FROM sqlite_master WHERE name GLOB 'abu_*' AND sql IS NOT NULL"
 
@@ -153,7 +154,7 @@ def schema_status(path: str | None) -> dict:
 def target_problem(path: str) -> str | None:
     """Migration 대상 거부 사유 (None = 진행 가능).
 
-    거부: 심볼릭 링크 · S01 주문 저널 경로 · 하드 링크가 여럿인 파일(공유 DB) · 다른 사용자 소유 · 그룹/기타 권한이
+    거부: 심볼릭 링크 · S01 주문 저널 경로 · 본체·보조·잠금 파일이 다른 주문 저널의 파일과 겹침(paths.journal_conflict) · 하드 링크가 여럿인 파일(공유 DB) · 다른 사용자 소유 · 그룹/기타 권한이
     있는 기존 파일(0600 보다 넓음) · 같은 이름의 -wal/-shm/-journal 이 심볼릭 링크 · abu_ 가 아닌 사용자 객체.
     """
     raw = Path(path).expanduser()
@@ -163,6 +164,9 @@ def target_problem(path: str) -> str | None:
     s01 = os.getenv("SCANNER_ORDER_JOURNAL_PATH", "").strip()
     if s01 and Path(s01).expanduser().resolve() == target:
         return f"대상 경로가 S01 주문 저널(SCANNER_ORDER_JOURNAL_PATH)과 같습니다: {target}"
+    conflict = journal_conflict(str(raw))
+    if conflict:
+        return conflict
     for side in SIDE_SUFFIXES:
         if Path(str(target) + side).is_symlink():
             return f"저널 보조 파일이 심볼릭 링크입니다: {target}{side}"

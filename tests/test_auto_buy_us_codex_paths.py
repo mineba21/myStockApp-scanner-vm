@@ -1,0 +1,186 @@
+"""Codex 리뷰(1a17bf1) P1 2건·P3 종료 코드: 자동매수가 S01·ETF 저널과 그 백업을 지우거나 덮어쓰지 않는다."""
+from __future__ import annotations
+
+import os
+import sqlite3
+
+import pytest
+
+from scripts import auto_buy_us_journal_migrate as mig
+from trading.auto_buy_us.schema import preflight_problems, upgrade_journal
+from trading.auto_buy_us.settings import Settings
+from trading.auto_buy_us.worker import LockFileRefused, WorkerLock
+
+
+def _s01(path):
+    """주문 기록이 들어 있는 S01 저널 대역."""
+    db = sqlite3.connect(path)
+    db.execute("CREATE TABLE orders(id INTEGER)")
+    db.execute("INSERT INTO orders VALUES(1)")
+    db.commit()
+    db.close()
+    os.chmod(path, 0o600)
+    return path.read_bytes()
+
+
+def _new_journal(folder, name="buy.sqlite3"):
+    folder.mkdir(exist_ok=True)
+    upgrade_journal(str(folder / name), allow_create=True)
+    return folder / name
+
+
+def _env(monkeypatch, journal, s01=None, allocation=None):
+    monkeypatch.setenv("AUTO_BUY_US_RT_MODE", "SHADOW")
+    monkeypatch.setenv("AUTO_BUY_US_RT_JOURNAL_PATH", str(journal))
+    if s01 is not None:
+        monkeypatch.setenv("SCANNER_ORDER_JOURNAL_PATH", str(s01))
+    if allocation is not None:
+        monkeypatch.setenv("ALLOCATION_JOURNAL_PATH", str(allocation))
+
+
+# ── 경로 충돌: SHADOW 와 Migration 이 같은 기준으로 거부한다 ───────────────
+@pytest.mark.parametrize("own,other", [("j", "j.lock"), ("j", "j-wal"), ("j", "j-shm"), ("j", "j-journal"),
+                                       ("j-wal", "j"), ("j-shm", "j"), ("j-journal", "j")])
+@pytest.mark.parametrize("which", ["s01", "allocation"])
+def test_side_file_collision_blocks_shadow_and_migration(tmp_path, monkeypatch, own, other, which):
+    before = _s01(tmp_path / other)
+    _env(monkeypatch, tmp_path / own, **{which: tmp_path / other})
+    s = Settings.from_env()
+    assert s.mode == "OFF" and "겹" in s.mode_block
+    assert preflight_problems(str(tmp_path / own))
+    with pytest.raises(ValueError):
+        upgrade_journal(str(tmp_path / own), allow_create=True)
+    assert (tmp_path / other).read_bytes() == before
+
+
+@pytest.mark.parametrize("link", ["symlink", "hardlink", "dir_symlink"])
+def test_lock_linked_to_s01_journal_is_detected(tmp_path, monkeypatch, link):
+    real = tmp_path / "real"
+    real.mkdir()
+    s01 = real / "orders.lock"
+    before = _s01(s01)
+    folder = tmp_path / "buy"
+    if link == "dir_symlink":
+        folder.symlink_to(real)
+    else:
+        folder.mkdir()
+        (os.symlink if link == "symlink" else os.link)(s01, folder / "orders.lock")
+    _env(monkeypatch, folder / "orders", s01=s01)
+    assert Settings.from_env().mode == "OFF" and preflight_problems(str(folder / "orders"))
+    assert s01.read_bytes() == before
+
+
+def test_distinct_paths_stay_shadow(tmp_path, monkeypatch):
+    _s01(tmp_path / "scanner_orders.sqlite3")
+    _env(monkeypatch, tmp_path / "auto_buy_us_shadow.sqlite3", s01=tmp_path / "scanner_orders.sqlite3",
+         allocation=tmp_path / "allocation.sqlite3")
+    assert Settings.from_env().mode == "SHADOW"
+
+
+@pytest.mark.parametrize("content", [None, b"PID 1\n", b"12 34.5\nmore", b"x"])
+def test_worker_lock_never_truncates_a_file_it_did_not_write(tmp_path, content):
+    """환경변수로 알 수 없는 파일이라도 잠금 파일 형식이 아니면 내용을 지우지 않는다."""
+    lock = tmp_path / "orders.lock"
+    before = _s01(lock) if content is None else content
+    lock.write_bytes(before)
+    lock.chmod(0o600)
+    with pytest.raises(LockFileRefused):
+        WorkerLock(str(tmp_path / "orders")).try_acquire()
+    assert lock.read_bytes() == before
+
+
+def test_worker_lock_reuses_its_own_file(tmp_path):
+    a = WorkerLock(str(tmp_path / "j"))
+    assert a.try_acquire()
+    a.close()
+    b = WorkerLock(str(tmp_path / "j"))
+    assert b.try_acquire()
+    b.close()
+
+
+# ── 백업: 전용 폴더·식별 이름·배타 생성·자동 삭제 없음 ────────────────────
+def _seed_s01_backups(folder, stem="orders", n=30):
+    folder.mkdir()
+    for i in range(n):
+        (folder / f"{stem}-202601{i + 1:02d}T000000.sqlite3").write_text("S01")
+    return {p.name: p.read_text() for p in folder.iterdir()}
+
+
+@pytest.mark.parametrize("extra", [["--check"], []])
+def test_shared_backup_folder_is_refused_and_s01_backups_survive(tmp_path, capsys, extra):
+    j = _new_journal(tmp_path / "buy", "orders.sqlite3")
+    before, own = _seed_s01_backups(tmp_path / "bk"), j.read_bytes()
+    assert mig.main(["--journal", str(j), "--backup-dir", str(tmp_path / "bk"), *extra]) == 2
+    assert "전용" in capsys.readouterr().err
+    assert {p.name: p.read_text() for p in (tmp_path / "bk").iterdir()} == before and j.read_bytes() == own
+
+
+def test_dedicated_subfolder_backups_are_identifiable_and_never_pruned(tmp_path):
+    j = _new_journal(tmp_path / "buy", "orders.sqlite3")
+    before = _seed_s01_backups(tmp_path / "bk")
+    dest = tmp_path / "bk" / "auto_buy_us"
+    for _ in range(33):
+        mig.backup(str(j), str(dest))
+    own = list(dest.iterdir())
+    assert len(own) == 33 and all(p.name.startswith("auto_buy_us-orders-") for p in own)
+    assert all(p.stat().st_mode & 0o777 == 0o600 for p in own)
+    assert {p.name: p.read_text() for p in (tmp_path / "bk").glob("*.sqlite3")} == before
+    assert sqlite3.connect(own[0]).execute("SELECT version_num FROM abu_alembic_version").fetchone() == ("abu0002",)
+
+
+def test_backup_never_overwrites_an_existing_file(tmp_path, monkeypatch):
+    from scripts import auto_buy_us_journal_backup as bk
+    j = _new_journal(tmp_path / "buy")
+    monkeypatch.setattr(bk, "_stamp", lambda: "20261224T000000-000000001")
+    first = bk.backup(str(j), str(tmp_path / "bk"))
+    data = first.read_bytes()
+    with pytest.raises(OSError):
+        bk.backup(str(j), str(tmp_path / "bk"))
+    assert first.read_bytes() == data and [first] == list((tmp_path / "bk").iterdir())
+
+
+@pytest.mark.parametrize("case", ["symlink", "s01_folder", "lock_path", "file"])
+def test_unsafe_backup_folder_is_refused(tmp_path, monkeypatch, capsys, case):
+    j = _new_journal(tmp_path / "buy")
+    s01 = tmp_path / "stop" / "orders.sqlite3"
+    s01.parent.mkdir()
+    before = _s01(s01)
+    monkeypatch.setenv("SCANNER_ORDER_JOURNAL_PATH", str(s01))
+    dest = {"s01_folder": s01.parent, "lock_path": tmp_path / "buy" / "buy.sqlite3.lock"}.get(case, tmp_path / "bk")
+    if case == "symlink":
+        dest.symlink_to(s01.parent)
+    if case == "file":
+        dest.write_text("x")
+    for extra in (["--check"], []):
+        assert mig.main(["--journal", str(j), "--backup-dir", str(dest), *extra]) == 2
+    assert s01.read_bytes() == before and [p.name for p in s01.parent.iterdir()] == ["orders.sqlite3"]
+    assert case != "lock_path" or not dest.exists()
+
+
+# ── 종료 코드: 커밋 전 실패는 모두 2, 원본과 기존 백업 그대로 ───────────────
+@pytest.mark.parametrize("target,exc", [
+    ("backup", sqlite3.OperationalError("database or disk is full")), ("backup", OSError(28, "No space left")),
+    ("backup", SystemExit("백업 무결성 검사 실패")), ("snapshot", sqlite3.DatabaseError("malformed")),
+    ("preservation_digest", sqlite3.OperationalError("no such column: qty"))])
+def test_failure_before_commit_is_exit_2_and_keeps_everything(tmp_path, monkeypatch, capsys, target, exc):
+    j = _new_journal(tmp_path / "buy")
+    assert mig.main(["--journal", str(j), "--backup-dir", str(tmp_path / "bk")]) == 0
+    own = j.read_bytes()
+    before = {p.name: p.read_bytes() for p in (tmp_path / "bk").iterdir()}
+    capsys.readouterr()
+
+    def boom(*a, **k):
+        raise exc
+    monkeypatch.setattr(mig, target, boom)
+    assert mig.main(["--journal", str(j), "--backup-dir", str(tmp_path / "bk")]) == 2
+    assert "[중단]" in capsys.readouterr().err
+    assert j.read_bytes() == own and {p.name: p.read_bytes() for p in (tmp_path / "bk").iterdir()} == before
+
+
+def test_failed_copy_leaves_no_partial_backup(tmp_path, monkeypatch):
+    from scripts import auto_buy_us_journal_backup as bk
+    j = _new_journal(tmp_path / "buy")
+    monkeypatch.setattr(bk, "_copy", lambda *a: (_ for _ in ()).throw(sqlite3.OperationalError("disk full")))
+    with pytest.raises(sqlite3.OperationalError):
+        bk.backup(str(j), str(tmp_path / "bk"))
+    assert list((tmp_path / "bk").iterdir()) == []

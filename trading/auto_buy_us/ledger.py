@@ -141,7 +141,28 @@ def init_sleeves(db, snapshot: AccountSnapshot, now: float) -> Decimal:
     return initial
 
 
+RT_UNCONFIRMED = "unconfirmed_price"     # {로트 id: {"day", "at"}}: 마지막 유효가 뒤에 확인하지 못한 시세가 있는 로트
+
+
+def mark_unconfirmed(db, position_ids, day: str, at: float) -> None:
+    """이 로트들의 마지막 유효가는 day 의 평가 근거가 될 수 없다. 다음 정상 가격(set_last_price)이 해소한다.
+
+    시세를 저장하는 트랜잭션 안에서 부르므로 시세만 남고 이 표시가 빠지는 일은 없다.
+    """
+    marks = Store.get_runtime(db, RT_UNCONFIRMED) or {}
+    marks.update({str(i): {"day": day, "at": at} for i in position_ids})
+    Store.set_runtime(db, RT_UNCONFIRMED, marks)
+
+
+def is_unconfirmed(db, position_id: int, day: str) -> bool:
+    mark = (Store.get_runtime(db, RT_UNCONFIRMED) or {}).get(str(position_id))
+    return mark is not None and mark["day"] == day
+
+
 def set_last_price(db, position_id: int, price: Decimal, at: float) -> None:
+    marks = Store.get_runtime(db, RT_UNCONFIRMED) or {}
+    if marks.pop(str(position_id), None) is not None:
+        Store.set_runtime(db, RT_UNCONFIRMED, marks)
     db.execute("UPDATE abu_positions SET last_valid_price=?, last_valid_at=? WHERE id=? AND state!='CLOSED'",
                (str(price), at, position_id))
 

@@ -8,6 +8,8 @@ from datetime import date, time
 from decimal import Decimal
 from pathlib import Path
 
+from trading.auto_buy_us.paths import journal_conflict
+
 STRATEGY_VERSION = "RT1"
 FILL_MODEL = "CUR_V1"
 OPEN_CHECK_BASIS = "FIRST_QUOTE"
@@ -75,12 +77,15 @@ def _verified(name: str) -> frozenset:
     return frozenset(out)
 
 
-def _same_path(a: str, b: str) -> bool | None:
-    """같은 파일인가. 경로를 해석할 수 없으면 None (예외를 내면 스케줄러 시작을 막는다)."""
+def _path_block(journal: str, s01: str) -> str | None:
+    """저널 경로 때문에 OFF 로 두는 사유. 예외를 내지 않는다 (내면 스케줄러 시작을 막는다)."""
     try:
-        return Path(a).expanduser().resolve() == Path(b).expanduser().resolve()
+        if s01 and Path(journal).expanduser().resolve() == Path(s01).expanduser().resolve():
+            return "RT 저널 경로가 S01 주문 저널(SCANNER_ORDER_JOURNAL_PATH)과 같아 OFF 로 처리합니다."
+        conflict = journal_conflict(journal)
     except (OSError, RuntimeError, ValueError):
-        return None
+        return "저널 경로를 해석할 수 없어 OFF 로 처리합니다 (AUTO_BUY_US_RT_JOURNAL_PATH 확인)."
+    return f"{conflict}. OFF 로 처리합니다." if conflict else None
 
 
 @dataclass(frozen=True)
@@ -126,9 +131,8 @@ class Settings:
             mode = "OFF"
             block = (f"AUTO_BUY_US_RT_MODE={raw} 는 허용되지 않습니다 (LIVE 포함). OFF 로 처리합니다."
                      if raw == "LIVE" else f"알 수 없는 AUTO_BUY_US_RT_MODE={raw}. OFF 로 처리합니다.")
-        elif journal and s01 and (same := _same_path(journal, s01)) is not False:
-            mode, block = "OFF", ("RT 저널 경로가 S01 주문 저널(SCANNER_ORDER_JOURNAL_PATH)과 같아 OFF 로 처리합니다." if same
-                                  else "저널 경로를 해석할 수 없어 OFF 로 처리합니다 (AUTO_BUY_US_RT_JOURNAL_PATH 확인).")
+        elif journal and (reason := _path_block(journal, s01)):
+            mode, block = "OFF", reason
         elif r1 or r2:
             mode, block = "OFF", r1 or r2
         return cls(mode=mode, mode_block=block, journal_path=journal,
