@@ -133,16 +133,22 @@ class Dispatcher:
         for name, jobs in self._stuck.items():
             for job in [j for j in jobs if not j.thread.is_alive()]:      # 늦게라도 돌아왔다: 성공이면 다시 보내지 않는다
                 jobs.remove(job)
-                self._settle(name, [r for r in job.results[job.taken:] if r[1]], now, out)
+                for key, ok in job.results[job.taken:]:
+                    if ok:                               # 그 알림만 끝낸다. 채널 대기는 더 최근 결과의 것이라 건드리지 않는다
+                        out.append((name, key, True))
+                        self._delivered(name, key)
         return out
+
+    def _delivered(self, name: str, key) -> None:
+        self._tries.pop((name, key), None)
+        self._direct.pop((name, key), None)
 
     def _settle(self, name: str, results: list, now: float, out: list) -> None:
         for key, ok in results:
             out.append((name, key, ok))
             if ok:
                 self._fails[name], self._next[name] = 0, 0.0
-                self._tries.pop((name, key), None)
-                self._direct.pop((name, key), None)
+                self._delivered(name, key)
             else:
                 self._tries[(name, key)] += 1
                 self._next[name] = now + min(self._fails[name] * BACKOFF_STEP_SEC, BACKOFF_MAX_SEC)

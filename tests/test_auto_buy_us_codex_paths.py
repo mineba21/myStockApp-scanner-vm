@@ -336,3 +336,43 @@ def test_lost_table_after_migration_is_still_exit_4(tmp_path, monkeypatch):
         return out
     monkeypatch.setattr(mig, "preservation_digest", digest)
     assert mig.main(["--journal", str(j), "--backup-dir", str(tmp_path / "bk")]) == 4
+
+
+# ── 경로 변형: --check·실제 실행·직접 호출이 같은 판정을 하고 아무 파일도 바꾸지 않는다 ─────
+def _tree(root):
+    return {str(p.relative_to(root)): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+
+
+@pytest.mark.parametrize("owner", ["foreign", "s01"])
+@pytest.mark.parametrize("spelling", ["~/db.sqlite3", "./~/db.sqlite3", ".//~/./db.sqlite3", "{cwd}/db.sqlite3-wal",
+                                      "{cwd}/db.sqlite3-wal/.", "{cwd}/x/../db.sqlite3-shm/", "{cwd}/db.sqlite3.lock/x/..",
+                                      "{cwd}/db.sqlite3 ", " {cwd}/db.sqlite3"])
+def test_respelled_path_is_refused_the_same_way_by_every_entry_point(tmp_path, monkeypatch, capsys, owner, spelling):
+    home, cwd = tmp_path / "home", tmp_path / "app"
+    home.mkdir()
+    for d in ("~", "x"):
+        (cwd / d).mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.chdir(cwd)
+    for real in (cwd / "~" / "db.sqlite3", cwd / "db.sqlite3"):
+        _s01(real)
+    s01 = (cwd / "~" / "db.sqlite3" if "~" in spelling else cwd / "db.sqlite3") if owner == "s01" else tmp_path / "s01.sqlite3"
+    monkeypatch.setenv("SCANNER_ORDER_JOURNAL_PATH", str(s01))
+    path, before = spelling.format(cwd=cwd), _tree(tmp_path)
+    args = ["--journal", path, "--backup-dir", str(tmp_path / "bk"), "--allow-create"]
+    assert mig.main([*args, "--check"]) == 2
+    reason = capsys.readouterr().err
+    assert mig.main(args) == 2 and capsys.readouterr().err == reason
+    with pytest.raises(ValueError) as exc:
+        upgrade_journal(path, allow_create=True)
+    assert str(exc.value) in reason
+    assert _tree(tmp_path) == before
+
+
+@pytest.mark.parametrize("spelling", ["{d}/buy.sqlite3", "{d}/./buy.sqlite3", "{d}/../buy/buy.sqlite3"])
+def test_normal_absolute_paths_still_migrate(tmp_path, spelling):
+    (tmp_path / "buy").mkdir()
+    path = spelling.format(d=tmp_path / "buy")
+    args = ["--journal", path, "--backup-dir", str(tmp_path / "bk"), "--allow-create"]
+    assert mig.main([*args, "--check"]) == 0 and mig.main(args) == 0 and mig.main(args) == 0
+    assert upgrade_journal(path) == "abu0002"

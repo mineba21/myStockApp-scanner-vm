@@ -289,3 +289,36 @@ def test_one_hanging_message_never_uses_up_the_channel(env, monkeypatch):  # noq
     time.sleep(0.05)
     _pump(env, eng)
     assert sent.count("HANG") == 1 and _pending(env) == []
+
+
+@pytest.mark.parametrize("late_ok", [True, False])
+def test_late_result_does_not_reset_a_newer_backoff(monkeypatch, late_ok):
+    """멈췄던 알림이 늦게 끝나도, 그 뒤 다른 알림의 실패로 정해진 채널 대기는 그대로다."""
+    from trading.auto_buy_us import notify
+    monkeypatch.setattr(notify, "NOTIFY_WAIT_SEC", 0.05)
+    monkeypatch.setattr(notify, "STUCK_SEC", 0.1)
+    gate, d, tried = threading.Event(), notify.Dispatcher(), []
+
+    def send(level, text):
+        tried.append(text)
+        if text == "OLD":
+            gate.wait(20)
+            return late_ok
+        return False
+    ch, old = {"slack": send}, notify.Item(1, "URGENT", "OLD")
+    try:
+        d.send(ch, {"slack": [old]}, 0)
+        time.sleep(0.15)
+        assert d.collect(1) == [("slack", 1, False)]
+        for i in range(2, 5):
+            assert d.send(ch, {"slack": [notify.Item(i, "URGENT", "NEW")]}, i) == [("slack", i, False)]
+    finally:
+        gate.set()
+    for _ in range(200):
+        if not any(t.name == "auto-buy-notify-slack" for t in threading.enumerate()):
+            break
+        time.sleep(0.01)
+    assert d.collect(5) == ([("slack", 1, True)] if late_ok else [])       # 늦은 성공은 그 알림의 성공으로만 센다
+    tried.clear()
+    assert d.send(ch, {"slack": [notify.Item(4, "URGENT", "NEW")]}, 100) == [] and tried == []     # 184초까지 쉰다
+    assert d.send(ch, {"slack": [notify.Item(4, "URGENT", "NEW")]}, 184) == [("slack", 4, False)]

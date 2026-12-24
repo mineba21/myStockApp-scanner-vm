@@ -15,7 +15,7 @@ import sqlite3
 from functools import lru_cache
 from pathlib import Path
 
-from trading.auto_buy_us.paths import SIDE_SUFFIXES, journal_conflict
+from trading.auto_buy_us.paths import SIDE_SUFFIXES, journal_conflict, spelling_problem
 
 EXPECTED_SCHEMA_VERSION = "abu0002"
 VERSION_TABLE = "abu_alembic_version"
@@ -164,7 +164,10 @@ def target_problem(path: str) -> str | None:
     거부: 심볼릭 링크 · S01 주문 저널 경로 · 본체·보조·잠금 파일이 다른 주문 저널의 파일과 겹침(paths.journal_conflict) · 하드 링크가 여럿인 파일(공유 DB) · 다른 사용자 소유 · 그룹/기타 권한이
     있는 기존 파일(0600 보다 넓음) · 같은 이름의 -wal/-shm/-journal 이 심볼릭 링크 · abu_ 가 아닌 사용자 객체.
     """
-    raw = Path(path).expanduser()
+    problem = spelling_problem(path)           # 가장 먼저: 아래 검사와 upgrade_journal 이 같은 파일을 보게 한다
+    if problem:
+        return problem
+    raw = Path(path)
     if raw.is_symlink():
         return f"대상 경로가 심볼릭 링크입니다 (실제 파일 경로를 지정할 것): {raw}"
     target = raw.resolve()

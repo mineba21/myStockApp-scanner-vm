@@ -49,6 +49,21 @@ def s01_path_missing() -> str | None:
     return f"{S01_JOURNAL_ENV} 가 없어 S01 저널과 겹치는지 확인할 수 없습니다 (서비스와 같은 .env 를 불러온 뒤 실행할 것)."
 
 
+def spelling_problem(journal: str) -> str | None:
+    """검사한 파일과 여는 파일이 달라질 수 있는 경로 표기면 사유. `./`·끝의 `/.`·`..`·링크를 정리한 이름으로 본다.
+
+    `~` 로 시작하는 경로를 여기서 거부하므로 통과한 경로는 expanduser 를 하든 안 하든 같은 파일이다.
+    """
+    raw, real = Path(journal), Path(journal).resolve()
+    if str(journal) != str(journal).strip():
+        return f"저널 경로의 앞뒤에 공백이 있습니다: {str(journal)!r}"
+    if raw.parts and raw.parts[0].startswith("~"):
+        return f"저널 경로에 ~ 를 쓸 수 없습니다 (절대경로로 지정할 것): {journal}"
+    if any(p.name.endswith((*SIDE_SUFFIXES, LOCK_SUFFIX)) for p in (raw, real)):
+        return f"저널 이름이 다른 저널의 보조·잠금 파일 이름과 같은 꼴입니다: {journal}"
+    return None
+
+
 def journal_conflict(journal: str) -> str | None:
     """자동매수 저널(본체·보조 파일·잠금 파일)이 보호 대상 저널(본체·보조 파일·잠금 파일)과 겹치면 사유.
 
@@ -61,11 +76,7 @@ def journal_conflict(journal: str) -> str | None:
             for f, mine in own.items():
                 if mine & ident:
                     return f"자동매수 파일 {f} 이(가) {label}({env})의 파일 {other} 과(와) 겹칩니다"
-    if str(journal).startswith("~"):
-        return f"저널 경로에 ~ 를 쓸 수 없습니다 (절대경로로 지정할 것): {journal}"
-    if str(journal).endswith((*SIDE_SUFFIXES, LOCK_SUFFIX)):
-        return f"저널 이름이 다른 저널의 보조·잠금 파일 이름과 같은 꼴입니다: {journal}"
-    return None
+    return spelling_problem(journal)
 
 
 def backup_dir_problem(journal: str, directory: str) -> str | None:
