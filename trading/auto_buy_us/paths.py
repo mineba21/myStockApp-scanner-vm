@@ -20,9 +20,12 @@ _OWN_BACKUP_FILE = re.compile(r"auto_buy_us(-.+\.sqlite3(-wal|-shm|-journal)?|_m
 
 
 def _family(path) -> list[str]:
-    """본체·보조 파일·잠금 파일 경로. 본체가 링크면 SQLite 는 해석한 이름 옆에 보조 파일을 만들므로 두 이름을 모두 본다."""
-    raw = Path(path).expanduser()
-    return [base + s for base in dict.fromkeys((str(raw), str(raw.resolve()))) for s in ("", *SIDE_SUFFIXES, LOCK_SUFFIX)]
+    """본체·보조 파일·잠금 파일 경로. 본체가 링크면 SQLite 는 해석한 이름 옆에 보조 파일을 만들므로 두 이름을 모두 본다.
+
+    `~` 는 여는 쪽에 따라 홈 폴더일 수도, 글자 그대로의 폴더일 수도 있어 두 해석을 모두 본다.
+    """
+    bases = dict.fromkeys(str(b) for p in (Path(path), Path(path).expanduser()) for b in (p, p.resolve()))
+    return [base + s for base in bases for s in ("", *SIDE_SUFFIXES, LOCK_SUFFIX)]
 
 
 def _identity(path: str) -> set:
@@ -39,6 +42,13 @@ def _protected() -> list[tuple[str, str, str]]:
     return [(env, label, value) for env, label in PROTECTED_ENVS.items() if (value := os.getenv(env, "").strip())]
 
 
+def s01_path_missing() -> str | None:
+    """S01 저널 경로를 모르면 겹침을 확인할 수 없다: 배포 명령(Migration·백업)은 진행하지 않는다."""
+    if os.getenv(S01_JOURNAL_ENV, "").strip():
+        return None
+    return f"{S01_JOURNAL_ENV} 가 없어 S01 저널과 겹치는지 확인할 수 없습니다 (서비스와 같은 .env 를 불러온 뒤 실행할 것)."
+
+
 def journal_conflict(journal: str) -> str | None:
     """자동매수 저널(본체·보조 파일·잠금 파일)이 보호 대상 저널(본체·보조 파일·잠금 파일)과 겹치면 사유.
 
@@ -51,6 +61,10 @@ def journal_conflict(journal: str) -> str | None:
             for f, mine in own.items():
                 if mine & ident:
                     return f"자동매수 파일 {f} 이(가) {label}({env})의 파일 {other} 과(와) 겹칩니다"
+    if str(journal).startswith("~"):
+        return f"저널 경로에 ~ 를 쓸 수 없습니다 (절대경로로 지정할 것): {journal}"
+    if str(journal).endswith((*SIDE_SUFFIXES, LOCK_SUFFIX)):
+        return f"저널 이름이 다른 저널의 보조·잠금 파일 이름과 같은 꼴입니다: {journal}"
     return None
 
 

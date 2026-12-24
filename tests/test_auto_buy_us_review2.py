@@ -361,6 +361,14 @@ import sqlite3  # noqa: E402
 import stat  # noqa: E402
 
 
+@pytest.fixture(autouse=True)
+def _s01_path_known(tmp_path):
+    """배포 명령은 S01 저널 경로를 알아야 실행된다 (서비스 .env 와 같은 조건)."""
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv("SCANNER_ORDER_JOURNAL_PATH", str(tmp_path / "s01-stop" / "scanner_orders.sqlite3"))
+        yield
+
+
 def _fk_violating_journal(tmp_path):
     from trading.auto_buy_us.schema import upgrade_journal
     p = str(tmp_path / "fk.sqlite")

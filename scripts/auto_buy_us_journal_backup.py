@@ -16,7 +16,7 @@ import sys
 import time
 from pathlib import Path
 
-from trading.auto_buy_us.paths import BACKUP_PREFIX, SIDE_SUFFIXES, backup_dir_problem
+from trading.auto_buy_us.paths import BACKUP_PREFIX, SIDE_SUFFIXES, backup_dir_problem, s01_path_missing
 from trading.auto_buy_us.schema import schema_status, target_problem
 
 
@@ -76,6 +76,8 @@ def main(argv=None):
         print("[중단] AUTO_BUY_US_RT_JOURNAL_PATH 또는 --src 가 필요합니다.", file=sys.stderr)
         return 2
     try:
+        if missing := s01_path_missing():
+            raise BackupRefused(missing)
         st = schema_status(args.src)
         if st["schema_version"] is None:
             raise BackupRefused(f"자동매수 저널이 아닙니다: {st['schema_error']}")

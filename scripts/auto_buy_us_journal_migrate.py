@@ -25,7 +25,7 @@ from pathlib import Path
 
 from scripts.auto_buy_us_journal_backup import backup
 from trading.auto_buy_us.journal_migrations.ddl_v2 import REBUILT, REMOVED_RUNTIME_KEYS
-from trading.auto_buy_us.paths import backup_dir_problem
+from trading.auto_buy_us.paths import backup_dir_problem, s01_path_missing
 from trading.auto_buy_us.schema import (EXPECTED_SCHEMA_VERSION, PostCommitVerifyFailed, VERSION_TABLE, expected_objects,
                                         preservation_digest, preflight_problems, schema_status, structure_diff,
                                         upgrade_journal)
@@ -174,7 +174,8 @@ def _verify(journal, pre, rep) -> list:
     if pre:
         db = _ro(journal)
         try:
-            if preservation_digest(db) != pre["digest"]:
+            after = preservation_digest(db)          # 이관 전에 있던 표만 비교한다 (빈 파일이면 새 표는 비교 대상이 아니다)
+            if {t: after.get(t) for t in pre["digest"]} != pre["digest"]:
                 problems.append("원장 보존 해시(abu_orders·abu_fills·abu_positions·abu_sleeves·abu_daily_perf·"
                                 "abu_order_events)가 이관 전후 다릅니다")
             if "abu_runtime" in pre["tables"] and runtime_digest(db) != pre.get("runtime"):
@@ -234,6 +235,8 @@ def main(argv=None):
     p.add_argument("--check", action="store_true", help="사전 점검만 (백업·변경 없음)")
     args = p.parse_args(argv)
     try:
+        if missing := s01_path_missing():
+            raise Abort(2, missing)
         rep = run(args.journal, args.backup_dir, allow_create=args.allow_create, check=args.check)
     except Abort as exc:
         print(f"[중단] {exc}", file=sys.stderr)

@@ -12,6 +12,14 @@ from trading.auto_buy_us.settings import Settings
 from trading.auto_buy_us.worker import LockFileRefused, WorkerLock
 
 
+@pytest.fixture(autouse=True)
+def _s01_path_known(tmp_path):
+    """배포 명령은 S01 저널 경로를 알아야 실행된다 (서비스 .env 와 같은 조건)."""
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv("SCANNER_ORDER_JOURNAL_PATH", str(tmp_path / "s01-stop" / "scanner_orders.sqlite3"))
+        yield
+
+
 def _s01(path):
     """주문 기록이 들어 있는 S01 저널 대역."""
     db = sqlite3.connect(path)
@@ -257,3 +265,74 @@ def test_refused_lock_file_keeps_its_permissions(tmp_path):
     with pytest.raises(LockFileRefused):
         WorkerLock(str(tmp_path / "j")).try_acquire()
     assert lock.stat().st_mode & 0o777 == 0o644
+
+
+@pytest.mark.parametrize("tilde", ["own", "s01"])
+def test_literal_tilde_folder_cannot_hide_the_s01_journal(tmp_path, monkeypatch, tilde):
+    """`~` 는 셸 밖에서 글자 그대로의 폴더로 열릴 수 있다: 검사한 파일과 여는 파일이 달라지지 않게 한다."""
+    home, cwd = tmp_path / "home", tmp_path / "app"
+    home.mkdir()
+    (cwd / "~").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.chdir(cwd)
+    s01 = cwd / "~" / "orders.sqlite3"
+    before = _s01(s01)
+    own, other = ("~/orders.sqlite3", s01) if tilde == "own" else (s01, "~/orders.sqlite3")
+    _env(monkeypatch, own, s01=other)
+    assert Settings.from_env().mode == "OFF" and preflight_problems(str(own))
+    with pytest.raises(ValueError):
+        upgrade_journal(str(own), allow_create=True)
+    from trading.auto_buy_us import monitor
+    assert monitor.snapshot()["schema_version"] is None and s01.read_bytes() == before
+
+
+# ── 최종 리뷰: 보호 대상을 모르면 진행하지 않는다·빈 파일 ──────────────────
+@pytest.mark.parametrize("extra", [["--check"], [], ["--allow-create"]])
+def test_commands_refuse_when_the_s01_journal_is_unknown(tmp_path, monkeypatch, capsys, extra):
+    """서비스 환경변수 없이 실행하면 비교할 S01 경로가 없다: 통과가 아니라 거부다."""
+    from scripts import auto_buy_us_journal_backup as bk
+    j = _new_journal(tmp_path / "buy")
+    monkeypatch.delenv("SCANNER_ORDER_JOURNAL_PATH", raising=False)
+    assert mig.main(["--journal", str(j), "--backup-dir", str(tmp_path / "bk"), *extra]) == 2
+    assert "SCANNER_ORDER_JOURNAL_PATH" in capsys.readouterr().err
+    assert bk.main(["--src", str(j), "--dest", str(tmp_path / "bk")]) == 2
+    assert not (tmp_path / "bk").exists()
+
+
+@pytest.mark.parametrize("suffix", ["-wal", "-shm", "-journal", ".lock"])
+def test_journal_named_like_a_side_file_is_refused(tmp_path, monkeypatch, suffix):
+    monkeypatch.delenv("SCANNER_ORDER_JOURNAL_PATH", raising=False)
+    with pytest.raises(ValueError):
+        upgrade_journal(str(tmp_path / f"orders.sqlite3{suffix}"), allow_create=True)
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("kind", ["zero_bytes", "no_objects"])
+def test_existing_empty_journal_migrates_with_exit_0(tmp_path, monkeypatch, kind):
+    monkeypatch.setenv("SCANNER_ORDER_JOURNAL_PATH", str(tmp_path / "stop" / "orders.sqlite3"))
+    j = tmp_path / "buy" / "buy.sqlite3"
+    j.parent.mkdir()
+    j.touch(mode=0o600)
+    if kind == "no_objects":
+        db = sqlite3.connect(j)
+        db.execute("PRAGMA user_version=1")
+        db.commit()
+        db.close()
+    args = ["--journal", str(j), "--backup-dir", str(tmp_path / "bk")]
+    assert mig.main([*args, "--check"]) == 0 and mig.main(args) == 0
+
+
+def test_lost_table_after_migration_is_still_exit_4(tmp_path, monkeypatch):
+    """빈 파일 허용이 보존 검사를 약하게 하지 않는다: 있던 표가 사라지거나 달라지면 그대로 4 다."""
+    monkeypatch.setenv("SCANNER_ORDER_JOURNAL_PATH", str(tmp_path / "stop" / "orders.sqlite3"))
+    j = _new_journal(tmp_path / "buy")
+    real, n = mig.preservation_digest, {"n": 0}
+
+    def digest(*a, **k):
+        n["n"] += 1
+        out = real(*a, **k)
+        if n["n"] > 1:
+            out.pop(sorted(out)[0])
+        return out
+    monkeypatch.setattr(mig, "preservation_digest", digest)
+    assert mig.main(["--journal", str(j), "--backup-dir", str(tmp_path / "bk")]) == 4

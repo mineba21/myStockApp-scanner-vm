@@ -171,7 +171,7 @@ def target_problem(path: str) -> str | None:
     s01 = os.getenv("SCANNER_ORDER_JOURNAL_PATH", "").strip()
     if s01 and Path(s01).expanduser().resolve() == target:
         return f"대상 경로가 S01 주문 저널(SCANNER_ORDER_JOURNAL_PATH)과 같습니다: {target}"
-    conflict = journal_conflict(str(raw))
+    conflict = journal_conflict(str(path))
     if conflict:
         return conflict
     for side in SIDE_SUFFIXES:

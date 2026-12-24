@@ -11,6 +11,14 @@ from trading.auto_buy_us.schema import (PRESERVED_TABLES, expected_objects, pres
                                         structure_diff, upgrade_journal, v2_incompatibilities)
 
 
+@pytest.fixture(autouse=True)
+def _s01_path_known(tmp_path):
+    """배포 명령은 S01 저널 경로를 알아야 실행된다 (서비스 .env 와 같은 조건)."""
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv("SCANNER_ORDER_JOURNAL_PATH", str(tmp_path / "s01-stop" / "scanner_orders.sqlite3"))
+        yield
+
+
 def conn(p):
     db = sqlite3.connect(p)
     db.execute("PRAGMA foreign_keys=ON")

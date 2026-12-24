@@ -275,3 +275,29 @@ def test_unclosed_phase_marks_lots_only_if_regular_quotes_could_be_lost(env, hhm
     env.clock.t = at(TUE, 16, 1)
     assert env.engine._recover(env.clock.t) is None
     assert {row["unpriced"] for row, _ in _close(env)} == {unpriced}
+
+
+def test_after_close_phase_does_not_replace_the_lost_quote_marker(env, monkeypatch):  # noqa: F811
+    """시세를 남기지 못한 채 장후 조회로 넘어가 죽어도, 정규장 표지나 미확인 표시 중 하나는 남아 있다."""
+    from trading.auto_buy_us import engine as eng_mod
+    _jump_at_close(env)
+    env.market.hook = None
+    broken = {"on": True}
+    _break_quote_tx(env, monkeypatch, broken)
+    fail = {"on": True}
+    real = eng_mod.Engine._mark_unrecorded
+
+    def mark(self, *a):
+        if fail["on"]:
+            raise sqlite3.OperationalError("database is locked")
+        return real(self, *a)
+    monkeypatch.setattr(eng_mod.Engine, "_mark_unrecorded", mark)
+    env.tick(at(TUE, 15, 59))
+    env.clock.t = at(TUE, 16, 1)
+    env.new_engine("A")._mkt()                                 # 장후 스냅샷을 위한 조회 준비, 그 직후 종료
+    eng_mod._UNRECORDED.clear()
+    broken["on"] = fail["on"] = False
+    env.lock.recovered = False
+    env.clock.t = at(TUE, 16, 2)
+    assert env.new_engine("A")._recover(env.clock.t) is None
+    _assert_unvalued(env)

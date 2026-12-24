@@ -5,7 +5,8 @@
 - 한 묶음은 최대 `NOTIFY_BATCH` 건이고 첫 실패에서 멈춘다. 실패한 채널은 0·60·120…최대 600초 쉰다. 아직 시도하지 않은
   URGENT 는 쉬는 중에도 보낸다.
 - 순서: URGENT(시도가 적은 것 먼저, 채널 장애 중이면 최신 것 먼저) → 나머지(오래된 순) → `DEMOTE_AFTER`번 이상 거절된 것.
-- 한 건이 `STUCK_SEC` 넘게 돌아오지 않으면 실패로 보고 새 스레드로 잇는다 (채널당 `MAX_STUCK` 개까지).
+- 한 건이 `STUCK_SEC` 넘게 돌아오지 않으면 실패로 보고 나머지를 새 스레드로 잇는다 (채널당 `MAX_STUCK` 개까지). 멈춘 항목은
+  돌아올 때까지 다시 보내지 않는다. 서로 다른 `MAX_STUCK`+1건이 모두 돌아오지 않으면 채널은 하나가 끝날 때까지 멈춘다.
 - 시도 횟수와 쉬는 시각은 메모리에만 둔다. 어느 채널에 이미 보냈는지는 엔진이 저널(`notify_partial`)에 남긴다.
 """
 from __future__ import annotations
@@ -67,7 +68,7 @@ class _Job:
 class Dispatcher:
     def __init__(self):
         self._jobs: dict[str, _Job] = {}
-        self._stuck: dict[str, list[_Job]] = {}          # 포기한 작업 (늦은 결과는 쓰지 않는다: 최소 한 번 전송)
+        self._stuck: dict[str, list[_Job]] = {}          # 돌아오지 않은 작업. 그 항목은 돌아올 때까지 다시 보내지 않는다
         self._tries: Counter = Counter()                 # (채널, 항목) → 실패 횟수
         self._fails: Counter = Counter()                 # 채널 → 연속 실패
         self._next: dict[str, float] = {}
@@ -83,7 +84,8 @@ class Dispatcher:
             self._direct.pop(next(iter(self._direct)))
 
     def _pick(self, name: str, items: list[Item], now: float) -> list[Item]:
-        items = [i for (ch, _), i in self._direct.items() if ch == name] + items
+        waiting = {j.items[j.taken].key for j in self._stuck.get(name, [])}
+        items = [i for i in [i for (ch, _), i in self._direct.items() if ch == name] + items if i.key not in waiting]
         tries = {i.key: self._tries[(name, i.key)] for i in items}
         if now < self._next.get(name, 0):
             items = [i for i in items if i.level == "URGENT" and not tries[i.key]]
@@ -122,22 +124,29 @@ class Dispatcher:
             if not alive:
                 del self._jobs[name]
             elif time.monotonic() - job.last >= STUCK_SEC:
-                stuck = self._stuck[name] = [j for j in self._stuck.get(name, []) if j.thread.is_alive()]
+                stuck = self._stuck.setdefault(name, [])
                 if len(stuck) < MAX_STUCK:
                     log.warning("[자동매수 SHADOW] %s 알림 전송이 %d초 넘게 끝나지 않아 새로 시도합니다", name, STUCK_SEC)
                     stuck.append(self._jobs.pop(name))
                     results.append((job.items[job.taken].key, False))
-            for key, ok in results:
-                out.append((name, key, ok))
-                if ok:
-                    self._fails[name], self._next[name] = 0, 0.0
-                    self._tries.pop((name, key), None)
-                    self._direct.pop((name, key), None)
-                else:
-                    self._tries[(name, key)] += 1
-                    self._next[name] = now + min(self._fails[name] * BACKOFF_STEP_SEC, BACKOFF_MAX_SEC)
-                    self._fails[name] += 1
+            self._settle(name, results, now, out)
+        for name, jobs in self._stuck.items():
+            for job in [j for j in jobs if not j.thread.is_alive()]:      # 늦게라도 돌아왔다: 성공이면 다시 보내지 않는다
+                jobs.remove(job)
+                self._settle(name, [r for r in job.results[job.taken:] if r[1]], now, out)
         return out
+
+    def _settle(self, name: str, results: list, now: float, out: list) -> None:
+        for key, ok in results:
+            out.append((name, key, ok))
+            if ok:
+                self._fails[name], self._next[name] = 0, 0.0
+                self._tries.pop((name, key), None)
+                self._direct.pop((name, key), None)
+            else:
+                self._tries[(name, key)] += 1
+                self._next[name] = now + min(self._fails[name] * BACKOFF_STEP_SEC, BACKOFF_MAX_SEC)
+                self._fails[name] += 1
 
     def forget(self, keep: set) -> None:
         """더 기다리지 않는 이벤트의 시도 횟수를 지운다 (직접 알림은 대기 목록이 관리한다)."""

@@ -367,6 +367,9 @@ class Engine:
             self._market_failed = True                 # 429·재시작 쿨다운 중: 이번 tick 은 로컬 처리만 한다
             self.actions["api_cooldown_wait"] += 1
             return None
+        if not self._flush_unrecorded():               # 남기지 못한 시세가 있으면 정규장 표지(api_phase)를 덮어쓰지 않는다
+            self._market_failed = True
+            return None
         try:
             with self.store.tx() as db:                # 첫 HTTP 전에 미확정 전송 표지를 남긴다 (실패하면 보내지 않는다)
                 Store.set_runtime(db, RT_PHASE, {"pid": os.getpid(), "lock_acquired_at": self.lock.acquired_at,

@@ -254,3 +254,38 @@ def test_channel_recovers_from_a_sender_that_never_returns(env, monkeypatch):  #
         assert sum(t.name.startswith("auto-buy-notify") for t in threading.enumerate()) <= notify.MAX_STUCK + 1
     finally:
         gate.set()
+
+
+def test_one_hanging_message_never_uses_up_the_channel(env, monkeypatch):  # noqa: F811
+    """계속 멈추는 한 건은 돌아올 때까지 다시 보내지 않는다. 오래 지나도 새 알림은 나가고, 늦은 성공은 한 번으로 센다."""
+    from trading.auto_buy_us import notify
+    monkeypatch.setattr(notify, "NOTIFY_WAIT_SEC", 0.05)
+    monkeypatch.setattr(notify, "STUCK_SEC", 0.1)
+    gate, tried, sent = threading.Event(), [], []
+
+    def send(level, text):
+        tried.append(text.split()[0])
+        if text.startswith("HANG"):
+            gate.wait(20)
+        sent.append(text.split()[0])
+        return True
+    eng = _engine(env, send)
+    try:
+        _event(env, "URGENT", "HANG")
+        for _ in range(30):
+            _pump(env, eng, step=600)
+            time.sleep(0.02)
+        assert tried == ["HANG"]
+        _event(env, "URGENT", "NEW")
+        _event(env, "WARN", "W")
+        _pump(env, eng, 3)
+        assert sent == ["NEW", "W"] and _pending(env) == ["HANG"]
+    finally:
+        gate.set()
+    for _ in range(100):
+        if "HANG" in sent:
+            break
+        time.sleep(0.01)
+    time.sleep(0.05)
+    _pump(env, eng)
+    assert sent.count("HANG") == 1 and _pending(env) == []

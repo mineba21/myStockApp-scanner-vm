@@ -9,6 +9,14 @@ import pytest
 from trading.auto_buy_us.schema import (EXPECTED_SCHEMA_VERSION, OWNED_PREFIX, VERSION_TABLE, schema_status,
                                         structure_diff, upgrade_journal)
 
+
+@pytest.fixture(autouse=True)
+def _s01_path_known(tmp_path):
+    """배포 명령은 S01 저널 경로를 알아야 실행된다 (서비스 .env 와 같은 조건)."""
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv("SCANNER_ORDER_JOURNAL_PATH", str(tmp_path / "s01-stop" / "scanner_orders.sqlite3"))
+        yield
+
 TABLES = {"abu_signal_days", "abu_signals", "abu_decisions", "abu_orders", "abu_order_events", "abu_fills",
           "abu_positions", "abu_sleeves", "abu_quotes", "abu_account_snapshots", "abu_daily_perf",
           "abu_system_events", "abu_api_calls", "abu_runtime"}

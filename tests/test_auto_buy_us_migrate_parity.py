@@ -9,6 +9,14 @@ from tests.test_auto_buy_us_schema_v2 import make_v1_journal, seed_exiting
 from trading.auto_buy_us.schema import preflight_problems, upgrade_journal
 
 
+@pytest.fixture(autouse=True)
+def _s01_path_known(tmp_path):
+    """배포 명령은 S01 저널 경로를 알아야 실행된다 (서비스 .env 와 같은 조건)."""
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv("SCANNER_ORDER_JOURNAL_PATH", str(tmp_path / "s01-stop" / "scanner_orders.sqlite3"))
+        yield
+
+
 def _fk(tmp_path):
     p = str(tmp_path / "fk.sqlite")
     upgrade_journal(p, allow_create=True)
