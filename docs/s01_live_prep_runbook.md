@@ -285,8 +285,8 @@ LIVE 전송에는 `KIWOOM_TRADING_ENABLED=true`와 `ACCOUNT1_ORDER_ENABLED=true`
 | SHADOW 복귀 | 긴급 중지 → `.env` `AUTO_STOP_US_MODE=SHADOW` → 재시작 | LIVE 주문·이벤트는 SHADOW에서도 실계좌 주문내역으로 계속 대조된다 (주문 행 mode 기준). 신규 LIVE 매도 없음 |
 | 완전 중지 | `.env` `AUTO_STOP_US_MODE=OFF` 또는 `ACCOUNT1_ORDER_ENABLED=false` → 재시작 | 대조는 계속. `ACCOUNT1_ORDER_ENABLED=false`는 account1 Scanner 수동 매수도 막는다 |
 | 미체결 LIVE 주문이 남음 | 키움 앱에서 직접 취소 → 다음 대조에서 장중이면 외부 취소로 NEEDS_REVIEW | 앱에 수동 취소 버튼 없음 |
-| 장 마감 후 미체결 소멸 | 자동 재주문 없음 (`POST_CLOSE_EXPIRY` 미검증 → 다음 정규장 NEEDS_REVIEW, `무효주문` 표기면 즉시 NEEDS_REVIEW) | 잔여는 키움 앱에서 직접 판단 |
-| 부분체결 | 체결분 반영, 잔여 재주문 없음 (재주문 OFF → NEEDS_REVIEW) | 잔여는 키움 앱에서 직접 판단 |
+| 장 마감 후 미체결 소멸 | 자동 재주문 없음 (`POST_CLOSE_EXPIRY` 미검증 → 다음 정규장 NEEDS_REVIEW). `무효주문`은 취소 수량이 주문 수량과 같으면 소멸(WARN 알림)로 보고 다음 정규장에, 그 밖에는 즉시 NEEDS_REVIEW | 잔여는 키움 앱에서 직접 판단 |
+| 부분체결 | 체결분 반영, 기존 주문을 `PARTIAL_FILLED`로 계속 추적. 주문이 잔여를 남기고 끝나면 재주문 없이 NEEDS_REVIEW. 2단계 적용 시 5분 뒤 취소, 확정 후 잔여만 재주문 | 잔여는 키움 앱에서 직접 판단 |
 | UNKNOWN / CANCEL_UNKNOWN | 키움 앱 주문내역에서 주문번호 확인 → 화면 `대조`(증거 해제) | 해제 후에도 NEEDS_REVIEW. 자동 재개·재전송 없음 |
 | 같은 종목 외부 매도가 UNKNOWN, 잔량 있는 MODIFIED, 방향 불명이거나, 자기 주문번호 행의 종목·방향이 다름 (#22) | 엔진이 신규 매도·재주문 취소를 보내지 않고 청산 이벤트를 NEEDS_REVIEW로 바꾸며 알림을 보낸다. 키움 앱에서 그 주문의 실제 상태를 확인하고, 살아 있으면 직접 취소한다. 종결이 확인되면 `NEEDS_REVIEW 정리` 절차를 따른다 | 전일의 같은 주문번호는 다른 주문이다. 실제로 종결된 외부 주문(FILLED·CANCELLED·REJECTED·잔량 0 MODIFIED)이면 차단하지 않는다 |
 | 손절가 불일치 `stop_mismatch` (#19) | 청산 이벤트와 포지션의 손절가가 다르다. 매도도, 감시 복귀도 하지 않는다(NEEDS_REVIEW + 알림). Scanner 신호의 손절가를 확인한 뒤 `NEEDS_REVIEW 정리` 절차를 따른다 | 어느 손절가도 직접 고치지 않는다 |
@@ -304,6 +304,29 @@ LIVE 전송에는 `KIWOOM_TRADING_ENABLED=true`와 `ACCOUNT1_ORDER_ENABLED=true`
 4. 검증 플래그 변경과 LIVE 전환은 각각 별도 승인 후에만 진행한다. 양쪽 포지션의 계좌·종목·수량·손절가·미확정 주문과 전환 가능 상태를 먼저 확인한다. 전환 후 각각 ACTIVE인지 확인하고 NEEDS_REVIEW나 일부 전환은 정상 완료로 보고하지 않는다.
 5. 최초 자연 손절이 발생하면 거래일·계좌·종목·매도 방향·주문번호·지정가·요청량·누적 체결·잔여·전후 보유량을 대조한다. 주문 불명·거부·미체결·부분체결 시 추가 전송하지 않는다. 직접 검증 판정과 플래그 변경은 자동으로 하지 않는다.
 6. 두 종목을 외부에서 매매할 때는 먼저 해당 종목 관리를 중지하고 미확정 주문을 확인한다. 원본이 달라졌거나 전환을 되돌려야 할 때는 신규 전송부터 차단한다. 상한 우회, 과거 저널 복원, 직접 SQL, 새 종목에 기존 승인 재사용은 금지한다.
+
+## CINF·EVRG LIVE 2단계 적용 절차 (미체결 취소·잔여 재주문, 별도 승인 전 실행 금지)
+
+조건과 한계는 `docs/auto_stop_sell.md` "2026-12-24 LIVE 2단계"를 먼저 읽는다. 미국 정규장이 아닌 시간에 한다.
+
+1. **사전 확인 (변경 없음)** — 두 LIVE 포지션이 ACTIVE이고 수량·손절가가 5주 $157.61, 48주 $76.47인지, 미확정 주문·열린 이벤트가 0건인지, 긴급 중지 상태를 확인한다. 하나라도 다르면 멈추고 보고한다.
+2. **백업** — 위 A-1 명령으로 저널을 백업하고 무결성 `ok`를 확인한다. `.env`도 복사해 둔다. 스키마 변경은 없다.
+3. **코드 배포** — 설정을 바꾸지 않고 배포·재시작한다. health에서 `replace_alternative=false`, `live_order_block_reason=null`을 확인한다. 이 상태의 동작은 1단계와 같다.
+4. **설정 적용** — 아래 두 값을 한 번에 넣고 한 번만 재시작한다. 다른 값은 바꾸지 않는다.
+   - `AUTO_STOP_US_REPLACE_ALTERNATIVE=CINF_EVRG_REPLACE_20261224`
+   - `AUTO_STOP_US_REPLACE_ENABLED=true`
+5. **적용 확인** — health에서 `replace_alternative=true`, `alternative_replace_block_reason=null`, `live_cancel_block_reason=null`, `live_order_block_reason=null`, `direct_cancel_verified=false`. 두 포지션은 ACTIVE 유지. 하나라도 다르면 6번으로 되돌린다.
+6. **되돌리기** — 두 값을 함께 비우고(`false`) 재시작한다. 최초 매도 1회 상태로 돌아간다. 급하면 먼저 화면에서 전체 긴급 중지를 켠다. 긴급 중지는 이미 접수된 주문을 취소하지 않는다. 취소 대기 중에 끄면 대조는 계속되고 재주문은 나가지 않는다.
+7. **최초 취소 발생 시** — 원주문의 `ord_stat_nm`·`ord_qty`·`cntr_qty`·`cncl_qty`·`ord_remnq`, 취소 주문번호 유무, 전후 보유·매도가능수량, 재주문 수량을 키움 앱과 대조해 기록한다. 주문번호는 끝 3자리만 적는다. 기록만으로 `UST20003_PARTIAL_CANCEL`을 추가하지 않는다.
+
+| 알림·상태 | 뜻 | 할 일 |
+|---|---|---|
+| `cancel_stuck` (URGENT) | 취소가 5분 넘게 확정되지 않음 | 앱에서 원주문 확인. 확정 전에는 재주문이 나가지 않지만, `CANCEL_PENDING`은 나중에 확정되면 자동 재주문할 수 있다. 직접 매도하려면 먼저 전체 긴급 중지를 켜고, 원주문 종료와 `해제` 성공을 확인한다 |
+| 재주문 대기 `holding_mismatch`·`sellable_wait` (URGENT) | 취소는 확정됐지만 매도가능수량이 모자라거나 보유가 예상보다 많음. **걸려 있는 매도 주문이 없다** | 수량이 맞으면 자동으로 이어진다. 급하면 화면에서 `해제`가 성공한 것을 확인한 뒤 앱에서 직접 매도. 해제가 거부되면 재주문이 이미 나간 것이므로 앱에서 매도하지 않는다 |
+| `보유 N주 < 관리 잔여` NEEDS_REVIEW | 체결로 설명되지 않는 보유 감소 | 자동 재개 없음. 앱 주문내역·잔고 확인 후 직접 처리 |
+| `replace_cutoff` (URGENT) | 취소는 확정됐지만 마감 5분 전을 지나 재주문하지 않음. **걸려 있는 매도 주문이 없다** | 필요하면 앱에서 직접 매도. 다음 거래일에도 자동 재전송 없음(NEEDS_REVIEW) |
+| `CANCEL_UNKNOWN` (URGENT) | 취소 응답을 받지 못함. 원주문이 살아 있을 수 있다 | 앱에서 확인 후 직접 처리. 나중에 취소가 확인되면 NEEDS_REVIEW로 바뀌며 자동 재주문은 없다. 원주문이 미체결이거나 취소 수량이 맞지 않으면 화면의 `대조`도 거부된다. 이때는 보고하고 저널을 고치지 않는다 |
+| 재주문 한도 도달 NEEDS_REVIEW | 세션 3회 소진 | 마지막 주문은 남아 있다. 앱에서 판단 |
 
 ## F. UST20001 1주 실매도 검증 (별도 승인 후, 미국 정규장 중)
 

@@ -489,10 +489,10 @@ class Engine:
     def _review_event(self, ev, reason, *, position=True):
         if position:
             self._watch_end(self.store.position(ev["position_id"]))
-        self.store.review(self.now(), event_id=ev["id"], position_id=ev["position_id"] if position else None,
-                          reason=reason)
         pos = self.store.position(ev["position_id"])
-        self._alert(*self._review_alert(ev, pos, reason))
+        # 상태와 알림을 한 트랜잭션으로 저장한다: 사이에 중단되면 알림 없이 멈춘 이벤트가 남는다.
+        self.store.review(self.now(), event_id=ev["id"], position_id=ev["position_id"] if position else None,
+                          reason=reason, alert=self._review_alert(ev, pos, reason))
 
     def _final_review(self, o, ev, *, frm, to, reason, evidence, position=True, **fields) -> bool:
         """사람 확인이 필요한 최종 상태(외부 취소·증권사 거부·전송 거부·확정 미전송): 주문 상태(+종료 증거)·이벤트
@@ -507,12 +507,10 @@ class Engine:
 
     def _review_position(self, pos, reason):
         self._watch_end(self.store.position(pos["id"]))
-        self.store.review(self.now(), position_id=pos["id"], reason=reason)
         ev = self.store.open_event_for(pos["id"])
-        if ev and ev["state"] in ("OPEN", "CARRY_OVER"):
-            self.store.review(self.now(), event_id=ev["id"], reason=reason)
-        self._alert(f"position:{pos['id']}:review:{reason[:40]}", "URGENT",
-                    f"[자동손절 확인 필요] {pos['ticker']} ({pos['mode']}) — {reason}")
+        self.store.review(self.now(), position_id=pos["id"], event_id=ev["id"] if ev else None, reason=reason,
+                          alert=(f"position:{pos['id']}:review:{reason[:40]}", "URGENT",
+                                 f"[자동손절 확인 필요] {pos['ticker']} ({pos['mode']}) — {reason}"))
 
     # ── tick ────────────────────────────────────────────────────
     def tick(self) -> dict:
@@ -538,6 +536,7 @@ class Engine:
             self._recover_stale()
             self._migrate_quote_health()
             self._reconcile_all()
+            self._alert_stuck_cancels()
             self._prune_auth_targets()
             self._guard_manual_resolved()
             self._reconcile_wait_records()
@@ -798,7 +797,14 @@ class Engine:
             self._alert(f"order:{o['id']}:fill:{row['filled_quantity']}", "INFO",
                         f"[자동손절] {o['ticker']} {'전량' if done else '부분'} 체결 {row['filled_quantity']}/"
                         f"{o['requested_qty']}주 @ 지정가 {o['limit_price']} ({o['mode']})")
+        order_pos = self.store.position(ev["position_id"])
+        row = alternative.own_cancel_row(o, order_pos, row)
         state = row["state"]
+        if alternative.cancel_unproven(o, order_pos, row):
+            # 체결+취소 ≠ 주문: 체결 반영이 늦은 행일 수 있다. 종결하면 늦은 체결을 놓치므로 계속 대조한다.
+            self.store.set_order_fields(o["id"], now, broker_state="CANCEL_UNPROVEN")
+            self._stat("cancel_unproven", o["ticker"])
+            return row
         if state == "FILLED":
             self.store.transition(o["id"], now, frm=UNRESOLVED, to="FILLED", broker_state=state,
                                   evidence=[final_evidence(state, now, "status", row.get("filled_quantity"))])
@@ -809,6 +815,13 @@ class Engine:
             was_ours = o["state"] in ("CANCEL_PENDING", "CANCEL_UNKNOWN")
             expired = self._after_order_session(o)
             fin = [final_evidence(state, now, "status", row.get("filled_quantity"))]
+            if was_ours and o["mode"] == "LIVE" and alternative.tagged(order_pos):
+                fin.append(("cancel_proof", alternative.cancel_proof(row)))
+                if o["state"] == "CANCEL_UNKNOWN":
+                    # 취소 응답을 받지 못한 주문은 취소가 확인돼도 자동 재주문하지 않는다.
+                    self._final_review(o, ev, frm=UNRESOLVED, to="CANCELLED", evidence=fin, broker_state=state,
+                                       reason="취소 응답 불명 후 취소 확인 — 자동 재주문하지 않습니다")
+                    return row
             if not was_ours and not expired:
                 # 사람 확인이 필요한 외부 취소: 취소 확정과 NEEDS_REVIEW 를 함께 저장한다.
                 self._final_review(o, ev, frm=UNRESOLVED, to="CANCELLED", reason="자동 손절 주문이 외부에서 취소되었습니다",
@@ -840,6 +853,19 @@ class Engine:
             self.store.set_order_fields(o["id"], now, broker_state=state)
             self._review_event(ev, f"증권사 주문 상태 해석 불가({state})")
         return row
+
+    def _alert_stuck_cancels(self):
+        """취소 요청 뒤 300초가 지나도 확정되지 않은 승인 포지션 주문. 긴급 중지·전체 보류·장 종료와 무관하게 확인한다."""
+        for o in self.store.orders(states=("CANCEL_PENDING", "CANCEL_UNKNOWN"), mode="LIVE"):
+            if (o["cancel_sent_at"] and self.now() - o["cancel_sent_at"] >= 300
+                    and alternative.tagged(self.store.position(self.store.event(o["exit_event_id"])["position_id"]))):
+                later = ("취소가 확인돼도 자동 재주문하지 않습니다" if o["state"] == "CANCEL_UNKNOWN"
+                         else "확정 전에는 재주문하지 않으며, 확정되면 잔여를 자동 재주문할 수 있습니다")
+                self._alert(f"order:{o['id']}:cancel_stuck", "URGENT",
+                            f"[자동손절 확인 필요] {o['ticker']} 주문 {o['order_number']} 취소가 "
+                            f"{int((self.now() - o['cancel_sent_at']) // 60)}분째 확정되지 않았습니다 ({o['state']}, 증권사 "
+                            f"{o['broker_state']}, 체결 {o['filled_qty']}/{o['requested_qty']}주) — {later}. "
+                            "키움 앱에서 주문을 확인하고, 직접 매도하려면 먼저 전체 긴급 중지를 켜세요.")
 
     def _guard_manual_resolved(self) -> int:
         """이전 버전 부분 저장 차단: 수동 UNKNOWN 해제가 주문 상태(최종 또는 접수·부분체결)만 커밋하고 NEEDS_REVIEW 저장
@@ -1666,6 +1692,12 @@ class Engine:
                 self._maybe_replace(mc, ev, pos, unresolved[0])
                 continue
             if pos["remaining_managed_qty"] == 0 or not mc.before_cutoff:
+                last = self.store.orders(event_id=ev["id"])[-1:]
+                if (pos["remaining_managed_qty"] and ev["mode"] == "LIVE" and alternative.tagged(pos) and last
+                        and last[0]["state"] == "CANCELLED" and last[0]["cancel_sent_at"]):
+                    self._alert(f"event:{ev['id']}:replace_cutoff:{ev['session_date']}", "URGENT",
+                                f"[자동손절 확인 필요] {pos['ticker']} 잔여 {pos['remaining_managed_qty']}주 — 마감 임박으로 "
+                                "재주문하지 않습니다. 걸려 있는 매도 주문이 없습니다. 필요하면 키움 앱에서 직접 처리하세요.")
                 continue
             orders = self.store.orders(event_id=ev["id"])
             if orders and orders[-1]["state"] not in ("FILLED", "CANCELLED"):
@@ -1818,6 +1850,11 @@ class Engine:
                 blockers.append({**r, "block": "attribution_conflict", "why": "저널의 여러 주문이 같은 번호입니다"})
                 continue
             if key in ours:
+                if ours[key][1] == "order":
+                    mine = ours[key][0]
+                    r = alternative.own_cancel_row(
+                        mine, self.store.position(self.store.event(mine["exit_event_id"])["position_id"]), r)
+                    kind, why = OC.classify(r)
                 # 자기 주문으로 귀속돼도 상태·수량 검사를 건너뛰지 않는다 (2026-12-08 Codex 재리뷰 d1908a4 P1).
                 mine, role = ours[key]
                 if str(r.get("ticker") or "").upper() != ticker or str(mine["ticker"]).upper() != ticker \
@@ -1938,6 +1975,10 @@ class Engine:
                 self._review_event(ev, f"같은 종목의 외부 미체결·상태 불명·상태 수량 모순 주문 또는 저널과 충돌하는 자기 주문 "
                                        f"{len(external)}건이 있습니다 ({kinds}) — 매도하지 않습니다")
                 return "review", "external_orders"
+        if mode == "LIVE" and ev["next_order_kind"] == "REPLACE" and alternative.tagged(pos):
+            reason = alternative.holding_block(self.store.orders(event_id=ev["id"]), pos, h)
+            if reason:
+                return "blocked", reason             # 재주문 대기(URGENT 알림). 잔고가 맞으면 다시 확인해 보낸다
         qty = min(pos["remaining_managed_qty"], h["sellable"])
         if qty <= 0:
             self._review_event(ev, f"매도가능수량 {h['sellable']}주 — 매도할 수 없습니다")
@@ -2053,7 +2094,9 @@ class Engine:
         self._alert(f"order:{o['id']}:stale", "WARN",
                     f"[자동손절] {o['ticker']} 주문 {o['order_number']} {int((now - o['sent_at']) // 60)}분 미체결 "
                     f"(체결 {o['filled_qty']}/{o['requested_qty']}주)")
-        if o["cancel_rejected"] or not mc.before_cutoff or (ev["mode"] == "LIVE" and alternative.tagged(pos)):
+        if o["cancel_rejected"] or not mc.before_cutoff:
+            return
+        if ev["mode"] == "LIVE" and alternative.order_block(self.settings, pos, "CANCEL_FOR_REPLACE"):
             return
         blocked = self._cancel_guard(ev["mode"])()
         if blocked:
@@ -2178,6 +2221,10 @@ class Engine:
             self._holding_mismatch(pos, o, h)
             return (f"holding_mismatch: 보유 {h['qty']}주 < 관리 잔여 {pos['remaining_managed_qty']}주 "
                     "(체결 증거로 설명되지 않음)"), None
+        if mode == "LIVE" and alternative.tagged(pos):
+            reason = alternative.holding_block(self.store.orders(event_id=ev["id"]), pos, h, open_remaining)
+            if reason:
+                return reason, None
         # 미체결 매도가 예약한 수량 고려: 브로커 매도가능이 미체결분을 이미 뺐는지는 미검증(UST21070_SELLABLE).
         after_cancel = min(int(h["qty"]), int(h["sellable"]) + open_remaining)
         qty = min(int(pos["remaining_managed_qty"]), after_cancel)
@@ -2203,8 +2250,8 @@ class Engine:
             return "price: 지정가 계산 결과 무효", None
         if qty > self.settings.max_order_qty or price * qty > self.settings.max_order_notional_usd:
             return f"order_cap: 주문 상한 초과 ({qty}주 × {price})", None
-        if mode == "LIVE" and qty > self.settings.live_qty_cap():
-            return f"order_cap: LIVE 1주 상한 ({qty}주)", None
+        if mode == "LIVE" and qty > self.settings.live_qty_cap(pos["ticker"]):
+            return f"order_cap: LIVE 수량 상한 {self.settings.live_qty_cap(pos['ticker'])}주 ({qty}주)", None
         ctx = {"snapshot": snapshot, "quote_as_of": q.as_of, "replace_qty": qty, "ref": str(ref), "ref_source": src,
                "limit": str(price), "sellable": int(h["sellable"]), "held": int(h["qty"]),
                "open_remaining": open_remaining}
@@ -2238,7 +2285,9 @@ class Engine:
                   "last_api_error": self.store.runtime_get("last_api_error")}
         self.store.runtime_set(key, detail, now)
         self._stat("replace_waiting", pos["ticker"])
-        self._alert(f"event:{ev['id']}:replace_waiting:{int(now // 3600)}", "URGENT",
+        # 승인 포지션은 취소된 주문마다 새 대기 구간으로 보고 알림을 따로 보낸다.
+        last = self.store.orders(event_id=ev["id"])[-1:] if ev["mode"] == "LIVE" and alternative.tagged(pos) else []
+        self._alert(f"event:{ev['id']}:replace_waiting:{str(last[0]['id']) + ':' if last else ''}{int(now // 3600)}", "URGENT",
                     f"[자동손절 재주문 대기] {pos['ticker']} 취소 확정 후 잔여 {pos['remaining_managed_qty']}주 재주문 "
                     f"보류 — {reason}. 청산 이벤트는 유지되며 조건이 확인되면 최신 시세로 재주문합니다.")
 
