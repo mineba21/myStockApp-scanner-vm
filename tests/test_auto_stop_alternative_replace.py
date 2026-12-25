@@ -228,6 +228,64 @@ def test_manual_resolve_refuses_incomplete_external_cancel(h, label, filled):
     assert h.orders()[0]["state"] == "UNKNOWN"
 
 
+def review_text(h, pid):
+    key = f"event:{h.event(pid)['id']}:review"
+    with h.store.tx() as db:
+        return db.execute("SELECT text FROM auto_stop_alerts WHERE dedup_key=?", (key,)).fetchone()["text"]
+
+
+TRACKING, UNTRACKED = "추적은 계속합니다", "추적 중인 주문은 없습니다"
+
+
+@pytest.mark.parametrize("over,tracked", [
+    (dict(cntr_qty="0", cncl_qty="0"), False),                              # 무효주문 종결
+    (dict(), False),                                                        # 외부 취소, 수량 일치 → 종결
+    (dict(ord_stat_nm="취소완료"), False),
+    (dict(cntr_qty="0", cncl_qty="3"), True),                               # 수량 불일치 → 계속 대조
+])
+def test_review_alert_says_whether_fills_are_still_tracked(h, over, tracked):
+    n, pid = start(h), h.live["CINF"]
+    raw(h, n, **over)
+    h.tick()
+    assert (h.orders()[0]["state"] in ("SUBMITTED", "PARTIAL_FILLED")) == tracked
+    text = review_text(h, pid)
+    assert (TRACKING in text) == tracked and (UNTRACKED in text) != tracked
+
+
+def test_review_alert_when_order_was_never_accepted(h):
+    h.broker.sell_exc = OrderRejected("rejected")
+    pid = h.live["CINF"] = service.promote(h.store, h.broker, h.ids["CINF"], confirmation_ticker="CINF",
+                                           settings=h.st, now=h.clock())["id"]
+    h.broker.prices["CINF"] = Decimal("157.60")
+    h.tick()
+    assert h.orders()[0]["state"] == "REJECTED" and UNTRACKED in review_text(h, pid)
+
+
+def test_review_alert_does_not_promise_tracking_for_numberless_unknown(h):
+    start(h)
+    pid, o = h.live["CINF"], h.orders()[0]
+    h.store.transition(o["id"], h.clock(), frm=("SUBMITTED",), to="UNKNOWN", order_number=None)
+    h.engine._review_event(h.event(pid), "테스트")
+    assert UNTRACKED in review_text(h, pid)
+
+
+def test_late_fill_after_void_close_is_not_booked_and_never_resold(h):
+    """무효주문(체결 0·취소 0) 종결 뒤 늦은 체결: 저널에는 남지 않지만 어떤 tick 에서도 추가 매도가 없다."""
+    n, pid = start(h), h.live["CINF"]
+    raw(h, n, cntr_qty="0", cncl_qty="0")
+    h.tick()
+    raw(h, n)
+    h.broker.holding["CINF"].update(qty=3, sellable=3)
+    for day in (23, 24, 25):
+        h.clock.set(ts(2026, 11, day, 11, 0))
+        h.broker.prices["CINF"] -= Decimal("1")
+        h.tick(3)
+    assert h.pos(pid)["total_filled_qty"] == 0 and h.pos(pid)["state"] == "NEEDS_REVIEW"
+    assert len(h.broker.sells) == 1 and not h.broker.cancels
+    with pytest.raises(service.Refused):
+        service.promote(h.store, h.broker, h.ids["CINF"], confirmation_ticker="CINF", settings=h.st, now=h.clock())
+
+
 def test_numberless_unknown_tells_operator_to_retry_and_then_books_late_fill(h):
     """주문번호 없는 UNKNOWN 은 자동 대조되지 않는다: 거부 안내가 재시도를 요구하고, 재시도하면 늦은 체결이 반영된다."""
     n, pid = start(h), h.live["CINF"]

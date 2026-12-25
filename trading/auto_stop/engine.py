@@ -480,11 +480,14 @@ class Engine:
         from trading.auto_stop.service import record_watch_end
         record_watch_end(self.store, pos["mode"], pos, self.now(), rec)
 
-    @staticmethod
-    def _review_alert(ev, pos, reason):
+    def _review_alert(self, ev, pos, reason, *, closing=None):
+        """closing: 이 알림과 함께 종결하는 주문 id. 번호 있는 미확정 주문이 남아 있을 때만 체결 추적이 계속된다."""
+        tracked = any(o["id"] != closing and o["order_number"]
+                      for o in self.store.orders(event_id=ev["id"], states=UNRESOLVED))
         return (f"event:{ev['id']}:review", "URGENT",
                 f"[자동손절 확인 필요] {pos['ticker']} ({ev['mode']}) — {reason}. 신규 매도를 멈췄습니다. "
-                "기존 주문 체결 추적은 계속합니다.")
+                + ("기존 주문 체결 추적은 계속합니다." if tracked else
+                   "체결을 자동으로 추적 중인 주문은 없습니다. 직접 매도하기 전에 키움 앱의 체결 내역과 잔고를 확인하세요."))
 
     def _review_event(self, ev, reason, *, position=True):
         if position:
@@ -497,13 +500,14 @@ class Engine:
     def _final_review(self, o, ev, *, frm, to, reason, evidence, position=True, **fields) -> bool:
         """사람 확인이 필요한 최종 상태(외부 취소·증권사 거부·전송 거부·확정 미전송): 주문 상태(+종료 증거)·이벤트
         (·포지션) NEEDS_REVIEW·긴급 알림을 한 트랜잭션으로 저장한다. 중단돼도 '최종 상태 + 신규 주문 허용' 부분 저장이
-        생기지 않는다 (전부 롤백되면 다음 대조·재시작 복구가 같은 판정을 다시 한다). 사유·알림 문구는 기존과 같다."""
+        생기지 않는다 (전부 롤백되면 다음 대조·재시작 복구가 같은 판정을 다시 한다)."""
         pos = self.store.position(ev["position_id"])
         if position:
             self._watch_end(pos)
         return self.store.transition_review(
             o["id"], self.now(), frm=frm, to=to, evidence=evidence, reason=reason, event_id=ev["id"],
-            position_id=ev["position_id"] if position else None, alert=self._review_alert(ev, pos, reason), **fields)
+            position_id=ev["position_id"] if position else None,
+            alert=self._review_alert(ev, pos, reason, closing=o["id"]), **fields)
 
     def _review_position(self, pos, reason):
         self._watch_end(self.store.position(pos["id"]))

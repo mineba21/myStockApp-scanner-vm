@@ -72,7 +72,7 @@ UST20001 1주 실매도 검증 실행(절차는 F에 있고 G8·G9·G10 승인 �
 - A-3 결과가 진행 조건과 하나라도 다름 (조회 실패 포함).
 - refresh가 409·503을 돌려줌 (재시도하지 않는다).
 - `alembic current`가 바뀜, pytest 실패, 재시작 후 health가 기대와 다름.
-- `AUTO_STOP_US_MODE`가 SHADOW가 아니거나 `AUTO_STOP_US_REPLACE_ENABLED`가 true.
+- `AUTO_STOP_US_MODE`가 SHADOW가 아니거나 `AUTO_STOP_US_REPLACE_ENABLED`가 true. (A~C·F 기준. "CINF·EVRG LIVE 2단계 적용 절차"는 그 절차에 적힌 기대값을 쓴다.)
 
 아래 `$J`는 `SCANNER_ORDER_JOURNAL_PATH`, `$KEY`는 `SITES_API_KEY`다. 명령은 앱 폴더에서 env를 서브셸로 읽어 실행한다:
 `KEY=$(grep '^SITES_API_KEY=' .env | cut -d= -f2-)` (출력 금지).
@@ -305,22 +305,107 @@ LIVE 전송에는 `KIWOOM_TRADING_ENABLED=true`와 `ACCOUNT1_ORDER_ENABLED=true`
 5. 최초 자연 손절이 발생하면 거래일·계좌·종목·매도 방향·주문번호·지정가·요청량·누적 체결·잔여·전후 보유량을 대조한다. 주문 불명·거부·미체결·부분체결 시 추가 전송하지 않는다. 직접 검증 판정과 플래그 변경은 자동으로 하지 않는다.
 6. 두 종목을 외부에서 매매할 때는 먼저 해당 종목 관리를 중지하고 미확정 주문을 확인한다. 원본이 달라졌거나 전환을 되돌려야 할 때는 신규 전송부터 차단한다. 상한 우회, 과거 저널 복원, 직접 SQL, 새 종목에 기존 승인 재사용은 금지한다.
 
-## CINF·EVRG LIVE 2단계 적용 절차 (미체결 취소·잔여 재주문, 별도 승인 전 실행 금지)
+## CINF·EVRG LIVE 2단계 적용 절차 (미체결 취소·잔여 재주문, 운영 미적용)
 
-조건과 한계는 `docs/auto_stop_sell.md` "2026-12-24 LIVE 2단계"를 먼저 읽는다. 미국 정규장이 아닌 시간에 한다.
+실행은 Codex가 맡고, 사용자가 Codex에 적용을 지시한 뒤 시작한다. **1~2번 사전 점검을 모두 통과하면 3~5번을 중간 승인이나 추가 정규장 관찰 없이 이어서 한다.** 한 항목이라도 다르면 그 자리에서 멈추고 보고한다. 조건과 한계는 `docs/auto_stop_sell.md` "2026-12-24 LIVE 2단계"를 먼저 읽는다. 실계좌 취소 계약의 미확인 항목은 이 적용으로 확인된 것이 아니다.
 
-1. **사전 확인 (변경 없음)** — 두 LIVE 포지션이 ACTIVE이고 수량·손절가가 5주 $157.61, 48주 $76.47인지, 미확정 주문·열린 이벤트가 0건인지, 긴급 중지 상태를 확인한다. 하나라도 다르면 멈추고 보고한다.
-2. **백업** — 위 A-1 명령으로 저널을 백업하고 무결성 `ok`를 확인한다. `.env`도 복사해 둔다. 스키마 변경은 없다.
-3. **코드 배포** — 설정을 바꾸지 않고 배포·재시작한다. health에서 `replace_alternative=false`, `live_order_block_reason=null`을 확인한다. 매도 동작은 1단계와 같다. 설정과 무관하게 함께 바뀌는 것은 세 가지다: 확인 필요 전환과 알림의 동시 저장, 관리 해제와 매도 선점의 직렬화, 앱에서 취소한 주문의 늦은 체결 계속 대조.
-4. **설정 적용** — 아래 두 값을 한 번에 넣고 한 번만 재시작한다. 다른 값은 바꾸지 않는다.
+시간: 미국 정규장이 아니고 다음 개장까지 1시간 이상 남았을 때 시작한다. 개장 30분 전까지 5번을 끝내지 못하면 6번으로 되돌려 1단계로 개장을 맞는다.
+
+1. **사전 점검 (변경 없음)** — 아래를 모두 확인한다.
+   - `git status -sb` 깨끗함, 현재 배포 커밋 SHA 기록(되돌릴 때 쓴다). `git fetch origin` 후 `origin/main`이 사용자가 지정한 배포 SHA와 같음. `git diff --stat HEAD origin/main -- alembic alembic.ini database trading/auto_stop/journal_migrations requirements.txt`가 비어 있음. 진행 중 스캔 없음.
+   - S-1 출력: LIVE 포지션이 CINF 5주 $157.61, EVRG 48주 $76.47 두 건뿐이고 모두 `ACTIVE`, 체결 0, 주문 행 없음.
+   - S-2 출력: `mode=LIVE`, `kill_switch=null`, `sell_alternative=true`, `replace_enabled=false`, `replace_alternative=null`(배포 전 코드에 이 필드가 있으면 `false`), `live_order_block_reason=null`, `unresolved_orders=0`, `needs_review=0`, `events=[]`, `global_hold.reasons=[]`, `market_open=false`, `verified_contracts`는 조회 3개(`USA20101_QUOTE_TIME`·`UST21070_SELLABLE`·`UST21150_STATUS`)를 포함하고 `UST20001_SELL`·`UST20003_PARTIAL_CANCEL`·`POST_CLOSE_EXPIRY`는 없음.
+   - 키움 앱: 두 종목의 보유가 관리 수량 이상이고 미체결 주문 없음.
+2. **백업** — A-1 명령으로 저널을 백업하고 무결성 `ok`를 확인한다. `.env`도 복사해 둔다(권한 600). 스키마 변경은 없다.
+3. **코드 배포** — `.env`는 그대로 두고 `git pull --ff-only origin main`, `.venv/bin/python -m pytest -q` 통과, 서비스 재시작. `git log -1`이 배포 SHA와 같고 `journalctl`에 오류가 없으며, S-1은 1번과 같고, S-2는 `replace_alternative=false`·`direct_cancel_verified=false`가 보이는 것 말고는 1번과 같은지 확인한다. 매도 동작은 1단계와 같다. 설정과 무관하게 함께 바뀌는 것은 네 가지다: 확인 필요 전환과 알림의 동시 저장, 관리 해제와 매도 선점의 직렬화, 앱에서 취소한 주문의 늦은 체결 계속 대조, 확인 필요 알림의 체결 추적 문구. 하나라도 다르면 6번의 코드 되돌리기를 한다.
+4. **설정 적용** — 3번을 통과하면 이어서 아래 두 값을 한 번에 넣고 한 번만 재시작한다. 다른 값은 바꾸지 않는다.
    - `AUTO_STOP_US_REPLACE_ALTERNATIVE=CINF_EVRG_REPLACE_20261224`
    - `AUTO_STOP_US_REPLACE_ENABLED=true`
-5. **적용 확인** — health에서 `replace_alternative=true`, `alternative_replace_block_reason=null`, `live_cancel_block_reason=null`, `live_order_block_reason=null`, `direct_cancel_verified=false`. 두 포지션은 ACTIVE 유지. 하나라도 다르면 6번으로 되돌린다.
-6. **되돌리기** — 두 값을 함께 비우고(`false`) 재시작한다. 최초 매도 1회 상태로 돌아간다. 급하면 먼저 화면에서 전체 긴급 중지를 켠다. 긴급 중지는 이미 접수된 주문을 취소하지 않는다. 취소 대기 중에 끄면 대조는 계속되고 재주문은 나가지 않는다.
-7. **최초 취소 발생 시** — 원주문의 `ord_stat_nm`·`ord_qty`·`cntr_qty`·`cncl_qty`·`ord_remnq`, 취소 주문번호 유무, 전후 보유·매도가능수량, 재주문 수량을 키움 앱과 대조해 기록한다. 주문번호는 끝 3자리만 적는다. 기록만으로 `UST20003_PARTIAL_CANCEL`을 추가하지 않는다.
+5. **적용 확인** — S-2에서 `replace_enabled=true`, `replace_alternative=true`, `alternative_replace_block_reason=null`, `live_cancel_block_reason=null`, `live_order_block_reason=null`, `direct_cancel_verified=false`이고 나머지는 3번과 같음. S-1도 1번과 같음. 하나라도 다르면 6번으로 되돌린다. 모두 맞으면 "적용 완료, 실제 취소·재주문은 아직 발생하지 않음"으로 보고한다. 다음 개장 때 "감시 시작" 알림과 `heartbeat_age_sec < 60`을 확인한다.
+6. **되돌리기** — 급하면 먼저 화면에서 전체 긴급 중지를 켠다. 긴급 중지는 이미 접수된 주문을 취소하지 않는다.
+   - 설정: `AUTO_STOP_US_REPLACE_ALTERNATIVE`는 비우고 `AUTO_STOP_US_REPLACE_ENABLED=false`로 함께 바꿔 재시작한다. 최초 매도 1회 상태로 돌아간다. 취소 대기 중에 끄면 대조는 계속되고 재주문은 나가지 않는다.
+   - 코드: 설정을 먼저 되돌린 뒤 1번에서 기록한 커밋으로 코드만 되돌리고 재시작한다. **미확정 주문이나 열린 이벤트가 있으면 코드를 되돌리지 않고 보고한다**(이전 코드는 늦은 체결을 놓칠 수 있다). 저널은 그대로 둔다.
+7. **최초 취소·재주문 발생 시** — 아래 "최초 실제 취소·재주문 대조"를 따른다.
+
+**S-1 저널 확인** (읽기 전용, 주문번호는 끝 3자리만 나온다)
+
+```bash
+( set -a; . ./.env; set +a; .venv/bin/python - <<'PY'
+import json, os, sqlite3
+from datetime import datetime
+from zoneinfo import ZoneInfo
+at = lambda t: datetime.fromtimestamp(t, ZoneInfo("Asia/Seoul")).strftime("%m-%d %H:%M:%S") if t else None
+db = sqlite3.connect(f"file:{os.environ['SCANNER_ORDER_JOURNAL_PATH']}?mode=ro", uri=True); db.row_factory = sqlite3.Row
+for p in db.execute("SELECT * FROM auto_stop_positions WHERE mode='LIVE' ORDER BY id").fetchall():
+    print("포지션", p["id"], p["ticker"], p["state"], "손절가", p["stop_price"], "관리", p["initial_managed_qty"],
+          "체결", p["total_filled_qty"], "잔여", p["remaining_managed_qty"], "| 증권사 보유", p["broker_qty_last"], "확인", at(p["last_balance_at"]))
+    rows = db.execute("SELECT o.* FROM auto_stop_orders o JOIN auto_stop_exit_events e ON e.id=o.exit_event_id "
+                      "WHERE e.position_id=? ORDER BY o.id", (p["id"],)).fetchall()
+    for o in rows:
+        d = json.loads(o["details"] or "{}")
+        claim, proof, final = [(d.get(k) or [{}])[-1] for k in ("claim", "cancel_proof", "final")]
+        print("  주문", o["attempt_no"], o["kind"], o["state"], "*" + str(o["order_number"] or "")[-3:], "수량", o["requested_qty"],
+              "체결", o["filled_qty"], "지정가", o["limit_price"], "전송 전 보유", claim.get("held"), "| 전송", at(o["sent_at"]),
+              "취소요청", at(o["cancel_sent_at"]), "취소번호", bool(o["cancel_order_number"]), "취소증거", proof or None, "종결", at(final.get("at")))
+    if rows:
+        held = (json.loads(rows[0]["details"] or "{}").get("claim") or [{}])[0].get("held")
+        filled = sum(o["filled_qty"] for o in rows)
+        print("  검산: 최초 보유", held, "- 주문 체결 합", filled, "= 기대 보유", None if held is None else held - filled)
+PY
+)
+```
+
+**S-2 health 확인** (`$KEY`는 위와 같음)
+
+```bash
+curl -s -H "Authorization: Bearer $KEY" 127.0.0.1:8000/api/auto-stop/health | jq '{mode, kill_switch, verified_contracts, sell_alternative, replace_enabled, replace_alternative, alternative_replace_block_reason, live_cancel_block_reason, live_order_block_reason, direct_cancel_verified, unresolved_orders, needs_review, events, global_hold, market_open, heartbeat_age_sec}'
+```
+
+### 최초 실제 취소·재주문 대조
+
+엔진은 재주문 전 취소 증거와 보유를 스스로 대조하지만, **재주문의 체결단가와 체결 후 잔고를 맞춰 주는 자동 보고는 없다.** 첫 사례는 사람이 대조한다. 부분체결되거나 취소된 최초 주문에는 `[S01 최초 매도 대조] REVIEW`(전량 청산 미확정)가 정상 흐름에서도 온다.
+
+1. **장중** — `취소 확정`·`재주문 접수` 알림이 오면 S-1을 실행하고 키움 앱 주문내역·잔고와 비교한다. 장중에는 조회 스크립트로 토큰을 새로 발급하지 않는다.
+2. **장 종료 후** — S-1을 다시 실행하고, `( set -a; . ./.env; set +a; .venv/bin/python -m scripts.auto_stop_readonly_probe orders --date <미국 거래일 YYYYMMDD> --limit 200 )`로 원본 행을 본다. 출력에 주문번호 전체가 있으므로 보고나 Slack에 붙이지 않는다.
+3. 아래를 모두 확인한다.
+
+   | 대조 | 맞아야 하는 값 |
+   |---|---|
+   | 원주문 | 앱·원본 행의 `ord_qty` = `cntr_qty` + `cncl_qty`, `ord_remnq` = 0. S-1의 체결·취소증거와 같음. `ord_stat_nm` 표기 기록 |
+   | 취소 | 취소번호 있음. 취소 요청부터 종결까지 걸린 시간 기록 |
+   | 재주문 | 수량 = 원주문 수량 − 원주문 최종 체결. 원주문 종결 뒤에 전송. 같은 시각에 살아 있는 매도는 1건뿐 |
+   | 재주문 체결 | 앱의 체결 수량 = S-1, 체결단가 ≥ 지정가 |
+   | 누적 | 주문 체결 합 ≤ 승인 수량(CINF 5, EVRG 48). S-1 포지션 `체결`과 같음 |
+   | 잔고 | 앱 보유 = S-1 `기대 보유`. 그 사이 직접 매매가 있었으면 그 수량을 따로 적는다 |
+   | 매도가능수량 | 취소 확정 뒤 앱 매도가능수량이 언제 복구됐는지 기록(미확인 계약의 근거) |
+
+4. 결과를 Slack에 한 번 보낸다. 모두 맞고 마지막 주문까지 종결됐으면 `MATCHED`, 하나라도 다르거나 확인하지 못했으면 `REVIEW`다. 아직 진행 중이면 `진행 중`으로 적고 종결 뒤 다시 보낸다.
+   ```bash
+   ( set -a; . ./.env; set +a; .venv/bin/python -c "from trading.auto_stop.runner import notifier; print(notifier('INFO', '[S01 최초 취소·재주문 대조] <MATCHED|REVIEW> · <종목> · 원주문 *<끝3자리> 주문/체결/취소 <a>/<b>/<c> · 재주문 *<끝3자리> 주문/체결 <d>/<e> · 보유 <최초>→<현재> · <다른 점 또는 일치>'))" )
+   ```
+   `REVIEW`면 `INFO`를 `URGENT`로 바꾼다. `True`가 나오는지 확인한다.
+5. `REVIEW`면 전체 긴급 중지를 켜고 보고한다. 저널은 고치지 않는다.
+6. `MATCHED`여도 `UST20003_PARTIAL_CANCEL`·`UST20001_SELL`을 추가하지 않는다. 확인한 값과 여전히 모르는 값(부분체결 뒤 취소가 아니었다면 그 행 형태 등)을 `docs/auto_stop_sell.md`에 기록하자고 제안만 한다.
+
+### 무효주문 종결 뒤 늦은 체결 수동 대응
+
+`무효주문`이면서 체결과 취소가 모두 0인 주문은 실제 거부와 구분할 수 없어 바로 종결한다. **그 뒤에 온 체결은 자동 추적하지 않고 저널에도 남지 않으며, 보유가 줄어도 새 알림이 없다.** 신호는 `증권사가 주문을 무효/거부 처리했습니다 … 체결을 자동으로 추적 중인 주문은 없습니다` 알림이다. 자동 매도는 멈춰 있고 다시 나가지 않는다. 위험은 저널 잔여만 믿고 직접 파는 것이다.
+
+1. **바로 팔지 않는다.** 앱에서 그 주문의 주문·체결·취소·잔여 수량과 보유·매도가능수량을 본다. S-1로 저널의 체결과 `전송 전 보유`를 본다.
+2. 앱에 잔여가 남아 있으면 살아 있는 주문이다. 앱에서 취소하고 잔여 0을 확인한다.
+3. 5분 이상 간격으로 두 번 확인해 체결 수량과 보유가 같을 때까지 기다린다. 장 종료 뒤에도 한 번 더 본다.
+4. 계산한다. 앱 체결은 이 포지션의 **모든** 자동손절 주문을 합친다.
+   - 실제 남은 관리 수량 = 관리 수량 − 앱 체결 합
+   - 최초 보유(첫 주문의 `전송 전 보유`) − 앱 체결 합 = 현재 보유. 다르면 직접 매매나 다른 주문이 섞인 것이므로 팔지 말고 보고한다.
+   - 예: 관리 5주, 저널 체결 0, 앱 체결 2이면 남은 수량은 5가 아니라 **3주**다.
+5. 직접 팔기로 정하면 화면에서 `해제`가 성공한 것을 먼저 확인한다. 그 뒤 앱에서 4번의 남은 수량 **이하**로만 판다. 해제하면 이 포지션의 자동손절은 끝난다.
+6. 저널의 체결 수량은 실제보다 적은 채로 남는다. 직접 SQL, 화면 `대조`(UNKNOWN 전용), 재전환으로 맞추지 않는다. 앱 체결 수량·시각과 저널 차이를 기록해 보고한다. 일일 보고의 체결·잔여도 이 차이만큼 틀리다.
+
+### 2단계 알림 대응
 
 | 알림·상태 | 뜻 | 할 일 |
 |---|---|---|
+| `증권사가 주문을 무효/거부 처리했습니다` NEEDS_REVIEW | 거부됐거나, 취소·체결 반영 전에 종결됨. 이후 체결은 자동 추적하지 않는다 | 위 "무효주문 종결 뒤 늦은 체결 수동 대응" |
 | `cancel_stuck` (URGENT) | 취소가 5분 넘게 확정되지 않음 | 앱에서 원주문 확인. 확정 전에는 재주문이 나가지 않지만, `CANCEL_PENDING`은 나중에 확정되면 자동 재주문할 수 있다. 직접 매도하려면 먼저 전체 긴급 중지를 켜고, 원주문 종료와 `해제` 성공을 확인한다 |
 | 재주문 대기 `holding_mismatch`·`sellable_wait` (URGENT) | 취소는 확정됐지만 매도가능수량이 모자라거나 보유가 예상보다 많음. **걸려 있는 매도 주문이 없다** | 수량이 맞으면 자동으로 이어진다. 급하면 화면에서 `해제`가 성공한 것을 확인한 뒤 앱에서 직접 매도. 해제가 거부되면 재주문이 이미 나간 것이므로 앱에서 매도하지 않는다 |
 | `외부에서 취소된 것으로 보이지만` NEEDS_REVIEW | 앱에서 취소한 주문의 체결·취소 합이 주문 수량과 아직 다름 | 앱에서 체결 수량 확인. 늦은 체결은 자동 반영된다. 수량이 맞을 때까지 `해제`는 거부되고 재주문은 없다. 주문번호가 기록되지 않은 `UNKNOWN`만은 자동 대조되지 않으므로 앱에서 수량을 확인한 뒤 주문번호로 다시 해제한다 |
