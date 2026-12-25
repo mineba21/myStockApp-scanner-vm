@@ -59,6 +59,11 @@ def gate(env, clock):
     return G.gate_for(Config())
 
 
+@pytest.fixture
+def paced(monkeypatch):
+    monkeypatch.setenv("KIWOOM_GATE_P2_PACING", "ON")
+
+
 def allow(gate, clock, sec=28):
     gate.grant_shadow(clock() + sec)
 
@@ -110,20 +115,43 @@ def test_s01_never_waits_even_when_window_is_full(gate, clock, level):
     assert clock.t == T0
 
 
-def test_user_read_is_not_paced_without_s01_or_shadow(gate, clock):
+@pytest.mark.parametrize("value", [None, "", "OFF", "yes"])
+def test_user_read_never_waits_by_default(gate, clock, monkeypatch, value):
+    """P2 를 늦추면 S01 의 429 는 줄지만 S01 의 주문 시각이 바뀐 사례가 나와(사전 기준 C1~C3 위반) 기본은 늦추지 않는다."""
+    monkeypatch.delenv("KIWOOM_GATE_P2_PACING", raising=False)
+    if value is not None:
+        monkeypatch.setenv("KIWOOM_GATE_P2_PACING", value)
+    for _ in range(10):
+        send(gate, G.P0)
+        send(gate, G.P2)
+    assert clock.t == T0 and gate.status()["sent"]["P2"] == 10
+
+
+@pytest.mark.parametrize("value", [None, "", "OFF", "yes"])
+def test_gate_is_off_unless_switched_on(env, clock, monkeypatch, value):
+    """병합만으로 LIVE S01 의 전송 경로가 바뀌지 않는다. 꺼져 있으면 SHADOW 는 막힌다."""
+    monkeypatch.delenv("KIWOOM_CALL_GATE")
+    if value is not None:
+        monkeypatch.setenv("KIWOOM_CALL_GATE", value)
+    assert G.gate_for(Config()) is None
+    refused(G.shadow_gate(Config()))
+    assert not env.exists()
+
+
+def test_user_read_is_not_paced_without_s01_or_shadow(gate, clock, paced):
     for _ in range(12):
         send(gate, G.P2, "ust21110")
     assert clock.t == T0                                   # 자동매수 OFF·S01 쉬는 중: 기존 동작 그대로
 
 
-def test_user_read_yields_to_s01_but_is_never_refused(gate, clock):
+def test_user_read_yields_to_s01_but_is_never_refused(gate, clock, paced):
     for _ in range(3):
         send(gate, G.P0)
     send(gate, G.P2, "ust21110")
     assert 0 < clock.t - T0 <= G.P2_MAX_WAIT_SEC + 0.06
 
 
-def test_user_read_wait_is_bounded_under_constant_s01_traffic(gate, clock, monkeypatch):
+def test_user_read_wait_is_bounded_under_constant_s01_traffic(gate, clock, monkeypatch, paced):
     real_sleep = clock.sleep
 
     def busy(sec):
@@ -428,10 +456,18 @@ g = G.gate_for(SimpleNamespace(app_key='key-a', mode='real'))
 
 
 def test_processes_never_lose_updates(env):
-    procs = [child(HEAD + "for _ in range(200): g.after_send(g.before_send(G.P1, 'usa20101'), 200)\n"
+    procs = [child(HEAD + "for _ in range(200): g.after_send(g.before_send(G.P1, 'usa20101'), 200); time.sleep(0.003)\n"
                           "assert not g.degraded()") for _ in range(4)]
     assert [p.wait(60) for p in procs] == [0] * 4
     assert G.gate_for(Config()).status()["sent"] == {"P1": 800}
+
+
+def test_starved_process_keeps_its_count_and_merges_it_later(env):
+    """쉬지 않고 두드리는 극단에서는 한 프로세스가 잠금을 제때 못 얻을 수 있다: 그 기록은 메모리에 남았다가 합쳐진다."""
+    procs = [child(HEAD + "for _ in range(200): g.after_send(g.before_send(G.P1, 'usa20101'), 200)\n"
+                          "time.sleep(1); g._degraded_until = 0; g.before_send(G.P1, 'usa20101')") for _ in range(4)]
+    assert [p.wait(60) for p in procs] == [0] * 4
+    assert G.gate_for(Config()).status()["sent"] == {"P1": 804}
 
 
 def test_shadow_slot_is_exclusive_across_processes_and_freed_by_kill(env):

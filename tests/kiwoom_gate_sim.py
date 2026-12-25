@@ -16,6 +16,7 @@ import itertools
 import json
 import os
 import random
+import sqlite3
 import threading
 import time
 import traceback
@@ -293,12 +294,12 @@ class Server:
 
 
 TICKERS = ("AAA", "BBB", "CCC", "DDD", "EEE", "FFF")
-ENVS = ("s01_only", "gate_off", "gate_shadow", "legacy_shadow")
+ENVS = ("s01_only", "gate_off", "gate_shadow", "gate_off_paced", "gate_shadow_paced", "legacy_shadow")
 
 
 class Sim:
     """한 번의 모의. env: s01_only(승인기 끔·SHADOW 없음) / gate_off(승인기·자동매수 OFF) / gate_shadow(승인기·SHADOW)
-    / legacy_shadow(승인기 없이 SHADOW: 승인기 도입 전 코드에서만 뜻이 있다)."""
+    / *_paced(P2 조회를 S01 과 겹칠 때 늦추는 선택 기능까지 켬) / legacy_shadow(승인기 없이 SHADOW: 승인기 도입 전 코드에서만 뜻이 있다)."""
 
     def __init__(self, env, seed, workdir, *, positions=6, triggers=2, p2=True, shadow_tickers=20):
         assert env in ENVS
@@ -313,6 +314,7 @@ class Sim:
         self.ticks, self.alerts, self.shadow_log = [], [], []
         self.lock = VirtualLock(self.k)
         self.on_tick = None
+        self.trouble = {"read_budget": 0, "lease_lost": 0}      # C8: 조회 예산 소진, lease 상실 (예외가 만들어진 횟수)
         for i, t in enumerate(self.tickers):
             self.srv.stops[t], self.srv.hold[t] = 45.0 + i, 10
         for t in self.triggered:
@@ -332,6 +334,7 @@ class Sim:
                "SCANNER_ORDER_JOURNAL_PATH": str(self.dir / "s01.sqlite"),
                "AUTO_BUY_US_RT_MODE": "SHADOW" if "shadow" in self.env else "OFF",
                "KIWOOM_CALL_GATE": "ON" if self.env.startswith("gate") else "OFF",
+               "KIWOOM_GATE_P2_PACING": "ON" if "paced" in self.env else "OFF",
                "KIWOOM_CALL_GATE_DIR": str(self.dir / "gate"),
                "KIWOOM_GATE_EXCLUSIVE_KEY": hashlib.sha256(APP_KEY.encode()).hexdigest()[:16]}
         return mock.patch.dict(os.environ, env)
@@ -339,14 +342,22 @@ class Sim:
     def _patches(self):
         from trading.auto_buy_us import limiter, runner as buy_runner
         from trading.auto_stop import runner
-        from trading.auto_stop.brokers import LiveStopSellBroker
+        from trading.auto_stop.brokers import LiveStopSellBroker, ReadBudgetExhausted
         from trading.auto_stop.engine import Engine
+        from trading.auto_stop.store import LeaseLost
         from trading.kiwoom_readonly import KiwoomConfig
         from web import kiwoom_holdings as kh
         now = self.k.now
         config = KiwoomConfig(APP_KEY, "sim-secret", "real")
         srv = self.srv
-        out = [self._env(), *self.k.patched_time(),
+
+        def counted(name):
+            def init(exc, *a, **k):
+                self.trouble[name] += 1
+                Exception.__init__(exc, *a, **k)
+            return init
+        out = [mock.patch.object(ReadBudgetExhausted, "__init__", counted("read_budget")),
+               mock.patch.object(LeaseLost, "__init__", counted("lease_lost")), self._env(), *self.k.patched_time(),
                mock.patch.object(HTTPAdapter, "send", lambda adapter, req, **kw: srv.send(adapter, req, **kw)),
                mock.patch.object(KiwoomConfig, "from_profile", classmethod(lambda cls, p, f=None: config)),
                mock.patch.object(runner, "Engine", functools.partial(Engine, clock=now)),
@@ -442,6 +453,9 @@ class Sim:
                 self.k.spawn("SHADOW", self._shadow)
             self.k.run(START + seconds)
             self.orders = self.store.orders()
+            with sqlite3.connect(self.dir / "s01.sqlite") as db:
+                self.trouble["quote_stale"] = sum(line.count("quote_stale") for line in db.iterdump()
+                                                  if line.startswith("INSERT"))
         finally:
             for p in reversed(patches):
                 p.stop()
@@ -455,11 +469,13 @@ class Sim:
 
     def result(self):
         """단계별 시각과 지연, 감시 간격, 429, 토큰, 안전 집계."""
-        stages = {}
+        stages, clock = {}, {}
         for t in self.triggered:
             sells = [c for c in self.sent("S01", "ust20001") if c.ticker == t]
             cancels = [c for c in self.sent("S01", "ust20003") if c.ticker == t]
             first = next((o for o in self.srv.orders if o.ticker == t), None)
+            for name, rows in (("first_sell", sells[:1]), ("cancel_request", cancels[:1]), ("replace", sells[1:2])):
+                clock.update({f"{t}:{name}": c.at - START for c in rows})
             if sells:
                 stages[f"{t}:first_sell"] = sells[0].at - self.srv.drop_at[t]
             if cancels:
@@ -476,7 +492,7 @@ class Sim:
             at = [c.at for c in self.sent("S01", "usa20101") if c.ticker == t and c.at < self.srv.drop_at.get(t, 1e18)]
             gaps[t] = [b - a for a, b in zip(at, at[1:])]
         s01_429 = sum(c.status == 429 for c in self.sent("S01"))
-        return {"stages": stages, "gaps": gaps, "s01_429": s01_429,
+        return {"stages": stages, "at": clock, "trouble": self.trouble, "gaps": gaps, "s01_429": s01_429,
                 "p2_429": sum(c.status == 429 for c in self.sent("P2")),
                 "shadow_429": sum(c.status == 429 for c in self.sent("SHADOW")),
                 "calls": {w: len(self.sent(w)) for w in ("S01", "P2", "SHADOW")},

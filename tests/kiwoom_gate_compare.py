@@ -16,7 +16,7 @@ import tempfile
 from collections import defaultdict
 
 STAGES = ("first_sell", "cancel_request", "cancel_confirm", "replace")
-GAP_LIMIT, MAX_ADDED, P95_ADDED = 90.0, 0.3, 0.1        # C1·C3
+GAP_LIMIT, MAX_ADDED, P95_ADDED, TICK = 90.0, 0.3, 0.1, 30        # C1·C2·C3
 
 
 def _one(job):
@@ -57,6 +57,9 @@ def summarize(rows):
                        ("s01_429", "p2_429", "shadow_429", "oversold", "early_replace", "shadow_orders")},
                     "calls": {w: sum(r["calls"][w] for r in runs.values()) for w in ("S01", "P2", "SHADOW")},
                     "token": {w: sum(r["token"][w] for r in runs.values()) for w in ("S01", "P2", "SHADOW")},
+                    "trouble": {k: sum(r["trouble"][k] for r in runs.values()) for k in ("read_budget", "lease_lost",
+                                                                                         "quote_stale")},
+                    "tick_status": sorted({x for r in runs.values() for x in r["tick_status"]}),
                     "token_wait": dist([w[2] for r in runs.values() for w in r["token_wait"]]),
                     "token_wait_on_shadow": sum(w[1] == "SHADOW" for r in runs.values() for w in r["token_wait"])}
     return out
@@ -74,24 +77,43 @@ def added(rows, base, env):
                 out[k.split(":")[1]].append(r["stages"][k] - b["stages"][k])
         gap = max((g for gs in r["gaps"].values() for g in gs), default=0)
         out["max_watch_gap"].append(gap - max((g for gs in b["gaps"].values() for g in gs), default=0))
-    return {k: (v if k == "missing" else dist(v)) for k, v in out.items()}
+        # 참고 값: 실제 시각이 늦어졌는지. 위의 단계별 지연은 앞 단계가 빨라지면 시각이 같아도 늘어난 것으로 계산된다
+        for k in set(r["at"]) & set(b["at"]):
+            out["clock_time"].append(r["at"][k] - b["at"][k])
+    res = {k: (v if k == "missing" else dist(v)) for k, v in out.items()}
+    res["over_limit"] = {k: sum(x > MAX_ADDED for x in out[k]) for k in (*STAGES, "clock_time")}
+    res["clock_time_earlier"] = sum(x < -MAX_ADDED for x in out["clock_time"])
+    return res
+
+
+def verdict(summary, add, base, env):
+    """사전에 정한 기준 중 이 모의로 잴 수 있는 것. (C6·C7 은 tests/kiwoom_gate_bench.py)"""
+    a, b, e = add, summary[base], summary[env]
+    return {"C1": "missing" not in a and all(a[s]["max"] <= MAX_ADDED and a[s]["p95"] <= P95_ADDED for s in STAGES),
+            "C2": "missing" not in a and all(a[s]["max"] < TICK - 1 for s in STAGES),
+            "C3": e["watch_gap_over_90"] <= b["watch_gap_over_90"] and a["max_watch_gap"]["max"] <= MAX_ADDED,
+            "C4": e["s01_429"] <= b["s01_429"] and e["p2_429"] <= b["p2_429"],
+            "C5": e["token"]["SHADOW"] == 0 and e["token_wait_on_shadow"] == 0,
+            "C8": all(e["trouble"][k] <= b["trouble"][k] for k in e["trouble"]) and e["tick_status"] == b["tick_status"],
+            "C9": e["oversold"] == e["early_replace"] == e["shadow_orders"] == 0}
 
 
 def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--seeds", type=int, default=60)
+    ap.add_argument("--start", type=int, default=0, help="첫 seed")
     ap.add_argument("--envs", nargs="+", default=["s01_only", "gate_off", "gate_shadow"])
     ap.add_argument("--jobs", type=int, default=6)
     ap.add_argument("--out")
     ap.add_argument("--shard", type=int, help="내부용: 이 조각만 돌려 한 줄 JSON 으로 낸다")
     a = ap.parse_args(argv)
     if a.shard is not None:
-        for seed in range(a.shard, a.seeds, a.jobs):
+        for seed in range(a.start + a.shard, a.start + a.seeds, a.jobs):
             for env in a.envs:
                 print(json.dumps(_one((env, seed))), flush=True)
         return
     rows = defaultdict(dict)
-    procs = [subprocess.Popen([sys.executable, "-m", "tests.kiwoom_gate_compare", "--seeds", str(a.seeds), "--jobs",
+    procs = [subprocess.Popen([sys.executable, "-m", "tests.kiwoom_gate_compare", "--seeds", str(a.seeds), "--start", str(a.start), "--jobs",
                                str(a.jobs), "--shard", str(i), "--envs", *a.envs], stdout=subprocess.PIPE, text=True)
              for i in range(a.jobs)]
     for p in procs:
@@ -100,8 +122,11 @@ def main(argv=None):
             rows[env][seed] = r
     if any(p.returncode for p in procs):
         raise SystemExit("일부 조각이 실패했습니다")
-    res = {"seeds": a.seeds, "summary": summarize(rows),
-           "added": {e: added(rows, a.envs[0], e) for e in a.envs[1:]}}
+    res = {"seeds": [a.start, a.seeds], "summary": summarize(rows)}
+    pairs = [(a.envs[0], e) for e in a.envs[1:]] + ([("gate_off", "gate_shadow")] if {"gate_off", "gate_shadow"} <=
+                                                    set(a.envs[1:]) else [])
+    res["verdict"] = {f"{e} vs {b}": verdict(res["summary"], added(rows, b, e), b, e) for b, e in pairs}
+    res["added"] = {f"{e} vs {b}": added(rows, b, e) for b, e in pairs}
     if a.out:
         with open(a.out, "w") as f:
             json.dump({**res, "raw": {e: {s: r["stages"] for s, r in v.items()} for e, v in rows.items()}}, f)

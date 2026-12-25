@@ -57,6 +57,7 @@ _FORCED = {
     "KIWOOM_CALL_GATE":        "ON",
     "KIWOOM_CALL_GATE_DIR":    os.path.join(_TMPDIR, "kiwoom_gate"),
     "KIWOOM_GATE_EXCLUSIVE_KEY": "",
+    "KIWOOM_GATE_P2_PACING": "",
     # 홈 디렉터리의 실제 캐시/자격증명 파일을 건드리지 않도록.
     "KIWOOM_SELL_CACHE_FILE":  os.path.join(_TMPDIR, "kiwoom_sell_analysis.json"),
     "KIWOOM_PROFILES_FILE":    os.path.join(_TMPDIR, "kiwoom_profiles.json"),

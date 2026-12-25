@@ -41,7 +41,7 @@ WINDOW_SEC = 1.0
 SOFT_CAP = 4                        # P2 조회가 S01·SHADOW 와 겹칠 때만 쓰는 자체 상한 (1초당)
 RESERVED = {P0: 3, P1: 2}           # 그중 S01 몫
 P2_MAX_WAIT_SEC, P2_POLL_SEC = 1.0, 0.05
-LOCK_TIMEOUT_SEC, LOCK_POLL_SEC = 0.05, 0.002
+LOCK_TIMEOUT_SEC, LOCK_POLL_SEC = 0.04, 0.002     # 깨어나는 오차를 더해도 호출 1건이 0.05초를 넘지 않게
 DEGRADED_SEC = 30.0
 COOLDOWN_429_SEC, RETRY_AFTER_MAX_SEC = 60.0, 86400.0
 GRANT_MAX_SEC = 60.0
@@ -52,6 +52,7 @@ _BLOCK, _DIGEST = 4096, 16          # 한 페이지: pwrite 한 번이라 강제
 _KEEP_SENDS, _KEEP_PROCS = 40, 8
 DEFAULT_DIR = Path.home() / ".local" / "state" / "mystockapp" / "kiwoom_gate"
 ENV_SWITCH, ENV_DIR, ENV_EXCLUSIVE = "KIWOOM_CALL_GATE", "KIWOOM_CALL_GATE_DIR", "KIWOOM_GATE_EXCLUSIVE_KEY"
+ENV_PACING = "KIWOOM_GATE_P2_PACING"
 OAUTH = "oauth"
 _NEVER_WAIT = (OAUTH, "ust2000", "kt1000")      # 토큰 발급(발급 잠금을 쥔 채 부른다)과 주문·취소 TR
 
@@ -258,10 +259,10 @@ class CallGate:
 
     # ── P0~P2 ────────────────────────────────────────────────
     def before_send(self, level: int, api_id: str) -> Ticket:
-        """전송 직전 기록. 예외를 내지 않는다. P2 조회만 S01·SHADOW 와 겹칠 때 잠깐 기다린다."""
+        """전송 직전 기록. 예외를 내지 않는다. 대기는 P2 조회에만, 그것도 KIWOOM_GATE_P2_PACING=ON 일 때만 있다."""
         entered = _mono()
         try:
-            if level == P2 and not str(api_id).startswith(_NEVER_WAIT):
+            if level == P2 and p2_pacing() and not str(api_id).startswith(_NEVER_WAIT):
                 self._wait_turn(entered)
             else:
                 self._update(lambda state: _record(state, level))
@@ -505,11 +506,18 @@ _GATES_LOCK = threading.Lock()
 
 
 def enabled() -> bool:
-    return os.getenv(ENV_SWITCH, "ON").strip().upper() != "OFF"
+    """기본 꺼짐: P0~P2 는 승인기가 없던 때와 똑같이 보내고 SHADOW 는 차단된다."""
+    return os.getenv(ENV_SWITCH, "").strip().upper() == "ON"
+
+
+def p2_pacing() -> bool:
+    """P2 조회를 S01 과 겹칠 때 늦출지. 모의에서 S01 의 429 는 약 4분의 1로 줄지만, S01 주문 시각이 한 tick 밀린 사례도 나와
+    (설계 문서 2.2) 기본은 끈다. 끄면 P2 는 집계만 하고 바로 보낸다."""
+    return os.getenv(ENV_PACING, "").strip().upper() == "ON"
 
 
 def gate_for(config) -> CallGate | None:
-    """이 설정(모드·App Key)의 승인기. KIWOOM_CALL_GATE=OFF 면 None."""
+    """이 설정(모드·App Key)의 승인기. KIWOOM_CALL_GATE=ON 이 아니면 None."""
     if not enabled():
         return None
     directory = os.getenv(ENV_DIR, "").strip() or str(DEFAULT_DIR)
@@ -524,7 +532,7 @@ def gate_for(config) -> CallGate | None:
 
 class _ClosedGate:
     def admit_shadow(self, api_id):
-        raise ShadowRefused(f"공통 호출 승인기가 꺼져 있습니다 ({ENV_SWITCH}=OFF).")
+        raise ShadowRefused(f"공통 호출 승인기가 꺼져 있습니다 ({ENV_SWITCH}=ON 이 아님).")
 
     def release_shadow(self):
         pass
@@ -542,7 +550,7 @@ def shadow_blockers(config) -> dict[str, str]:
     """운영자가 풀어야 SHADOW 가 나갈 수 있는 사유 (저절로 풀리는 허가 시간·쿨다운은 넣지 않는다). 읽기만 한다."""
     gate = gate_for(config)
     if gate is None:
-        return {"off": f"공통 호출 승인기가 꺼져 있습니다 ({ENV_SWITCH}=OFF)."}
+        return {"off": f"공통 호출 승인기가 꺼져 있습니다 ({ENV_SWITCH}=ON 이 아님)."}
     out = {}
     if os.getenv(ENV_EXCLUSIVE, "").strip().lower() != gate.app_fingerprint:
         out["exclusive"] = f"이 App Key 를 승인기 밖에서 쓰는 곳이 없다는 확인({ENV_EXCLUSIVE})이 없습니다."
