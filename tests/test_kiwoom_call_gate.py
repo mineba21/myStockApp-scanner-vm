@@ -1,7 +1,6 @@
 """키움 API 공통 호출 승인기 (설계 2026-12-25). 실제 키움 호출 없음: 임시 폴더의 상태 파일과 가짜 전송만 쓴다."""
 from __future__ import annotations
 
-import fcntl
 import os
 import subprocess
 import sys
@@ -42,7 +41,12 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setenv("KIWOOM_CALL_GATE", "ON")
     monkeypatch.setenv("KIWOOM_CALL_GATE_DIR", str(tmp_path / "gate"))
     monkeypatch.setenv("KIWOOM_GATE_EXCLUSIVE_KEY", G.fingerprint("key-a"))
-    return tmp_path / "gate"
+    # 권한을 얻은 직후의 보류와 화면 사용자 규칙은 아래에서 따로 시험한다
+    monkeypatch.setattr(G, "START_HOLD_SEC", 0.0)
+    monkeypatch.setattr(G, "USER_ABSENT_SEC", 0.0)
+    yield tmp_path / "gate"
+    for g in list(G._GATES.values()):
+        g.close()
 
 
 @pytest.fixture
@@ -56,7 +60,9 @@ def clock(monkeypatch):
 
 @pytest.fixture
 def gate(env, clock):
-    return G.gate_for(Config())
+    g = G.gate_for(Config())
+    assert g.claim()                                       # 앱에서는 S01 tick 이 끝난 뒤 뒤쪽 스레드가 한다
+    return g
 
 
 @pytest.fixture
@@ -93,6 +99,7 @@ def test_no_secret_in_state_files_or_status(env, clock, monkeypatch):
     monkeypatch.setattr(sys, "argv", ["/x/tool.py", "--token", "SECRET-ARG"])
     g = G.gate_for(Config(key))
     send(g, G.P2)
+    assert g.keep()
     text = "".join(p.read_text() + p.name for p in env.iterdir()) + str(g.status())
     assert "SECRET" not in text and "tool.py" in text
 
@@ -311,7 +318,7 @@ def test_damaged_state_blocks_shadow_until_cleared(gate, clock, env, damage):
     allow(gate, clock)
     p = state_file(env)
     raw = p.read_bytes()
-    p.write_bytes(raw.replace(b"grant", b"grAnt") if damage is None else damage)
+    p.write_bytes(raw.replace(b"cooldown", b"cooldOwn") if damage is None else damage)
     assert "손상" in str(refused(gate))
     send(gate, G.P0)                                       # S01 은 그대로 보낸다
     allow(gate, clock)
@@ -330,24 +337,38 @@ def test_missing_state_blocks_shadow_until_s01_grants_again(gate, clock, env):
     refused(gate)
 
 
-def test_stuck_lock_costs_s01_little_and_blocks_shadow(env, monkeypatch):
-    """다른 프로세스가 잠금을 쥔 채 멎었다. 실제 시간으로 잰다 (C6·C7)."""
+@pytest.mark.parametrize("name", ["_mem", "_disk", "_rx"])
+def test_stuck_lock_costs_s01_little_and_blocks_shadow(env, monkeypatch, name):
+    """승인기의 잠금 하나를 다른 스레드가 쥔 채 멎었다. 실제 시간으로 잰다 (C6·C7). S01 은 어느 잠금도 얻지 않는다."""
+    monkeypatch.setattr(G, "DISK_WAIT_SEC", 0.05)
     g = G.gate_for(Config())
     g.grant_shadow(time.time() + 20)
     time.sleep(1.05)
-    fd = os.open(next(p for p in env.iterdir() if p.suffix == ".lock"), os.O_RDWR)
-    fcntl.flock(fd, fcntl.LOCK_EX)
+    out = []
+
+    def shadow():
+        try:
+            g.admit_shadow("usa20101")
+            out.append("won")
+        except G.ShadowRefused as exc:
+            out.append(str(exc))
+    lock = getattr(g, name)
+    lock.acquire()
     try:
         t = time.perf_counter()
         for _ in range(20):
-            g.before_send(G.P0, "usa20101")
+            g.after_send(g.before_send(G.P0, "usa20101"), 429)
+        G.s01_started()
+        G.s01_finished()
         assert time.perf_counter() - t <= 0.1
-        t = time.perf_counter()
-        refused(g)
-        assert time.perf_counter() - t <= 0.05
+        th = threading.Thread(target=shadow)
+        th.start()
+        th.join(0.5)
+        assert out == [] or "won" not in out
     finally:
-        os.close(fd)
-    assert "기록" in str(refused(g))                       # 잠금이 풀려도 정체 뒤 잠시 막는다
+        lock.release()
+    th.join(5)
+    assert len(out) == 1 and out != ["won"]                # 잠금이 풀린 뒤에도 그 사이의 S01 tick 때문에 나가지 않는다
 
 
 def test_unwritable_directory_passes_s01_and_blocks_shadow(env, clock, monkeypatch, tmp_path):
@@ -362,14 +383,19 @@ def test_unwritable_directory_passes_s01_and_blocks_shadow(env, clock, monkeypat
 
 def test_unrecorded_calls_are_written_when_storage_returns(gate, clock, monkeypatch):
     allow(gate, clock)
-    real = gate._locked
-    monkeypatch.setattr(gate, "_locked", lambda timeout: (_ for _ in ()).throw(OSError("disk")))
-    send(gate, G.P1, status=429, retry_after="120")
-    monkeypatch.setattr(gate, "_locked", real)
-    clock.t += G.DEGRADED_SEC + 1
+    with monkeypatch.context() as m:
+        m.setattr(gate, "_write_raw", lambda data: (_ for _ in ()).throw(OSError("disk")))
+        send(gate, G.P1, status=429, retry_after="120")
+        assert not gate.keep()
+    clock.t += 31
     allow(gate, clock)
     assert "429" in str(refused(gate))                     # 기록하지 못했던 429 도 살아 있다
     assert gate.status()["http_429"] == 1
+    gate.close()                                           # 재시작: 새 세대가 파일에서 이어받는다
+    again = G.gate_for(Config())
+    assert again is not gate
+    allow(again, clock)
+    assert "429" in str(refused(again))
 
 
 def test_internal_error_never_reaches_s01(gate, clock, monkeypatch):
@@ -377,9 +403,10 @@ def test_internal_error_never_reaches_s01(gate, clock, monkeypatch):
 
     def boom(*a, **k):
         raise ZeroDivisionError
-    monkeypatch.setattr(gate, "_update", boom)
-    t = gate.before_send(G.P0, "ust20001")
-    gate.after_send(t, 429)
+    for name in ("_fold", "_note_send", "_turn", "limited"):
+        monkeypatch.setattr(gate, name, boom)
+    for level, api in ((G.P0, "ust20001"), (G.P1, "usa20101"), (G.P2, "ust21110")):
+        gate.after_send(gate.before_send(level, api), 429)
     refused(gate)
 
 
@@ -466,48 +493,86 @@ def child(code, **kw):
                             text=True, env={**os.environ, "PYTHONPATH": str(ROOT)}, **kw)
 
 
-HEAD = """
+HEAD = f"""
 import sys, time
 from types import SimpleNamespace
 from trading import kiwoom_call_gate as G
+G._port = lambda key: {G._port('real-' + G.fingerprint('key-a'))}
+G.START_HOLD_SEC = G.USER_ABSENT_SEC = 0.0
 g = G.gate_for(SimpleNamespace(app_key='key-a', mode='real'))
 """
 
 
 def test_processes_never_lose_updates(env):
-    procs = [child(HEAD + "for _ in range(200): g.after_send(g.before_send(G.P1, 'usa20101'), 200); time.sleep(0.003)\n"
-                          "assert not g.degraded()") for _ in range(4)]
+    G.gate_for(Config()).claim()
+    procs = [child(HEAD + "for _ in range(200): g.after_send(g.before_send(G.P1, 'usa20101'), 200); time.sleep(0.003)")
+             for _ in range(4)]
     assert [p.wait(60) for p in procs] == [0] * 4
     assert G.gate_for(Config()).status()["sent"] == {"P1": 800}
 
 
-def test_starved_process_keeps_its_count_and_merges_it_later(env):
-    """쉬지 않고 두드리는 극단에서는 한 프로세스가 잠금을 제때 못 얻을 수 있다: 그 기록은 메모리에 남았다가 합쳐진다."""
-    procs = [child(HEAD + "for _ in range(200): g.after_send(g.before_send(G.P1, 'usa20101'), 200)\n"
-                          "time.sleep(1); g._degraded_until = 0; g.before_send(G.P1, 'usa20101')") for _ in range(4)]
-    assert [p.wait(60) for p in procs] == [0] * 4
-    assert G.gate_for(Config()).status()["sent"] == {"P1": 804}
+def test_flood_that_may_have_lost_notices_blocks_shadow(env, clock):
+    """받는 쪽이 멎은 동안 알림이 쏟아지면 커널 버퍼가 넘쳐 일부가 사라질 수 있다: 셀 수 없으면 SHADOW 를 막는다."""
+    g = G.gate_for(Config())
+    g._rx.acquire()                                        # 받는 스레드가 멎었다
+    try:
+        g.claim()
+        p = child(HEAD + "for _ in range(3000): g.before_send(G.P2, 'oauth')")
+        assert p.wait(60) == 0
+    finally:
+        g._rx.release()
+    while G._readable(g._sock, 0.2):                       # 밀린 알림을 다 읽은 뒤에 시계를 돌린다
+        g._receive()
+    allow(g, clock)
+    clock.t += 5
+    assert "알림" in str(refused(g))
+    clock.t += G.UNKNOWN_HOLD_SEC
+    allow(g, clock)
+    g.admit_shadow("usa20101")
+    g.release_shadow()
 
 
 def test_shadow_slot_is_exclusive_across_processes_and_freed_by_kill(env):
     g = G.gate_for(Config())
-    g.grant_shadow(time.time() + 25)
-    p = child(HEAD + "g.admit_shadow('usa20101'); print('in', flush=True); time.sleep(60)")
+    p = child(HEAD + "g.grant_shadow(time.time() + 25); g.admit_shadow('usa20101'); print('in', flush=True); time.sleep(60)")
     try:
         assert p.stdout.readline().strip() == "in"
         time.sleep(1.1)
-        assert "1건" in str(refused(g))
+        assert not g.grant_shadow(time.time() + 25)        # 권한은 하나뿐이라 두 번째 프로세스는 허가조차 만들지 못한다
+        assert "승인 권한" in str(refused(g))
         with G.priority(G.P0):
-            g.before_send(G.P0, "usa20101")                # S01 은 SHADOW 자리를 보지 않는다
+            t = time.perf_counter()
+            g.before_send(G.P0, "usa20101")                # S01 은 SHADOW 자리도 상대의 답도 기다리지 않는다
+            assert time.perf_counter() - t < 0.05
     finally:
         p.kill()
         p.wait(10)
+    assert "허가" in str(refused(g)) or "승인 권한" in str(refused(g))      # 죽은 프로세스의 허가는 남지 않는다
+    assert g.grant_shadow(time.time() + 25)                # 강제 종료되면 커널이 권한을 푼다
     time.sleep(1.1)
-    g.admit_shadow("usa20101")                             # 강제 종료되면 OS 가 자리를 푼다
+    g.admit_shadow("usa20101")
     g.release_shadow()
 
 
-def test_only_one_process_wins_a_simultaneous_shadow_send(env):
+def test_only_one_thread_wins_a_simultaneous_shadow_send(env):
+    g = G.gate_for(Config())
+    g.grant_shadow(time.time() + 25)
+    go, out = threading.Barrier(8), []
+
+    def attempt():
+        go.wait()
+        try:
+            g.admit_shadow("usa20101")
+            out.append("won")
+        except G.ShadowRefused:
+            out.append("refused")
+    ths = [threading.Thread(target=attempt) for _ in range(8)]
+    [t.start() for t in ths]
+    [t.join(10) for t in ths]
+    assert sorted(out) == ["refused"] * 7 + ["won"]
+
+
+def test_other_processes_never_win_even_with_a_live_grant(env):
     G.gate_for(Config()).grant_shadow(time.time() + 25)
     start = time.time() + 1.5
     procs = [child(HEAD + f"""
@@ -518,13 +583,13 @@ except G.ShadowRefused:
     print('refused')
 """) for _ in range(6)]
     out = [p.communicate(timeout=60)[0].strip() for p in procs]
-    assert out.count("won") == 1 and out.count("refused") == 5
+    assert out == ["refused"] * 6                          # 승인 권한이 없는 프로세스는 허가가 살아 있어도 보내지 못한다
 
 
 def test_killed_writers_never_damage_state(env):
     g = G.gate_for(Config())
     for _ in range(6):
-        p = child(HEAD + "print('go', flush=True)\nwhile True: g.after_send(g.before_send(G.P1, 'x'), 200)")
+        p = child(HEAD + "print('go', flush=True)\nwhile True: g.after_send(g.before_send(G.P1, 'x'), 200); g.keep()")
         p.stdout.readline()
         time.sleep(0.05)
         p.kill()
@@ -534,6 +599,7 @@ def test_killed_writers_never_damage_state(env):
 
 
 def test_status_lists_processes_using_the_key(env):
+    G.gate_for(Config()).claim()
     p = child(HEAD + "g.before_send(G.P2, 'usa20101')")
     assert p.wait(30) == 0
     G.gate_for(Config()).before_send(G.P2, "usa20101")

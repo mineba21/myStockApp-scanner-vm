@@ -61,7 +61,7 @@ def test_levels_do_not_leak_out_of_the_tick(tmp_path):
 
 # ── SHADOW 는 S01 일이 없는 시간에만 ─────────────────────────────
 def test_no_shadow_call_while_s01_order_work_is_open(tmp_path):
-    s = sim(tmp_path).run()
+    s = sim(tmp_path).run(1800)
     shadow = s.sent("SHADOW")
     assert len(shadow) > 20                                                # 막기만 해서 통과하는 시험이 아니다
     assert len(s.srv.orders) == 4
@@ -70,7 +70,7 @@ def test_no_shadow_call_while_s01_order_work_is_open(tmp_path):
 
 
 def test_no_shadow_call_during_or_just_before_s01_tick(tmp_path):
-    s = sim(tmp_path, triggers=0).run()
+    s = sim(tmp_path, triggers=0).run(1800)
     shadow = s.sent("SHADOW")
     assert len(shadow) > 100
     for began, ended, _ in s.ticks:
@@ -99,12 +99,12 @@ def test_shadow_stops_when_s01_stops(tmp_path):
     s = sim(tmp_path, triggers=0, p2=False)
 
     def die(s):
-        if len(s.ticks) == 4:
+        if len(s.ticks) == 9:
             raise SystemExit
     s.on_tick = die
     with pytest.raises(AssertionError, match="SystemExit"):
         s.run(600)
-    assert s.sent("SHADOW") and max(c.at for c in s.sent("SHADOW")) < START + 4 * 30
+    assert s.sent("SHADOW") and max(c.at for c in s.sent("SHADOW")) < START + 9 * 30
 
 
 def test_off_mode_leaves_no_grant(tmp_path):
@@ -117,9 +117,9 @@ def test_off_mode_leaves_no_grant(tmp_path):
 
 def test_s01_hold_withholds_grant(tmp_path):
     s = sim(tmp_path, triggers=0, p2=False)
-    s.srv.force_status = lambda c: 500 if c.who == "S01" and c.api == "usa20101" and c.at > START + 100 else None
-    s.run(900)
-    assert max(c.at for c in s.sent("SHADOW")) < START + 500
+    s.srv.force_status = lambda c: 500 if c.who == "S01" and c.api == "usa20101" and c.at > START + 250 else None
+    s.run(1050)
+    assert max(c.at for c in s.sent("SHADOW")) < START + 650
 
 
 def test_grant_never_outlives_the_scheduler_plan(monkeypatch):
@@ -129,10 +129,10 @@ def test_grant_never_outlives_the_scheduler_plan(monkeypatch):
     got = []
 
     class Gate:
-        grant_shadow = staticmethod(got.append)
-    runner._grant(Gate(), started=now, tick_sec=30, next_run_at=lambda: now + 25)
-    runner._grant(Gate(), started=now, tick_sec=30, next_run_at=None)
-    runner._grant(Gate(), started=now, tick_sec=30, next_run_at=lambda: None)
+        grant_shadow = staticmethod(lambda until, epoch: got.append(until))
+    runner._grant(Gate(), 1, started=now, tick_sec=30, next_run_at=lambda: now + 25)
+    runner._grant(Gate(), 1, started=now, tick_sec=30, next_run_at=None)
+    runner._grant(Gate(), 1, started=now, tick_sec=30, next_run_at=lambda: None)
     assert [round(t - now, 3) for t in got] == [20, 25, 25]
 
 
@@ -183,7 +183,7 @@ def test_429_received_by_shadow_is_shared_with_every_process(tmp_path):
 @pytest.mark.parametrize("seed", [80, 86])
 def test_shadow_adds_no_429_to_user_or_s01(tmp_path, seed):
     """화면 조회 묶음이 SHADOW 직후에 시작되는 경우까지, 429 는 SHADOW 가 없을 때와 같다."""
-    base, s = (sim(tmp_path, env, seed).run().result() for env in ("gate_off", "gate_shadow"))
+    base, s = (sim(tmp_path, env, seed).run(1800).result() for env in ("gate_off", "gate_shadow"))
     assert (s["s01_429"], s["p2_429"]) == (base["s01_429"], base["p2_429"]) and s["calls"]["SHADOW"] > 20
 
 
@@ -229,6 +229,8 @@ def test_refused_thread_does_not_free_another_threads_slot(tmp_path, monkeypatch
     monkeypatch.setenv("KIWOOM_CALL_GATE", "ON")
     monkeypatch.setenv("KIWOOM_CALL_GATE_DIR", str(tmp_path / "gate"))
     monkeypatch.setenv("KIWOOM_GATE_EXCLUSIVE_KEY", G.fingerprint(APP_KEY))
+    monkeypatch.setattr(G, "START_HOLD_SEC", 0.0)
+    monkeypatch.setattr(G, "USER_ABSENT_SEC", 0.0)
     gate = G.gate_for(Config)
     gate.grant_shadow(time.time() + 50)
     entered, release, sent = threading.Event(), threading.Event(), []
@@ -322,3 +324,122 @@ def test_detached_result_is_dropped_while_another_issue_is_running(tokens):
     finally:
         tokens._TOKEN_LOCK.release()
     assert tokens._TOKEN_CACHE == {}
+
+
+@pytest.mark.parametrize("how", ["busy", "superseded", "not_accepted"])
+def test_discarded_issue_leaves_a_record_but_no_trace_for_s01(tokens, how):
+    """버린 응답은 발급 기록에 '버림'으로 남고, 세대·시도 번호·캐시는 SHADOW 가 발급하지 않았을 때와 같다."""
+    before = {}
+
+    def slow():
+        if how == "busy":
+            tokens._TOKEN_LOCK.acquire()
+        elif how == "superseded":
+            issue(tokens, lambda: {**GOOD, "token": "S01"})
+        before.update({n: dict(getattr(tokens, n)) for n in ("_TOKEN_CACHE", "_TOKEN_GEN", "_TOKEN_LAST_ATTEMPT",
+                                                             "_TOKEN_ATTEMPTS", "_LAST_TOKEN")})
+        return GOOD
+    try:
+        out = issue(tokens, slow, detached=True, accept=lambda: how != "not_accepted")
+        assert how == "superseded" and out.token == "S01"
+    except tokens.TokenIssueSkipped as exc:
+        assert how != "superseded" and exc.discarded and not getattr(exc, "not_sent", False)
+    finally:
+        if how == "busy":
+            tokens._TOKEN_LOCK.release()
+    assert all(getattr(tokens, n) == v for n, v in before.items())
+    events = tokens.drain_token_events()
+    assert [e.get("discarded") for e in events] == ([None] if how == "superseded" else []) + [how]
+    assert "NEW" not in str(events)
+
+
+@pytest.fixture
+def boundary(tokens, monkeypatch):
+    """S01 LIVE 의 개장(09:30) 직전에 SHADOW 가 토큰을 얻으려는 상황. issue_token 만 대역이다."""
+    from tests.auto_buy_us_fakes import FakeClock, ny_ts
+    from trading.auto_buy_us import market
+    from trading.auto_buy_us.limiter import CallBudget
+    from trading.auto_buy_us.settings import Settings
+    from trading.kiwoom_readonly import KiwoomConfig, KiwoomReadOnlyClient
+    monkeypatch.setenv("AUTO_STOP_US_MODE", "LIVE")
+    monkeypatch.setattr(market, "_LAST_TOKEN_GEN", None)
+    monkeypatch.setattr("trading.auto_stop.settings.read_access_block_reason", lambda: None)
+    monkeypatch.setattr(KiwoomConfig, "from_profile", classmethod(lambda cls, p: cls("k", "s", "real")))
+    opening = ny_ts(2026, 11, 23, 9, 30)
+
+    class Case:
+        clock = FakeClock(opening)
+        issued = 0
+        takes = 0.0
+
+        def build(self, before_open, takes=0.0):
+            self.clock.t, self.takes = opening - before_open, takes
+            settings = Settings.from_env()
+            return market.build_market_data(settings, CallBudget(settings, clock=self.clock))
+
+        def issue_token(self):
+            self.issued += 1
+            self.clock.t += self.takes
+            return GOOD
+    case = Case()
+    monkeypatch.setattr(KiwoomReadOnlyClient, "issue_token", lambda self: case.issue_token())
+    return case
+
+
+def test_shadow_token_answer_that_crosses_the_open_is_thrown_away(boundary, tokens):
+    from trading.auto_buy_us.limiter import S01Yield
+    with pytest.raises(S01Yield):
+        boundary.build(before_open=61, takes=61)            # 개장 61초 전에 보냈고 응답은 개장 시각에 왔다
+    assert boundary.issued == 1 and tokens._TOKEN_CACHE == {} == tokens._TOKEN_GEN == tokens._TOKEN_LAST_ATTEMPT
+    assert [e["discarded"] for e in tokens.drain_token_events()] == ["not_accepted"]
+    assert issue(tokens, lambda: {**GOOD, "token": "S01"}, force=True) == ("S01", 1, True)      # S01 의 발급은 첫 세대다
+
+
+@pytest.mark.parametrize("before_open", [60, 30, 1, 0, -60])
+def test_shadow_does_not_issue_from_a_minute_before_the_open(boundary, tokens, before_open):
+    from trading.auto_buy_us.limiter import S01Yield
+    with pytest.raises(S01Yield):
+        boundary.build(before_open)
+    assert boundary.issued == 0 and tokens.drain_token_events() == []
+    issue(tokens, lambda: {**GOOD, "token": "S01"})         # S01 이 발급한 유효한 공유 토큰이 있으면 그것을 쓴다
+    assert boundary.build(before_open).reader.token == "S01" and boundary.issued == 0
+
+
+def test_shadow_may_issue_well_before_the_open(boundary, tokens):
+    assert boundary.build(before_open=61, takes=2).reader.token == "NEW" and boundary.issued == 1
+
+
+# ── SHADOW 가 받은 200 본문의 한도 초과 ────────────────────────────
+def test_limit_in_a_200_body_received_by_shadow_rests_shadow(tmp_path, monkeypatch):
+    """실제 응답 형식은 확인하지 못했다: 표지가 맞으면 쉬게 할 뿐이고 요청을 다시 보내지 않는다."""
+    import requests
+    from requests.adapters import HTTPAdapter
+
+    from trading.auto_buy_us.limiter import CallBudget, S01Yield, ThrottledSession
+    from trading.auto_buy_us.settings import Settings
+    monkeypatch.setenv("KIWOOM_CALL_GATE", "ON")
+    monkeypatch.setenv("KIWOOM_CALL_GATE_DIR", str(tmp_path / "gate"))
+    monkeypatch.setenv("KIWOOM_GATE_EXCLUSIVE_KEY", G.fingerprint(APP_KEY))
+    monkeypatch.setattr(G, "START_HOLD_SEC", 0.0)
+    monkeypatch.setattr(G, "USER_ABSENT_SEC", 0.0)
+    gate = G.gate_for(Config)
+    gate.grant_shadow(time.time() + 50)
+    sent = []
+
+    def limited(self, request, **kw):
+        sent.append(1)
+        r = requests.Response()
+        r.status_code, r.request, r.url = 200, request, request.url
+        r._content = '{"return_code":5,"return_msg":"[1700:허용된 요청 개수를 초과하였습니다]"}'.encode()
+        return r
+    monkeypatch.setattr(HTTPAdapter, "send", limited)
+
+    def post():
+        budget = CallBudget(Settings.from_env(), clock=lambda: START + 120, sleep=lambda s: time.sleep(min(s, 1.1)))
+        budget.gate = gate
+        ThrottledSession(budget).post("https://api.kiwoom.com/api/us/mrkcond", headers={"api-id": "usa20101"}, json={},
+                                      timeout=5)
+    post()
+    with pytest.raises(S01Yield, match="429"):
+        post()
+    assert len(sent) == 1

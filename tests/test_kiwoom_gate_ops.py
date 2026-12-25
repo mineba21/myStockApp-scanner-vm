@@ -25,11 +25,13 @@ def gate(tmp_path, monkeypatch):
     monkeypatch.setenv("KIWOOM_CALL_GATE_DIR", str(tmp_path / "gate"))
     monkeypatch.setenv("KIWOOM_GATE_EXCLUSIVE_KEY", G.fingerprint(Config.app_key))
     monkeypatch.setattr(KiwoomConfig, "from_profile", classmethod(lambda cls, p: Config()))
-    return G.gate_for(Config())
+    g = G.gate_for(Config())
+    yield g
+    g.close()
 
 
 def damage(gate):
-    gate.revoke_shadow()
+    assert gate.keep()
     gate._state.write_bytes(b"x" * 100)
 
 
@@ -83,7 +85,7 @@ def test_cli_status_does_not_create_state(gate, tmp_path, capsys):
 
 # ── 운영자가 풀어야 하는 차단 사유 ─────────────────────────────────
 def test_blockers_name_what_an_operator_must_fix(gate, monkeypatch):
-    gate.revoke_shadow()
+    assert gate.keep()
     assert G.shadow_blockers(Config()) == {}
     monkeypatch.setenv("KIWOOM_GATE_EXCLUSIVE_KEY", "")
     assert set(G.shadow_blockers(Config())) == {"exclusive"}
@@ -94,8 +96,8 @@ def test_blockers_name_what_an_operator_must_fix(gate, monkeypatch):
 
 
 def test_unreadable_state_is_a_blocker(gate, monkeypatch):
-    gate.revoke_shadow()
-    monkeypatch.setattr(G.CallGate, "_read", lambda self: (_ for _ in ()).throw(PermissionError(13, "x")))
+    assert gate.keep()
+    monkeypatch.setattr(G.CallGate, "_read_raw", lambda self: (_ for _ in ()).throw(PermissionError(13, "x")))
     assert set(G.shadow_blockers(Config())) == {"unreadable"}
 
 
@@ -125,7 +127,7 @@ def test_blockers_are_notified_once_a_day(gate, monkeypatch):
     notes = []
     monkeypatch.setattr(runner, "_schema_notice", lambda key, sev, text: notes.append((key, sev, text)))
     monkeypatch.setattr("trading.auto_stop.settings.read_access_block_reason", lambda: None)
-    gate.revoke_shadow()
+    assert gate.keep()
     runner._gate_notice()
     assert notes == []
     monkeypatch.setenv("KIWOOM_GATE_EXCLUSIVE_KEY", "")

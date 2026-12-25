@@ -38,7 +38,7 @@ import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
-from trading.kiwoom_call_gate import P3, ShadowRefused, Ticket
+from trading.kiwoom_call_gate import P3, ShadowRefused, Ticket, limit_in_body
 from trading.kiwoom_readonly import TOKEN_PATH
 
 log = logging.getLogger(__name__)
@@ -283,7 +283,10 @@ class ThrottledSession(requests.Session):
 
     def send(self, request, **kw):
         try:
-            return super().send(request, **kw)         # 본문까지 다 받은 뒤 돌아온다 (stream 아님)
+            response = super().send(request, **kw)     # 본문까지 다 받은 뒤 돌아온다 (stream 아님)
+            if self.budget.gate is not None and limit_in_body(response):
+                self.budget.gate.limited(response.headers.get("Retry-After"))
+            return response
         finally:
             if self.budget.gate is not None:
                 self.budget.gate.release_shadow()

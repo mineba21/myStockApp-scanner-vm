@@ -33,6 +33,8 @@ PREOPEN_SENT_SOURCE = "PREOPEN_SENT"          # 장전 조회 시도 표지 (HTT
 PREOPEN_NOT_SENT_SOURCE = "PREOPEN_NOT_SENT"  # 표지를 남겼지만 보내지 않은 것이 확실함 (표지 무효화, valid=0)
 TOKEN_REASON = "auto_buy_us_tick"     # 토큰 발급 기록(S01 저널 auth_token_events 에도 쌓임)에서 SHADOW 발급을 구분
 SHADOW_HTTP_TIMEOUT_SEC = 5.0         # 연결·읽기 단위 상한. 응답 전체의 종료 시간이 아니다 (S01 은 SHADOW 응답을 기다리지 않는다)
+# 정규장 S01 감시가 시작되기 이만큼 전부터 발급하지 않는다. 그래도 응답이 개장을 넘겨 오면 버린다 (응답 시간에는 상한이 없다)
+TOKEN_OPEN_GUARD_SEC = 60.0
 # SHADOW 조회가 마지막으로 쓴 토큰 발급 세대 (프로세스 메모리, web.kiwoom_holdings 세대와 같은 범위).
 _LAST_TOKEN_GEN: int | None = None
 _READ_ERRORS = (KiwoomError, requests.RequestException)
@@ -347,10 +349,16 @@ def build_market_data(settings, budget: CallBudget, *, force_token: bool = False
     # 발급된 것이므로 강제하지 않는다. detached: 발급 응답을 기다리는 동안 S01 도 쓰는 발급 잠금을 쥐지 않는다.
     # 정규장에 S01 이 감시 중이면 발급(일반·강제)은 S01 몫이다: `_shared_token` 참고.
     stale = _LAST_TOKEN_GEN if force_token else None
-    entry = _shared_token(kiwoom_holdings, config, stale) if s01_watching(budget.clock()) else None
-    if entry is None:
-        entry = kiwoom_holdings.get_token_entry(ACCOUNT_PROFILE, config, client, force=stale is not None,
-                                                reason=TOKEN_REASON, stale_gen=stale, detached=True)
+    now = budget.clock()
+    if s01_watching(now) or s01_watching(now + TOKEN_OPEN_GUARD_SEC):
+        entry = _shared_token(kiwoom_holdings, config, stale)
+    else:
+        try:
+            entry = kiwoom_holdings.get_token_entry(ACCOUNT_PROFILE, config, client, force=stale is not None,
+                                                    reason=TOKEN_REASON, stale_gen=stale, detached=True,
+                                                    accept=lambda: not s01_watching(budget.clock()))
+        except kiwoom_holdings.TokenIssueSkipped as exc:
+            raise S01Yield(f"oauth: {exc}") from exc
     _LAST_TOKEN_GEN = entry.gen
     reader = ShadowReader(config, client=client, token=entry.token, token_gen=entry.gen, allow_orders=False)
     return KiwoomMarketData(reader, budget, settings, clock=budget.clock)

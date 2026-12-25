@@ -301,7 +301,8 @@ class Sim:
     """한 번의 모의. env: s01_only(승인기 끔·SHADOW 없음) / gate_off(승인기·자동매수 OFF) / gate_shadow(승인기·SHADOW)
     / *_paced(P2 조회를 S01 과 겹칠 때 늦추는 선택 기능까지 켬) / legacy_shadow(승인기 없이 SHADOW: 승인기 도입 전 코드에서만 뜻이 있다)."""
 
-    def __init__(self, env, seed, workdir, *, positions=6, triggers=2, p2=True, shadow_tickers=20, fixed_screen=False):
+    def __init__(self, env, seed, workdir, *, positions=6, triggers=2, p2=True, shadow_tickers=20, fixed_screen=False,
+                 screen=(40, 80), faults=False):
         assert env in ENVS
         self.env, self.seed = env, seed
         self.dir = Path(workdir) / f"{env}-{seed}"
@@ -314,6 +315,8 @@ class Sim:
         self.ticks, self.alerts, self.shadow_log = [], [], []
         self.lock = VirtualLock(self.k)
         self.on_tick = None
+        self.screen = screen                 # 화면 조회 간격(초). 기본값이 기준 모델이고 다른 값은 추가 스트레스에만 쓴다
+        self.lost_orders = 0                 # 응답을 잃어 UNKNOWN 이 된 주문 수
         self.fixed_screen = fixed_screen     # True: 화면 조회 시작 시각이 앞 조회가 걸린 시간과 무관하다
         self.trouble = {"read_budget": 0, "lease_lost": 0}      # C8: 조회 예산 소진, lease 상실 (예외가 만들어진 횟수)
         for i, t in enumerate(self.tickers):
@@ -325,6 +328,36 @@ class Sim:
             self.srv.confirm_delay[i] = self.rng.uniform(2, 40)
         for i in range(triggers, 2 * triggers):
             self.srv.fill_plan[i] = [(self.rng.uniform(20, 60), 10 ** 6)]
+        if faults:
+            self._faults()
+
+    def _faults(self):
+        """세 환경에 똑같이 거는 장애: 토큰 만료, 매도 주문 응답 유실(UNKNOWN), S01 조회 응답 유실, S01·화면의 429(Retry-After 90초),
+        SHADOW 응답 정체. 언제 거는지는 seed 로만 정해진다."""
+        rng = random.Random(f"{self.seed}:faults")
+        srv, done = self.srv, set()
+        at = {n: START + rng.uniform(60, 600) for n in ("expire", "read", "s01_429", "p2_429")}
+        srv.expire_at, srv.retry_after = [at["expire"]], 90
+
+        def once(name, hit):
+            if name in done or not hit:
+                return False
+            done.add(name)
+            return True
+
+        def lost(c):
+            # 짝수 seed 만: UNKNOWN 이 남으면 S01 이 SHADOW 를 끝까지 허가하지 않으므로, 홀수 seed 에서 SHADOW 가 도는 상태의 장애를 본다
+            if self.seed % 2 == 0 and once("order", c.who == "S01" and c.api == "ust20001" and c.ticker == self.tickers[0]):
+                self.lost_orders += 1
+                return True
+            return once("read", c.who == "S01" and c.api == "usa20101" and c.at >= at["read"])
+
+        def limited(c):
+            return 429 if (once("s01_429", c.who == "S01" and c.api == "usa20101" and c.at >= at["s01_429"])
+                           or once("p2_429", c.who == "P2" and c.api != "oauth" and c.at >= at["p2_429"])) else None
+        slow = random.Random(f"{self.seed}:stall")
+        srv.break_response, srv.force_status = lost, limited
+        srv.stall = lambda c: slow.uniform(2, 20) if c.who == "SHADOW" and slow.random() < 0.1 else 0.0
 
     # ── 환경 ────────────────────────────────────────────────
     def _env(self):
@@ -369,6 +402,11 @@ class Sim:
                mock.patch.object(buy_runner, "CallBudget",
                                  functools.partial(limiter.CallBudget, clock=now, sleep=self.k.sleep)),
                mock.patch.object(kh, "_TOKEN_LOCK", self.lock)]
+        from trading import kiwoom_call_gate as G
+        if hasattr(G, "in_background"):       # 뒤쪽 스레드의 일은 같은 가상 시각에 별도 작업으로 돈다
+            real = G.in_background
+            out.append(mock.patch.object(G, "in_background",
+                                         lambda job: self.k.spawn("GATE", job) or True if self.k.me() else real(job)))
         out += [mock.patch.object(kh, n, {}) for n in
                 ("_TOKEN_CACHE", "_TOKEN_GEN", "_TOKEN_ATTEMPTS", "_TOKEN_LAST_ATTEMPT", "_LAST_TOKEN")]
         return out
@@ -422,7 +460,7 @@ class Sim:
         rng = random.Random(f"{self.seed}:screen")
         due = START
         while True:
-            due = (due if self.fixed_screen else self.k.now()) + rng.uniform(40, 80)
+            due = (due if self.fixed_screen else self.k.now()) + rng.uniform(*self.screen)
             self.k.sleep(due - self.k.now())
             config = KiwoomConfig.from_profile("account1")
             c = KiwoomReadOnlyClient(config)
@@ -456,6 +494,11 @@ class Sim:
                 self.k.spawn("SHADOW", self._shadow)
             self.k.run(START + seconds)
             self.orders = self.store.orders()
+            from trading import kiwoom_call_gate as G
+            self.p2_waits = [w for g in G._GATES.values() if str(self.dir) in g.directory
+                             for w in getattr(g, "_stats", {}).get(2, {}).get("waited", ())]
+            stuck = [g.claim_error for g in G._GATES.values() if str(self.dir) in g.directory and getattr(g, "claim_error", None)]
+            assert not stuck, stuck                           # 권한을 얻지 못하면 SHADOW 없이 통과하는 빈 모의가 된다
             with sqlite3.connect(self.dir / "s01.sqlite") as db:
                 self.trouble["quote_stale"] = sum(line.count("quote_stale") for line in db.iterdump()
                                                   if line.startswith("INSERT"))
@@ -506,7 +549,18 @@ class Sim:
                 "token_wait": [w for w in self.lock.waits if w[0] == "S01"],
                 "tick_sec": [e - b for b, e, _ in self.ticks], "tick_status": sorted({o["status"] for *_, o in self.ticks}),
                 "oversold": self.oversold(), "shadow_orders": sum(c.api in ORDER_APIS for c in self.sent("SHADOW")),
-                "early_replace": self.early_replace()}
+                "early_replace": self.early_replace(), "lost_orders": self.lost_orders,
+                "shadow_at_once": self.shadow_at_once(), "p2_waits": self.p2_waits,
+                "shadow_ticks": sum(got > 0 for _, got, _ in self.shadow_log)}
+
+    def shadow_at_once(self):
+        """동시에 응답을 기다린 SHADOW 요청의 최대 수."""
+        marks = sorted((t, d) for c in self.sent("SHADOW") for t, d in ((c.at, 1), (c.done or c.at, -1)))
+        now = most = 0
+        for _, d in marks:
+            now += d
+            most = max(most, now)
+        return most
 
     def oversold(self):
         """종목별로 (체결 + 살아 있을 수 있는 잔량)이 처음 보유 10주를 넘은 순간이 있었는지."""

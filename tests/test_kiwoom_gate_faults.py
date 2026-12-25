@@ -4,9 +4,7 @@
 test_kiwoom_call_gate."""
 from __future__ import annotations
 
-import fcntl
 import logging
-import os
 import threading
 from unittest import mock
 
@@ -44,10 +42,10 @@ def test_many_stops_at_once_while_shadow_is_in_flight(tmp_path, seed):
     def run(env):
         s = Sim(env, seed, tmp_path, triggers=4, p2=False)
         for t in s.triggered:
-            s.srv.drop_at[t] = START + 107.1              # SHADOW tick(+105초) 진행 중
-        return s.run()
+            s.srv.drop_at[t] = START + 167.1              # SHADOW tick(+165초) 진행 중
+        return s.run(780)
     base, s = run("gate_off"), run("gate_shadow")
-    assert [c for c in s.sent("SHADOW") if START + 105 <= c.at < START + 118]
+    assert [c for c in s.sent("SHADOW") if START + 165 <= c.at < START + 178]
     assert timeline(s) == timeline(base)
     assert len(s.srv.orders) == 8 and assert_safe(s)["s01_429"] == base.result()["s01_429"]
 
@@ -91,33 +89,30 @@ def test_damaged_state_never_touches_s01_and_stops_shadow(tmp_path, when):
 
 
 @pytest.mark.parametrize("seed", [3, 4, 5])
-def test_stuck_lock_adds_almost_nothing_to_s01(tmp_path, monkeypatch, seed):
-    """다른 프로세스가 승인기 잠금을 쥔 채 멎었다. 승인기 때문에 기다린 시간은 tick 마다 0.1초 이하(C7), 호출마다 0.05초 이하(C6)이고
-    SHADOW 는 멈춘다. (0.04초 차이로 30초 간격 판정이 달라져 조회가 이웃 tick 으로 옮겨갈 수 있어 호출 순서는 비교하지 않는다.)"""
-    base = Sim("gate_off", seed, tmp_path, p2=False).run()
-    s = Sim("gate_shadow", seed, tmp_path, p2=False)
+def test_stuck_lock_adds_nothing_to_s01(tmp_path, monkeypatch, seed):
+    """승인기의 상태 파일 잠금이 도중에 멎었다. S01 의 모든 호출 시각이 승인기가 정상일 때와 같고 승인기 대기는 0초이며, SHADOW 는 멈춘다."""
+    monkeypatch.setattr(G, "DISK_WAIT_SEC", 0.01)
+    base = Sim("gate_off", seed, tmp_path, p2=False).run(900)
+    s = Sim("gate_shadow", seed, tmp_path, p2=False, triggers=2)
     held, waits, real = [], [], G.CallGate.before_send
 
     def measured(gate, level, api):
         ticket = real(gate, level, api)
-        waits.append((s.k.now(), ticket.waited))
+        waits.append(ticket.waited)
         return ticket
     monkeypatch.setattr(G.CallGate, "before_send", measured)
 
     def hold(s):
         if not held and s.k.now() >= START + 60:
-            fd = os.open(G.gate_for(Config)._lock_path, os.O_RDWR)
-            fcntl.flock(fd, fcntl.LOCK_EX)
-            held.append((fd, s.k.now()))
+            lock = G.gate_for(Config)._disk
+            assert lock.acquire(timeout=5)
+            held.append((lock, s.k.now()))
     s.on_tick = hold
     try:
-        s.run()
+        s.run(900)
     finally:
-        os.close(held[0][0])
-    assert 0 < max(w for _, w in waits) <= 0.05
-    assert max(sum(w for t, w in waits if b <= t <= e) for b, e, _ in s.ticks) <= 0.1
-    at, was = s.result()["at"], base.result()["at"]
-    assert at.keys() == was.keys() and max(at[k] - was[k] for k in at) < 1
+        held[0][0].release()
+    assert max(waits) == 0 and timeline(s) == timeline(base)
     assert not [c for c in s.sent("SHADOW") if c.at > held[0][1]]
     assert_safe(s)
 
@@ -136,6 +131,8 @@ class Restarting(Sim):
             super()._s01()
         except Killed:
             self.killed_at = self.k.now()
+            for gate in G._GATES.values():
+                gate.close()                              # 프로세스가 죽으면 커널이 승인 권한(포트)을 푼다
             self.k.sleep(40)
             with mock.patch.object(runner, "_LOCK", threading.Lock()), mock.patch.object(runner, "_OWNER", new_owner()), \
                     mock.patch.object(G, "_GATES", {}):
@@ -176,8 +173,8 @@ def test_shadow_resumes_only_after_restarted_s01_grants_again(tmp_path):
     normal = s.srv.send
     s.kill_when("usa20101", "before")
     armed = s.srv.send
-    s.srv.send = lambda *a, **k: (armed if s.k.now() > START + 119 else normal)(*a, **k)
-    s.run(600)
+    s.srv.send = lambda *a, **k: (armed if s.k.now() > START + 209 else normal)(*a, **k)
+    s.run(900)
     shadow = [c.at for c in s.sent("SHADOW")]
     first_tick_done = next(e for b, e, o in s.ticks if b > s.killed_at and o["status"] == "OK")
     assert [t for t in shadow if t < s.killed_at] and [t for t in shadow if t > first_tick_done]

@@ -174,7 +174,7 @@ def tokens(monkeypatch):
     seen = {}
 
     def fake_entry(profile, config, client, *, force=False, reason=None, stale_gen=None, gate=None,
-                   lock_timeout=None, detached=False):
+                   lock_timeout=None, detached=False, accept=None):
         seen.update(force=force, stale=stale_gen, timeout=config.timeout_seconds, detached=detached)
         return kh.TokenEntry("T", 7, True)
     monkeypatch.setattr(kh, "get_token_entry", fake_entry)

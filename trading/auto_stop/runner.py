@@ -16,7 +16,8 @@ from trading.auto_stop.brokers import LiveStopSellBroker, ShadowBroker
 from trading.auto_stop.engine import Engine, new_owner
 from trading.auto_stop.schema import schema_status
 from trading.auto_stop.store import EVENT_OPEN_STATES, UNRESOLVED, AutoStopStore
-from trading.kiwoom_call_gate import P1, SHADOW_GUARD_SEC, gate_for, priority
+from trading import kiwoom_call_gate
+from trading.kiwoom_call_gate import P1, SHADOW_GUARD_SEC, priority
 from trading.kiwoom_readonly import KiwoomError
 
 log = logging.getLogger(__name__)
@@ -150,24 +151,24 @@ def notifier(severity, text):
     return sent
 
 
-def _shadow_window(action):
-    """자동매수 SHADOW 가 켜져 있을 때만 승인기의 허가 시간을 바꾼다. S01 은 결과를 쓰지 않으며 어떤 실패도 S01 에 영향을
-    주지 않는다: 허가를 남기지 못하면 SHADOW 가 멈출 뿐이다."""
-    try:
-        if os.getenv("AUTO_BUY_US_RT_MODE", "").strip().upper() != "SHADOW" or S.read_access_block_reason():
-            return
-        from trading.kiwoom_readonly import KiwoomConfig
-        gate = gate_for(KiwoomConfig.from_profile(S.ACCOUNT_PROFILE))
-        if gate is not None:
-            action(gate)
-    except Exception:
-        log.warning("[자동손절] SHADOW 허가 시간 기록 실패 (SHADOW 만 멈춥니다)", exc_info=True)
+def _offer_shadow(epoch, *, started, settings, clear, next_run_at=None):
+    """tick 이 끝난 뒤 승인기의 뒤쪽 스레드에서 돈다: 승인 권한·기록을 유지하고, 자동매수 SHADOW 가 켜져 있으면 다음 S01 tick 전까지
+    허가한다. 프로필·저널을 읽으므로 S01 스레드에서 부르지 않는다. S01 은 결과를 기다리지도 쓰지도 않으며, 실패하면 SHADOW 가 멈출 뿐이다."""
+    from trading.kiwoom_readonly import KiwoomConfig
+    if S.read_access_block_reason():
+        return
+    gate = kiwoom_call_gate.gate_for(KiwoomConfig.from_profile(S.ACCOUNT_PROFILE))
+    if gate is None or not gate.keep() or os.getenv("AUTO_BUY_US_RT_MODE", "").strip().upper() != "SHADOW":
+        return
+    if clear():
+        _grant(gate, epoch, started=started, tick_sec=settings.tick_sec, next_run_at=next_run_at)
 
 
-def _grant(gate, *, started, tick_sec, next_run_at=None):
-    """다음 S01 tick 예정 SHADOW_GUARD_SEC 전까지. 예정 시각은 이른 쪽을 쓴다 (늦게 시작한 tick 이 뒤로 늘리지 않게)."""
+def _grant(gate, epoch, *, started, tick_sec, next_run_at=None):
+    """다음 S01 tick 예정 SHADOW_GUARD_SEC 전까지. 예정 시각은 이른 쪽을 쓴다 (늦게 시작한 tick 이 뒤로 늘리지 않게).
+    epoch: 이 허가를 준 tick 의 세대. 다음 tick 이 시작되면 저절로 무효가 된다."""
     planned = next_run_at() if next_run_at else None
-    gate.grant_shadow(min(started + tick_sec, planned or started + tick_sec) - SHADOW_GUARD_SEC)
+    gate.grant_shadow(min(started + tick_sec, planned or started + tick_sec) - SHADOW_GUARD_SEC, epoch)
 
 
 def _nothing_to_do(store, out) -> bool:
@@ -185,19 +186,22 @@ def auto_stop_us_tick(next_run_at=None):
     next_run_at: 다음 실행 예정 시각을 주는 함수 (SHADOW 허가 시간 계산용, 없으면 tick 주기로 계산)."""
     if not _LOCK.acquire(blocking=False):
         return {"status": "BUSY"}
-    started = time.time()
     try:
-        _shadow_window(lambda gate: gate.revoke_shadow())
+        epoch, started = kiwoom_call_gate.s01_started(), time.time()       # 앞선 SHADOW 허가는 여기서 모두 무효가 된다 (메모리)
         with priority(P1):
             out, settings, clear = _tick()
-        _shadow_window(lambda gate: clear() and _grant(gate, started=started, tick_sec=settings.tick_sec,
-                                                       next_run_at=next_run_at))
+        if kiwoom_call_gate.enabled():
+            kiwoom_call_gate.in_background(lambda: _offer_shadow(epoch, started=started, settings=settings, clear=clear,
+                                                                 next_run_at=next_run_at))
         return out
     except Exception:
         log.error("[자동손절] tick 실패", exc_info=True)
         return {"status": "ERROR"}
     finally:
-        _LOCK.release()
+        try:
+            kiwoom_call_gate.s01_finished()
+        finally:
+            _LOCK.release()
 
 
 def _tick():
