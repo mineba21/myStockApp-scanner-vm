@@ -94,7 +94,12 @@ AUTO_STOP_JOB_ID = "auto_stop_us_tick"
 
 def _run_auto_stop():
     from trading.auto_stop.runner import auto_stop_us_tick
-    auto_stop_us_tick()
+    auto_stop_us_tick(next_run_at=_next_auto_stop_run)
+
+
+def _next_auto_stop_run() -> float | None:
+    job = _sched.get_job(AUTO_STOP_JOB_ID) if _sched else None
+    return job.next_run_time.timestamp() if job and job.next_run_time else None
 
 
 def _add_auto_stop_job(scheduler) -> None:

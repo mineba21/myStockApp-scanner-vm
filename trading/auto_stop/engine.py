@@ -36,6 +36,7 @@ from trading.auto_stop.store import (UNRESOLVED, ClaimRefused, LeaseLost, Scanne
                                      final_evidence)
 from trading.auto_stop.verify_lock import verify_block_db
 from trading.auto_stop.us_calendar import market_clock, ny_date, session_for
+from trading.kiwoom_call_gate import P0, priority
 from trading.kiwoom_orders import OrderRejected, OrderUnknown
 from trading.kiwoom_readonly import KiwoomError
 
@@ -756,6 +757,7 @@ class Engine:
                             f"[자동손절 CANCEL_UNKNOWN] {o['ticker']} 취소 요청 중 중단 — 자동 재시도하지 않습니다.")
 
     # ── 2. 주문 대조 (mode 는 주문 행 기준) ──────────────────────
+    @priority(P0)
     def _reconcile_all(self, force=False):
         for o in self.store.orders(states=UNRESOLVED):
             if o["state"] in ("SENDING", "CANCEL_SENDING"):
@@ -1918,6 +1920,7 @@ class Engine:
                 return f"체결 수량 불일치 (저널 {journal_filled}, 브로커 {filled})"
         return None
 
+    @priority(P0)                          # 주문 직전 잔고·주문내역·시세와 매도 전송 (키움 호출 등급 표시만)
     def _send(self, mc, ev, pos):
         mode, now = ev["mode"], self.now()
         fresh_ev, fresh_pos = self.store.event(ev["id"]), self.store.position(pos["id"])
@@ -2093,6 +2096,7 @@ class Engine:
         self._alert(f"order:{order['id']}:unknown", "URGENT",
                     f"[자동손절 UNKNOWN] {order['ticker']} {why} — 자동 재전송하지 않습니다. 증권사 주문내역 대조가 필요합니다.")
 
+    @priority(P0)
     def _maybe_replace(self, mc, ev, pos, o):
         if o["state"] not in ("SUBMITTED", "PARTIAL_FILLED") or not o["sent_at"]:
             return

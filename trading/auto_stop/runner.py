@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import contextvars
 import logging
+import os
 import threading
 import time
 
@@ -14,7 +15,8 @@ from trading.auto_stop import settings as S
 from trading.auto_stop.brokers import LiveStopSellBroker, ShadowBroker
 from trading.auto_stop.engine import Engine, new_owner
 from trading.auto_stop.schema import schema_status
-from trading.auto_stop.store import AutoStopStore
+from trading.auto_stop.store import EVENT_OPEN_STATES, UNRESOLVED, AutoStopStore
+from trading.kiwoom_call_gate import P1, SHADOW_GUARD_SEC, gate_for, priority
 from trading.kiwoom_readonly import KiwoomError
 
 log = logging.getLogger(__name__)
@@ -148,21 +150,66 @@ def notifier(severity, text):
     return sent
 
 
-def auto_stop_us_tick():
-    """APScheduler 작업. 같은 프로세스 안의 중복 실행은 잠금으로, 프로세스 간은 lease 로 막는다."""
+def _shadow_window(action):
+    """자동매수 SHADOW 가 켜져 있을 때만 승인기의 허가 시간을 바꾼다. S01 은 결과를 쓰지 않으며 어떤 실패도 S01 에 영향을
+    주지 않는다: 허가를 남기지 못하면 SHADOW 가 멈출 뿐이다."""
+    try:
+        if os.getenv("AUTO_BUY_US_RT_MODE", "").strip().upper() != "SHADOW" or S.read_access_block_reason():
+            return
+        from trading.kiwoom_readonly import KiwoomConfig
+        gate = gate_for(KiwoomConfig.from_profile(S.ACCOUNT_PROFILE))
+        if gate is not None:
+            action(gate)
+    except Exception:
+        log.warning("[자동손절] SHADOW 허가 시간 기록 실패 (SHADOW 만 멈춥니다)", exc_info=True)
+
+
+def _grant(gate, *, started, tick_sec, next_run_at=None):
+    """다음 S01 tick 예정 SHADOW_GUARD_SEC 전까지. 예정 시각은 이른 쪽을 쓴다 (늦게 시작한 tick 이 뒤로 늘리지 않게)."""
+    planned = next_run_at() if next_run_at else None
+    gate.grant_shadow(min(started + tick_sec, planned or started + tick_sec) - SHADOW_GUARD_SEC)
+
+
+def _nothing_to_do(store, out) -> bool:
+    """S01 에 진행 중인 주문·청산·장애 보류·인증 장애가 없는지. LIVE 만 본다 (가상 주문은 주문 TR 을 쓰지 않는다)."""
+    if out.get("status") != "OK" or out.get("hold") or out.get("schema_block"):
+        return False
+    if (store.runtime_get(f"auth_state:{S.ACCOUNT_PROFILE}") or {}).get("open"):
+        return False
+    return not (store.orders(states=UNRESOLVED, mode="LIVE") or store.events(states=EVENT_OPEN_STATES, mode="LIVE")
+                or store.positions(mode="LIVE", states=("EXITING",)))
+
+
+def auto_stop_us_tick(next_run_at=None):
+    """APScheduler 작업. 같은 프로세스 안의 중복 실행은 잠금으로, 프로세스 간은 lease 로 막는다.
+    next_run_at: 다음 실행 예정 시각을 주는 함수 (SHADOW 허가 시간 계산용, 없으면 tick 주기로 계산)."""
     if not _LOCK.acquire(blocking=False):
         return {"status": "BUSY"}
+    started = time.time()
     try:
-        settings = S.Settings.from_env()
-        if not settings.journal_path:
-            return {"status": "NO_JOURNAL"}
-        go, block, st = schema_gate(settings)
-        if not go:
-            return {"status": "SCHEMA_NOT_READY", "mode": settings.mode, "schema_error": st["schema_error"]}
-        return Engine(AutoStopStore(settings.journal_path), broker_factory, owner=_OWNER, notifier=notifier,
-                      schema_block=block).tick()
+        _shadow_window(lambda gate: gate.revoke_shadow())
+        with priority(P1):
+            out, settings, clear = _tick()
+        _shadow_window(lambda gate: clear() and _grant(gate, started=started, tick_sec=settings.tick_sec,
+                                                       next_run_at=next_run_at))
+        return out
     except Exception:
         log.error("[자동손절] tick 실패", exc_info=True)
         return {"status": "ERROR"}
     finally:
         _LOCK.release()
+
+
+def _tick():
+    """(결과, 설정, SHADOW 허가 조건을 확인하는 함수)."""
+    settings = S.Settings.from_env()
+    if not settings.journal_path:
+        return {"status": "NO_JOURNAL"}, settings, lambda: False
+    go, block, st = schema_gate(settings)
+    if not go:
+        unused = settings.mode == "OFF" and not st["auto_stop_objects"] and not st["live_unresolved_orders"]
+        return ({"status": "SCHEMA_NOT_READY", "mode": settings.mode, "schema_error": st["schema_error"]}, settings,
+                lambda: unused)
+    store = AutoStopStore(settings.journal_path)
+    out = Engine(store, broker_factory, owner=_OWNER, notifier=notifier, schema_block=block).tick()
+    return out, settings, lambda: _nothing_to_do(store, out)
