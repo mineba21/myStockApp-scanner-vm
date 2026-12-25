@@ -162,6 +162,15 @@ class Call:
     status: int = 0
     done: float | None = None
     body: dict = field(default_factory=dict)
+    level: int | None = None              # 승인기 등급 (호출 흐름의 값)
+
+
+def _level():
+    try:
+        from trading.kiwoom_call_gate import _LEVEL
+    except ImportError:
+        return None
+    return _LEVEL.get()
 
 
 class Server:
@@ -202,7 +211,7 @@ class Server:
     def send(self, adapter, request, **kw):
         api = request.headers.get("api-id") or "oauth"
         body = json.loads(request.body) if request.body else {}
-        call = Call(self.k.now(), self.k.me() or "?", api, body.get("stk_cd", ""), body=body)
+        call = Call(self.k.now(), self.k.me() or "?", api, body.get("stk_cd", ""), body=body, level=_level())
         self.calls.append(call)
         latency = self._latency(call)
         group = [c for c in self.calls if (c.api in ORDER_APIS) == (api in ORDER_APIS)

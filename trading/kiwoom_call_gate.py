@@ -150,7 +150,7 @@ class CallGate:
         self._local = threading.Lock()              # 아래 메모리 값
         self._pending = _new_pending()
         self._degraded_until = -math.inf
-        self._slot_fd: int | None = None
+        self._slot = threading.local()              # SHADOW 자리: 승인받은 스레드만 푼다
         self._stats: dict[int, dict] = {}
         self._logged_at = _mono()
 
@@ -365,10 +365,11 @@ class CallGate:
                 raise
             log.warning("[호출 승인기] 내부 오류로 SHADOW 를 보내지 않습니다", exc_info=True)
             raise ShadowRefused(f"승인기 내부 오류: {type(exc).__name__}") from exc
-        self._slot_fd = fd
+        self._slot.fd = fd
 
     def release_shadow(self) -> None:
-        fd, self._slot_fd = self._slot_fd, None
+        """이 스레드가 쥔 자리를 푼다. 쥔 것이 없으면(거부됐거나 다른 스레드의 자리) 아무 일도 하지 않는다."""
+        fd, self._slot.fd = getattr(self._slot, "fd", None), None
         _unlock_close(fd)
 
     def grant_shadow(self, until: float) -> None:
