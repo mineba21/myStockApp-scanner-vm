@@ -13,7 +13,7 @@ import time
 from trading.auto_buy_us import notify, report
 from trading.auto_buy_us.engine import Engine
 from trading.auto_buy_us.limiter import CallBudget
-from trading.auto_buy_us.market import build_market_data
+from trading.auto_buy_us.market import build_market_data, gate_blockers
 from trading.auto_buy_us.s01_guard import s01_tick_active
 from trading.auto_buy_us.schema import schema_status
 from trading.auto_buy_us.settings import Settings
@@ -84,6 +84,15 @@ def _schema_notice(key, severity, text):
         log.warning("%s스키마 알림 전송 실패", PREFIX, exc_info=True)
 
 
+def _gate_notice() -> None:
+    """공통 승인기가 운영자 조치 전까지 SHADOW 를 막는 사유를 하루 한 번 알린다. 실패해도 tick 에 영향이 없다."""
+    try:
+        for key, text in gate_blockers().items():
+            _schema_notice(f"gate:{key}", "WARN", f"키움 호출 승인기가 SHADOW 조회를 막고 있습니다: {text}")
+    except Exception:
+        log.warning("%s승인기 상태 확인 실패", PREFIX, exc_info=True)
+
+
 def auto_buy_us_tick() -> dict:
     """APScheduler 작업. 같은 프로세스의 중복 실행은 `_LOCK` 으로, 프로세스 간은 수명 flock(WorkerLock)으로 막는다."""
     if not _LOCK.acquire(blocking=False):
@@ -103,6 +112,7 @@ def auto_buy_us_tick() -> dict:
                            f"저널 스키마가 준비되지 않아 SHADOW 를 건너뜁니다 ({st['schema_error']}). "
                            "배포 작업 'python -m scripts.auto_buy_us_journal_migrate' 가 필요합니다.")
             return {"status": "SCHEMA_NOT_READY", "schema_error": st["schema_error"]}
+        _gate_notice()
         from database.models import SessionLocal
         out = Engine(Store(settings.journal_path),
                      lambda budget, force: build_market_data(settings, budget, force_token=force),

@@ -538,6 +538,22 @@ def shadow_gate(config):
     return gate_for(config) or _ClosedGate()
 
 
+def shadow_blockers(config) -> dict[str, str]:
+    """운영자가 풀어야 SHADOW 가 나갈 수 있는 사유 (저절로 풀리는 허가 시간·쿨다운은 넣지 않는다). 읽기만 한다."""
+    gate = gate_for(config)
+    if gate is None:
+        return {"off": f"공통 호출 승인기가 꺼져 있습니다 ({ENV_SWITCH}=OFF)."}
+    out = {}
+    if os.getenv(ENV_EXCLUSIVE, "").strip().lower() != gate.app_fingerprint:
+        out["exclusive"] = f"이 App Key 를 승인기 밖에서 쓰는 곳이 없다는 확인({ENV_EXCLUSIVE})이 없습니다."
+    try:
+        if gate.status()["damaged"]:
+            out["damaged"] = "승인기 공유 상태가 손상됐습니다. 원인을 확인한 뒤 clear-damage 로 풀어야 합니다."
+    except (OSError, _Unavailable) as exc:
+        out["unreadable"] = f"승인기 공유 상태를 읽을 수 없습니다 ({type(exc).__name__})."
+    return out
+
+
 class _GateAdapter(HTTPAdapter):
     """실제 전송 직전에 기록한다. 재시도 설정은 requests 기본(0회) 그대로다."""
 

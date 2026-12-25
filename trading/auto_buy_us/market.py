@@ -24,7 +24,7 @@ from trading.auto_stop.brokers import (US_EXCHANGES, BalanceUnavailable, LiveSto
                                        _parse_orderbook)
 from trading.auto_stop.quotes import validate
 from trading.auto_stop.us_calendar import market_clock
-from trading.kiwoom_call_gate import shadow_gate
+from trading import kiwoom_call_gate
 from trading.kiwoom_readonly import KiwoomConfig, KiwoomError, KiwoomReadOnlyClient
 
 QUOTE_SOURCE = "KIWOOM_USA20101"
@@ -317,6 +317,19 @@ def _shared_token(kh, config, stale: int | None):
     raise S01Yield("oauth: 정규장 S01 감시 중이라 토큰을 발급하지 않고 공용 캐시가 갱신되기를 기다립니다.")
 
 
+def gate_blockers() -> dict[str, str]:
+    """공통 승인기가 SHADOW 를 막고 있어 운영자 조치가 필요한 사유."""
+    return kiwoom_call_gate.shadow_blockers(KiwoomConfig.from_profile(ACCOUNT_PROFILE))
+
+
+def gate_status() -> dict:
+    """모니터용 승인기 상태 (키움 호출 없음)."""
+    gate = kiwoom_call_gate.gate_for(KiwoomConfig.from_profile(ACCOUNT_PROFILE))
+    blockers = gate_blockers()
+    status = gate.status() if gate is not None and "unreadable" not in blockers else {}
+    return {"blockers": blockers, **status}
+
+
 def build_market_data(settings, budget: CallBudget, *, force_token: bool = False) -> KiwoomMarketData:
     """tick 마다 새 조회 어댑터를 만든다. 전용 세션이라 S01 의 세션 객체와 공유하지 않는다."""
     from trading.auto_stop.settings import read_access_block_reason
@@ -327,7 +340,7 @@ def build_market_data(settings, budget: CallBudget, *, force_token: bool = False
     global _LAST_TOKEN_GEN
     config = KiwoomConfig.from_profile(ACCOUNT_PROFILE)
     config = dataclasses.replace(config, timeout_seconds=min(config.timeout_seconds, SHADOW_HTTP_TIMEOUT_SEC))
-    budget.gate = shadow_gate(config)
+    budget.gate = kiwoom_call_gate.shadow_gate(config)
     client = _OrderbookClient(config, session=ThrottledSession(budget))
     # 강제 재발급은 SHADOW 가 실제로 쓴 토큰 세대를 stale_gen 으로 넘긴다: S01 등 다른 경로가 이미 새 세대를 발급했으면
     # 발급하지 않고 그 토큰을 쓴다. 이 프로세스에서 쓴 세대를 모르면(재시작 직후) 캐시 토큰은 무효 관측 이후에
