@@ -175,7 +175,7 @@ def test_429_received_by_shadow_is_shared_with_every_process(tmp_path):
     s.srv.force_status = lambda c: 429 if c.who == "SHADOW" else None
     s.run(150)
     (call,) = s.sent("SHADOW")
-    with mock.patch.dict("os.environ", {"KIWOOM_CALL_GATE_DIR": str(s.dir / "gate")}):
+    with mock.patch.dict("os.environ", {"KIWOOM_CALL_GATE": "ON", "KIWOOM_CALL_GATE_DIR": str(s.dir / "gate")}):
         status = G.gate_for(Config).status()
     assert status["http_429"] == 1 and status["cooldown_until"] == pytest.approx(call.done + 200, abs=0.01)
 
@@ -226,6 +226,7 @@ def test_refused_thread_does_not_free_another_threads_slot(tmp_path, monkeypatch
 
     from trading.auto_buy_us.limiter import CallBudget, S01Yield, ThrottledSession
     from trading.auto_buy_us.settings import Settings
+    monkeypatch.setenv("KIWOOM_CALL_GATE", "ON")
     monkeypatch.setenv("KIWOOM_CALL_GATE_DIR", str(tmp_path / "gate"))
     monkeypatch.setenv("KIWOOM_GATE_EXCLUSIVE_KEY", G.fingerprint(APP_KEY))
     gate = G.gate_for(Config)
