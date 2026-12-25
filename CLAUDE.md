@@ -44,4 +44,4 @@ FastAPI 앱(`web/app.py`) + APScheduler(`scheduler.py`) 단일 프로세스. Wei
 
 ## 테스트 격리
 
-`tests/conftest.py`가 import 순서에 의존해 운영 `.env` 값을 덮어쓴다(임시 SQLite, 알림·주문·토큰 비활성). 운영 DB에 바인딩되면 세션 픽스처가 실패한다. 새 테스트에서 `config`/`database.models`를 conftest보다 먼저 import하지 말고, 외부 호출(키움, 섹터 공급자, Slack)은 모킹한다. 섹터 공급자 자체를 테스트할 때만 `@pytest.mark.sector_providers`를 쓴다.
+`tests/conftest.py`가 import 순서에 의존해 `load_dotenv()`를 막고(운영 `.env`를 읽지 않음) 셸의 운영 값을 덮어쓴다(임시 SQLite, 알림·주문·토큰 비활성). 운영 DB에 바인딩되면 세션 픽스처가 실패한다. 새 테스트에서 `config`/`database.models`를 conftest보다 먼저 import하지 말고, 외부 호출(키움, 섹터 공급자, Slack)은 모킹한다. 섹터 공급자 자체를 테스트할 때만 `@pytest.mark.sector_providers`를 쓴다.
