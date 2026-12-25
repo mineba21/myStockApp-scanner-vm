@@ -39,7 +39,7 @@
 | `trading/auto_stop/engine.py` | 상태 머신(tick) |
 | `trading/auto_stop/brokers.py` | `LiveStopSellBroker`(account1 실계좌 전용), `ShadowBroker`(가상 주문) |
 | `trading/auto_stop/service.py` | 등록, 일시중지, 해제, LIVE 전환, UNKNOWN 증거 해제, 헬스 |
-| `trading/auto_stop/runner.py` | 스케줄러 진입점, 실 브로커 조립, Slack/Telegram 알림. 자동매수 SHADOW가 켜져 있으면 tick 앞뒤로 공통 호출 승인기의 허가를 회수·부여한다(실패해도 S01에 영향 없음, `docs/kiwoom_call_gate.md`) |
+| `trading/auto_stop/runner.py` | 스케줄러 진입점, 실 브로커 조립, Slack/Telegram 알림. 공통 호출 승인기가 켜져 있으면 tick 시작을 메모리에 표시하고, 끝난 뒤 뒤쪽 스레드에 SHADOW 허가를 맡긴다(기다리지 않음, 실패해도 S01에 영향 없음, `docs/kiwoom_call_gate.md`) |
 | `web/auto_stop_api.py` | `/api/auto-stop/*` (`SITES_API_KEY` 인증) |
 | `scheduler.py` | 30초 `IntervalTrigger` 작업 1개(`auto_stop_us_tick`, `max_instances=1`, coalesce) |
 

@@ -13,7 +13,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 - 스캐너 후보 매수(account1 미국, account4 국내): `docs/scanner_buy_orders.md`. 시장별 전송 스위치를 유지한다.
 - account1 미국 S01 자동 손절: `docs/auto_stop_sell.md`. AGENTS.md의 제한적 예외(취소 확정 후 잔여 재주문)는 이 기능에만 적용한다. 기본 `AUTO_STOP_US_MODE=OFF`, `AUTO_STOP_US_REPLACE_ENABLED=false`. 저널 스키마는 저널 전용 Alembic(`trading/auto_stop/journal_migrations`)을 배포 작업으로만 실행하며 운영 DB Alembic과 분리한다.
 - account1 미국 자동매수 LIVE-Oriented SHADOW: `docs/auto_buy_us_shadow.md`(VM 배포안 `docs/auto_buy_us_vm_deploy.md`). 기본 `AUTO_BUY_US_RT_MODE=OFF`, OFF/SHADOW 만(LIVE 거부), 주문 TR 미호출. 저널은 `scripts.auto_buy_us_journal_migrate` 로만 만들고 런타임에서 DDL을 실행하지 않는다.
-- 키움 공통 호출 승인기(App Key 단위 P0~P3): `docs/kiwoom_call_gate.md`. 기본 `KIWOOM_CALL_GATE=OFF`. 키움 클라이언트는 기본 세션(`GatedSession`)을 쓰고, 승인기에 재시도·대기를 더하지 않는다.
+- 키움 공통 호출 승인기(App Key 단위 P0~P3): `docs/kiwoom_call_gate.md`. 기본 `KIWOOM_CALL_GATE=OFF`. 키움 클라이언트는 기본 세션(`GatedSession`)을 쓰고, 승인기에 재시도·대기를 더하지 않는다. S01 경로(tick·P0·P1 전송)에 승인기의 디스크·잠금·응답 대기를 넣지 않고, 허가를 파일에 쓰지 않는다.
 - 모의투자 준비: `docs/kiwoom_step1_research.md`.
 - 테스트를 위해 실주문이나 운영 DB를 쓰지 않는다. 배포 성공과 실제 주문 기능 완성을 구분해 보고하고, 미검증 체결·현금을 성공으로 간주하지 않는다.
 
