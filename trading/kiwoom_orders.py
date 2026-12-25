@@ -4,6 +4,7 @@ from __future__ import annotations
 from decimal import Decimal, InvalidOperation
 from typing import Any
 import requests
+from trading.kiwoom_call_gate import GatedSession
 from trading.kiwoom_readonly import KiwoomConfig, KiwoomError
 
 US_ORDER_PATH = "/api/us/ordr"
@@ -27,7 +28,7 @@ class OrderRejected(KiwoomError):
 class KiwoomOrderClient:
     def __init__(self, config: KiwoomConfig, session: requests.Session | None = None):
         self.config = config
-        self.session = session or requests.Session()
+        self.session = session or GatedSession(config)
 
     def sell_us_limit(self, token: str, *, exchange: str, ticker: str,
                       quantity: int, price: float) -> dict[str, Any]:

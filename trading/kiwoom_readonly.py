@@ -17,6 +17,8 @@ from typing import Any
 import requests
 from dotenv import load_dotenv
 
+from trading.kiwoom_call_gate import GatedSession
+
 
 TOKEN_PATH = "/oauth2/token"
 BALANCE_PATH = "/api/dostk/acnt"
@@ -141,7 +143,7 @@ class KiwoomReadOnlyClient:
         session: requests.Session | None = None,
     ) -> None:
         self.config = config
-        self.session = session or requests.Session()
+        self.session = session or GatedSession(config)
 
     def issue_token(self) -> dict[str, Any]:
         response = self.session.post(

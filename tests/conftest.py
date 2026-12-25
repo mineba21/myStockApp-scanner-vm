@@ -53,6 +53,10 @@ _FORCED = {
     "AUTO_STOP_US_REPLACE_ENABLED": "false",
     "ALLOCATION_JOURNAL_PATH": os.path.join(_TMPDIR, "allocation.sqlite"),
     "ALLOCATION_LIQUIDATION_SCOPE": "",
+    # 키움 호출 승인기의 공유 상태를 운영 폴더와 섞지 않는다. SHADOW 는 확인 값이 없으면 한 건도 보내지 못한다.
+    "KIWOOM_CALL_GATE":        "ON",
+    "KIWOOM_CALL_GATE_DIR":    os.path.join(_TMPDIR, "kiwoom_gate"),
+    "KIWOOM_GATE_EXCLUSIVE_KEY": "",
     # 홈 디렉터리의 실제 캐시/자격증명 파일을 건드리지 않도록.
     "KIWOOM_SELL_CACHE_FILE":  os.path.join(_TMPDIR, "kiwoom_sell_analysis.json"),
     "KIWOOM_PROFILES_FILE":    os.path.join(_TMPDIR, "kiwoom_profiles.json"),
