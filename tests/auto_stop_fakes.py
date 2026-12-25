@@ -106,7 +106,7 @@ class FakeBroker:
         n = str(1000 + len(self.sells))
         self.sells.append({"ticker": ticker, "qty": qty, "price": price, "number": n})
         self.rows[n] = {"order_number": n, "ticker": ticker, "side": "SELL", "quantity": qty,
-                        "state": "OPEN", "filled_quantity": 0, "remaining_quantity": qty}
+                        "state": "OPEN", "filled_quantity": 0, "remaining_quantity": qty, "cancelled_quantity": 0}
         return {"order_number": n}
 
     def cancel(self, ticker, exchange, number):
@@ -122,6 +122,7 @@ class FakeBroker:
         delta = filled - row["filled_quantity"]
         row["filled_quantity"] = filled
         row["remaining_quantity"] = 0 if state == "CANCELLED" else q - filled
+        row["cancelled_quantity"] = q - filled if state == "CANCELLED" else 0
         row["state"] = state or ("FILLED" if filled == q else "PARTIAL" if filled else "OPEN")
         held = self.holding[row["ticker"]]          # 체결분만큼 실제 잔고도 줄어든다
         held["qty"] -= delta
