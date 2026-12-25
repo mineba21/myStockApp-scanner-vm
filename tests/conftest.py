@@ -9,9 +9,9 @@
   * 모킹 없이 ``send_slack_message()`` 를 부르는 테스트가 **실제 채널로
     메시지를 보낸다**.
 
-이 파일은 그 격리를 명령줄 대신 자동으로 건다. ``load_dotenv()`` 는
-기존 환경변수를 덮어쓰지 않으므로(``override=False``), 여기서 미리
-넣어둔 값이 ``.env`` 를 이긴다.
+이 파일은 그 격리를 명령줄 대신 자동으로 건다. 테스트 중에는
+``load_dotenv()`` 를 막아 ``.env`` 를 아예 읽지 않고, 셸에서 넘어온
+값은 아래 ``_FORCED`` 로 덮어쓴다.
 
 **import 순서가 핵심이다.** pytest 는 테스트 모듈보다 conftest 를 먼저
 import 하므로, 아래 모듈 레벨 코드가 ``config`` / ``database.models``
@@ -24,6 +24,7 @@ import shutil
 import sys
 import tempfile
 
+import dotenv
 import pytest
 
 _TMPDIR = tempfile.mkdtemp(prefix="mystockapp-tests-")
@@ -56,6 +57,10 @@ _FORCED = {
     "KIWOOM_PROFILES_FILE":    os.path.join(_TMPDIR, "kiwoom_profiles.json"),
 }
 os.environ.update(_FORCED)
+
+# _FORCED 에 없는 키(AGENT_*, AUTO_STOP_US_VERIFIED_CONTRACTS 등)도 .env 에서 들어오지 않게 한다. 테스트가 환경변수를
+# 지운 뒤 config 를 다시 읽어도 마찬가지다. 앱 모듈이 load_dotenv 를 import 하기 전에 바꿔야 한다.
+dotenv.load_dotenv = lambda *args, **kwargs: False
 
 # conftest 보다 먼저 config 를 읽은 플러그인이 있었다면 지금 값으로 다시 읽는다.
 if "config" in sys.modules:
