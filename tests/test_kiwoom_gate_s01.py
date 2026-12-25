@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import logging
 import time
+from unittest import mock
 
 import pytest
 
@@ -132,7 +133,20 @@ def test_grant_never_outlives_the_scheduler_plan(monkeypatch):
     runner._grant(Gate(), started=now, tick_sec=30, next_run_at=lambda: now + 25)
     runner._grant(Gate(), started=now, tick_sec=30, next_run_at=None)
     runner._grant(Gate(), started=now, tick_sec=30, next_run_at=lambda: None)
-    assert got == pytest.approx([now + 23, now + 28, now + 28])
+    assert [round(t - now, 3) for t in got] == [23, 28, 28]
+
+
+def test_grant_is_withdrawn_as_soon_as_a_tick_starts(tmp_path):
+    """예정보다 일찍 시작한 tick 에서도 앞선 허가가 남아 있지 않다."""
+    s = sim(tmp_path, triggers=0, p2=False)
+    seen = []
+
+    def early(s):
+        G.gate_for(Config).grant_shadow(s.k.now() + 50)            # 다음 tick 까지 이어지는 허가
+    s.on_tick = early
+    s.srv.force_status = lambda c: seen.append(G.gate_for(Config).status()["grant"]) if c.who == "S01" else None
+    s.run(200)
+    assert len(seen) > 10 and set(seen) == {None}
 
 
 # ── 429 ──────────────────────────────────────────────────────
@@ -152,6 +166,18 @@ def test_429_seen_by_anyone_stops_shadow(tmp_path, who, retry_after, block):
     t = hit[0].done
     assert not [c for c in s.sent("SHADOW") if t <= c.at < t + block - 1]
     assert [c for c in s.sent("SHADOW") if c.at > t + block]
+
+
+def test_429_received_by_shadow_is_shared_with_every_process(tmp_path):
+    """SHADOW 자신이 받은 429 도 같은 App Key 의 관측이다: 공유 상태에 남아 다른 프로세스의 SHADOW 도 막는다."""
+    s = sim(tmp_path, triggers=0, p2=False)
+    s.srv.retry_after = 200
+    s.srv.force_status = lambda c: 429 if c.who == "SHADOW" else None
+    s.run(150)
+    (call,) = s.sent("SHADOW")
+    with mock.patch.dict("os.environ", {"KIWOOM_CALL_GATE_DIR": str(s.dir / "gate")}):
+        status = G.gate_for(Config).status()
+    assert status["http_429"] == 1 and status["cooldown_until"] == pytest.approx(call.done + 200, abs=0.01)
 
 
 # ── 토큰 ─────────────────────────────────────────────────────
