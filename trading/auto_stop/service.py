@@ -184,12 +184,11 @@ def disable(store, pid, *, now=None, actor="web") -> dict:
     if _has_unresolved(store, pid):
         raise Refused("미확정 주문이 있어 해제할 수 없습니다. 일시중지 후 주문이 종료되면 해제하세요.")
     record_watch_end(store, pos["mode"], pos, now)          # 관리 종료: 감시 종료 시점 상태 근거
-    if not store.update_position(pid, now, expect_states=("ACTIVE", "EXITING", "NEEDS_REVIEW"),
-                                 state="DISABLED", auto_paused=1):
+    result = store.disable_position(pid, now, expect_states=("ACTIVE", "EXITING", "NEEDS_REVIEW"), reason="사용자 해제")
+    if result == "UNRESOLVED":
+        raise Refused("방금 매도 주문이 전송되어 해제하지 못했습니다. 주문이 종료된 뒤 다시 해제하세요.")
+    if result != "OK":
         raise Refused("상태가 바뀌어 해제하지 못했습니다. 새로고침 후 다시 시도하세요.")
-    for e in store.events():
-        if e["position_id"] == pid and e["state"] in ("OPEN", "CARRY_OVER", "NEEDS_REVIEW"):
-            store.update_event(e["id"], now, state="DONE", review_reason="사용자 해제")
     # 이전 상태·마지막 수정 시각을 남긴다: ACTIVE 에서 바로 해제한 경우만 이 시각이 최초 감시 종료다.
     store.audit(now, actor, "disable", pid, {"prev_state": pos["state"], "prev_updated_at": pos["updated_at"]})
     return store.position(pid)
@@ -278,6 +277,18 @@ def resolve_unknown(store, broker, order_id, *, order_number: str | None, confir
         raise Refused("증권사 주문내역을 조회하지 못했습니다. 상태는 바뀌지 않았습니다.") from exc
     if row is None:
         raise Refused("증권사 주문내역에서 종목·방향·수량·가격·시각이 모두 일치하는 주문을 찾지 못했습니다.")
+    owner = store.position(store.event(full["exit_event_id"])["position_id"])
+    row = alternative.own_cancel_row(full, owner, row)
+    if alternative.cancel_unproven(full, owner, row):
+        # 거부된 요청의 주문번호는 저장하지 않는다. 번호 없는 주문은 자동 대조 대상이 아니므로 다시 해제해야 반영된다.
+        raise Refused(f"체결 {row['filled_quantity']}주와 취소 수량의 합이 주문 수량과 맞지 않습니다. 체결 반영이 늦을 수 "
+                      "있어 해제하지 않습니다. " + ("계속 자동으로 대조합니다." if o["order_number"] else
+                      "이 주문은 주문번호가 기록되지 않아 자동으로 대조되지 않습니다. 키움 앱에서 체결 수량을 확인한 뒤 "
+                      "다시 해제하세요."))
+    if o["state"] == "CANCEL_UNKNOWN" and alternative.tagged(owner) and row["state"] in ("OPEN", "PARTIAL"):
+        # 일반 접수 상태로 되돌리면 늦게 처리된 취소를 외부 취소로 읽어 취소 증거 검사를 건너뛴다.
+        raise Refused("원주문이 아직 미체결로 보입니다. 취소 결과를 알 수 없어 해제하지 않고 계속 대조합니다. "
+                      "키움 앱에서 원주문을 확인하세요.")
     target = {"FILLED": "FILLED", "CANCELLED": "CANCELLED", "REJECTED": "REJECTED",
               "OPEN": "SUBMITTED", "PARTIAL": "PARTIAL_FILLED"}.get(row["state"])
     if target is None:
@@ -329,6 +340,10 @@ def health(store, settings=None, now=None) -> dict:
         "verified_contracts": sorted(settings.verified_contracts),
         "sell_alternative": settings.sell_alternative == alternative.SCOPE,
         "direct_sell_verified": settings.verified("UST20001_SELL"),
+        "replace_alternative": settings.replace_alternative == alternative.REPLACE_SCOPE,
+        "alternative_replace_block_reason": (settings.alternative_replace_block_reason()
+                                             if settings.sell_alternative else None),
+        "direct_cancel_verified": settings.verified("UST20003_PARTIAL_CANCEL"),
         "missing_live_contracts": [c for c in S.LIVE_REQUIRED if not settings.verified(c)],
         "missing_replace_contracts": [c for c in S.REPLACE_REQUIRED if not settings.verified(c)],
         "live_qty_cap": settings.live_qty_cap(),

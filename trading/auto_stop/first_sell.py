@@ -8,7 +8,7 @@ from decimal import Decimal
 
 from trading.auto_stop import settings
 from trading.auto_stop.us_calendar import ny_date
-from trading.kiwoom_execution_evidence import KST, ExecutionEvidence, order_number
+from trading.kiwoom_execution_evidence import KST, ExecutionEvidence, order_number, quantity
 from trading.kiwoom_readonly import KiwoomError
 
 HEADER = "[S01 최초 매도 대조]"
@@ -23,11 +23,20 @@ def _price(value):
 
 
 class StopEvidence(ExecutionEvidence):
-    """기존 ust21150 조회의 같은 행에서만 체결단가·시각을 보존. 상태 판정은 변경하지 않는다."""
+    """기존 ust21150 조회의 같은 행에서 체결단가·시각과 취소 수량을 보존한다 (자동손절 전용, 공용 정규화는 그대로).
+
+    상태 이름은 바꾸지 않는다. 부분체결 뒤 취소된 원주문이 '무효주문'으로 와서 REJECTED 가 되더라도 체결+취소=주문·잔여 0·
+    정정 0 이면 void_cancel 로 표시한다. 우리가 취소를 보낸 주문의 대조에서만 이 표시를 쓴다 (alternative.cancel_proof)."""
 
     @staticmethod
     def normalize(row, day):
         normalized = ExecutionEvidence.normalize(row, day)
+        cancelled = quantity(row.get("cncl_qty"))
+        normalized["cancelled_quantity"] = cancelled
+        normalized["void_cancel"] = (
+            normalized["state"] == "REJECTED" and row.get("ord_stat_nm") == "무효주문" and cancelled > 0
+            and normalized["remaining_quantity"] == 0 and quantity(row.get("mdfy_qty")) == 0
+            and normalized["filled_quantity"] + cancelled == normalized["quantity"])
         if normalized["filled_quantity"]:
             clock = row.get("cntr_time")
             normalized["cntr_time"] = clock if isinstance(clock, str) and _TIME.fullmatch(clock) else None

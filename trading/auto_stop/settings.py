@@ -90,6 +90,7 @@ class Settings:
     shadow_fill_model: str = "NEXT_QUOTE"
     verified_contracts: frozenset = field(default_factory=frozenset)
     sell_alternative: str = ""  # 검증 완료 목록에 넣지 않는 별도 승인 범위. 빈 값은 비활성.
+    replace_alternative: str = ""  # 위 승인 포지션의 취소·잔여 재주문 추가 승인 범위 (2단계). 빈 값은 비활성.
 
     def verified(self, name: str) -> bool:
         return name in self.verified_contracts
@@ -97,7 +98,8 @@ class Settings:
     def replace_enabled_for(self, mode: str) -> bool:
         """모드별 재주문 스위치. LIVE 는 REPLACE_ENABLED 만, SHADOW 는 SHADOW_REPLACE_ENABLED 만 본다."""
         if mode == "LIVE":
-            return self.replace_enabled and not self.sell_alternative
+            return self.replace_enabled and (not self.sell_alternative
+                                             or self.alternative_replace_block_reason() is None)
         if mode == "SHADOW":
             return self.shadow_replace_enabled
         return False
@@ -116,10 +118,25 @@ class Settings:
             return None
         if self.sell_alternative != alternative.SCOPE or self.verified("UST20001_SELL"):
             return "대체 매도 승인 범위가 잘못되었거나 직접 검증과 충돌합니다."
-        if self.replace_enabled or self.verified("POST_CLOSE_EXPIRY"):
-            return "대체 검증은 자동취소·재주문·이월 재전송을 허용하지 않습니다."
+        if self.verified("POST_CLOSE_EXPIRY"):
+            return "대체 검증은 이월 재전송을 허용하지 않습니다."
+        if self.replace_enabled and self.replace_alternative != alternative.REPLACE_SCOPE:
+            return "대체 검증의 자동취소·재주문 승인 범위가 없거나 잘못되었습니다."
         if self.max_consecutive_errors != 5 or self.quote_max_age_sec > 120:
             return "대체 검증은 연속 오류 5회와 시세 신선도 120초 이내가 필요합니다."
+        return None
+
+    def alternative_replace_block_reason(self):
+        """대체 승인 포지션의 취소·재주문 조건. 막혀도 최초 매도 1회 허용에는 영향을 주지 않는다."""
+        reason = self.alternative_block_reason()
+        if reason:
+            return reason
+        if self.sell_alternative != alternative.SCOPE or self.replace_alternative != alternative.REPLACE_SCOPE:
+            return "대체 검증의 자동취소·재주문 승인 범위가 없습니다."
+        if not self.replace_enabled:
+            return "AUTO_STOP_US_REPLACE_ENABLED가 꺼져 있습니다."
+        if self.replace_after_sec < 300 or self.max_replaces_per_session > 3 or self.max_replaces_per_event > 6:
+            return "대체 검증의 재주문은 미체결 300초 이상, 세션 3회·이벤트 6회 이내에서만 허용합니다."
         return None
 
     @classmethod
@@ -132,6 +149,7 @@ class Settings:
             shadow_fill_model=model if model in SHADOW_FILL_MODELS else "NEXT_QUOTE",
             verified_contracts=contracts,
             sell_alternative=os.getenv("AUTO_STOP_US_SELL_ALTERNATIVE", "").strip(),
+            replace_alternative=os.getenv("AUTO_STOP_US_REPLACE_ALTERNATIVE", "").strip(),
             mode=mode if mode in MODES else "OFF",
             replace_enabled=_flag("AUTO_STOP_US_REPLACE_ENABLED"),
             shadow_replace_enabled=_flag("AUTO_STOP_US_SHADOW_REPLACE_ENABLED"),
@@ -200,6 +218,9 @@ def live_cancel_block_reason(settings: Settings | None = None) -> str | None:
         return reason
     if not settings.replace_enabled:
         return "AUTO_STOP_US_REPLACE_ENABLED가 꺼져 있습니다."
+    if settings.sell_alternative:
+        # 직접 검증(UST20003_PARTIAL_CANCEL)과 별개의 승인. 취소 확정 증거가 완전할 때만 재주문한다 (alternative.py).
+        return settings.alternative_replace_block_reason()
     missing = [c for c in REPLACE_REQUIRED if not settings.verified(c)]
     if missing:
         return "미검증 취소 계약: " + ", ".join(missing)

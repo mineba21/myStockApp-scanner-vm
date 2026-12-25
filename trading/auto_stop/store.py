@@ -419,10 +419,27 @@ class AutoStopStore:
         with self.tx() as db:
             return db.execute(sql, args).rowcount == 1
 
-    def review(self, now, *, event_id=None, position_id=None, reason):
-        """신규 전송을 멈추고 사람 확인을 요구한다. 미확정 주문 대조는 계속된다."""
+    def review(self, now, *, event_id=None, position_id=None, reason, alert=None):
+        """신규 전송을 멈추고 사람 확인을 요구한다. 미확정 주문 대조는 계속된다. alert 는 같은 트랜잭션에 적재한다."""
         with self.tx() as db:
             self._review_db(db, now, event_id=event_id, position_id=position_id, reason=reason)
+            if alert:
+                self._enqueue_alert_db(db, now, *alert)
+
+    def disable_position(self, pid, now, *, expect_states, reason) -> str:
+        """관리 해제: 미확정 주문 확인·포지션 해제·이벤트 종료를 한 쓰기 트랜잭션으로 처리한다 (매도 선점과 직렬화).
+        반환: OK / UNRESOLVED(먼저 선점된 주문 있음) / CHANGED."""
+        with self.tx() as db:
+            if db.execute("SELECT 1 FROM auto_stop_orders o JOIN auto_stop_exit_events e ON e.id=o.exit_event_id "
+                          f"WHERE e.position_id=? AND o.state IN {_in(UNRESOLVED)} LIMIT 1", (pid,)).fetchone():
+                return "UNRESOLVED"
+            if db.execute(f"UPDATE auto_stop_positions SET state='DISABLED', auto_paused=1, updated_at=?, {WATCH_END_SET} "
+                          f"WHERE id=? AND state IN {_in(expect_states)}",
+                          (now, now, "state:DISABLED", pid)).rowcount != 1:
+                return "CHANGED"
+            db.execute("UPDATE auto_stop_exit_events SET state='DONE', review_reason=?, updated_at=? WHERE position_id=? "
+                       f"AND state IN {_in(EVENT_OPEN_STATES + ('NEEDS_REVIEW',))}", (reason, now, pid))
+            return "OK"
 
     @staticmethod
     def _review_db(db, now, *, event_id=None, position_id=None, reason):
@@ -498,7 +515,7 @@ class AutoStopStore:
             if pos["mode"] == "LIVE" and (settings.sell_alternative or alternative.tagged(pos)):
                 if gate is None or ev["mode"] != "LIVE":
                     raise ClaimRefused("대체 검증 실행 게이트 또는 모드 불일치")
-                reason = alternative.claim_block(db, settings, pos, kind, qty)
+                reason = alternative.claim_block(db, settings, pos, kind, qty, ev, now)
                 if reason:
                     raise ClaimRefused(reason)
             busy = db.execute(f"SELECT 1 FROM auto_stop_orders WHERE mode=? AND ticker=? AND state IN "
@@ -556,10 +573,15 @@ class AutoStopStore:
             if o is None or o["state"] != expect_state or o["cancel_rejected"] or not o["order_number"]:
                 raise ClaimRefused("취소 조건이 맞지 않습니다.")
             if o["mode"] == "LIVE":
-                pos = db.execute("SELECT p.source_ref FROM auto_stop_positions p JOIN auto_stop_exit_events e "
-                                 "ON p.id=e.position_id WHERE e.id=?", (o["exit_event_id"],)).fetchone()
-                if pos is None or alternative.tagged(pos):
-                    raise ClaimRefused("대체 검증 주문은 자동취소하지 않습니다.")
+                ev = db.execute("SELECT * FROM auto_stop_exit_events WHERE id=?", (o["exit_event_id"],)).fetchone()
+                pos = ev and db.execute("SELECT * FROM auto_stop_positions WHERE id=?",
+                                        (ev["position_id"],)).fetchone()
+                if pos is None:
+                    raise ClaimRefused("취소할 주문의 포지션을 확인할 수 없습니다.")
+                if alternative.tagged(pos):
+                    reason = alternative.cancel_block(db, getattr(gate, "settings", None), pos, ev, o["id"], now)
+                    if reason:
+                        raise ClaimRefused(f"대체 검증 취소 보류: {reason}")
             details = json.loads(o["details"])
             details["cancel_from_state"] = expect_state
             if evidence:
