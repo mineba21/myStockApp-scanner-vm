@@ -41,11 +41,13 @@ WINDOW_SEC = 1.0
 SOFT_CAP = 4                        # P2 조회가 S01·SHADOW 와 겹칠 때만 쓰는 자체 상한 (1초당)
 RESERVED = {P0: 3, P1: 2}           # 그중 S01 몫
 P2_MAX_WAIT_SEC, P2_POLL_SEC = 1.0, 0.05
-LOCK_TIMEOUT_SEC, LOCK_POLL_SEC = 0.04, 0.002     # 깨어나는 오차를 더해도 호출 1건이 0.05초를 넘지 않게
+LOCK_TIMEOUT_SEC = 0.04             # 깨어나는 오차를 더해도 호출 1건이 0.05초를 넘지 않게
+LOCK_POLL_SEC, S01_LOCK_POLL_SEC = 0.002, 0.0005       # 경합하면 S01 이 더 자주 확인해 먼저 얻는다
 DEGRADED_SEC = 30.0
 COOLDOWN_429_SEC, RETRY_AFTER_MAX_SEC = 60.0, 86400.0
 GRANT_MAX_SEC = 60.0
-SHADOW_GUARD_SEC = 2.0              # 다음 S01 tick 예정 이만큼 전에 SHADOW 허가가 끝난다
+# 다음 S01 tick 예정 이만큼 전에 SHADOW 허가가 끝난다: 마지막 SHADOW 때문에 최대 1초 밀린 화면 조회 묶음도 tick 전에 끝나게
+SHADOW_GUARD_SEC = 5.0
 UNEXPLAINED_429_MAX = 2             # 최근 1초 로컬 전송이 이 이하인데 429 → 다른 곳에서 같은 App Key 를 쓴다는 단서
 LOG_EVERY_SEC = 600.0
 _BLOCK, _DIGEST = 4096, 16          # 한 페이지: pwrite 한 번이라 강제 종료로 반만 쓰이지 않는다
@@ -157,7 +159,7 @@ class CallGate:
 
     # ── 공유 상태 ────────────────────────────────────────────
     @contextmanager
-    def _locked(self, timeout: float):
+    def _locked(self, timeout: float, poll: float = LOCK_POLL_SEC):
         deadline = _mono() + timeout
         if not self._thread_lock.acquire(timeout=max(0.0, timeout)):
             raise _Busy("승인기 잠금을 다른 스레드가 쥐고 있습니다")
@@ -171,7 +173,7 @@ class CallGate:
             while not _flock(fd):
                 if _mono() >= deadline:
                     raise _Busy("승인기 잠금을 다른 프로세스가 쥐고 있습니다")
-                _sleep(LOCK_POLL_SEC)
+                _sleep(poll)
             yield
         finally:
             _unlock_close(fd)
@@ -225,14 +227,14 @@ class CallGate:
         finally:
             os.close(fd)
 
-    def _update(self, change, timeout: float = LOCK_TIMEOUT_SEC):
+    def _update(self, change, timeout: float = LOCK_TIMEOUT_SEC, poll: float = LOCK_POLL_SEC):
         """잠금 → 읽기 → 못 남긴 기록 합치기 → change(state) → 쓰기. 실패하면 _Unavailable."""
         if self.degraded():
             raise _Unavailable("조금 전 호출 기록에 실패했습니다")
         with self._local:
             pending, self._pending = self._pending, _new_pending()
         try:
-            with self._locked(timeout):
+            with self._locked(timeout, poll):
                 state = self._read()
                 _merge(state, pending)
                 out = change(state)
@@ -259,13 +261,13 @@ class CallGate:
 
     # ── P0~P2 ────────────────────────────────────────────────
     def before_send(self, level: int, api_id: str) -> Ticket:
-        """전송 직전 기록. 예외를 내지 않는다. 대기는 P2 조회에만, 그것도 KIWOOM_GATE_P2_PACING=ON 일 때만 있다."""
+        """전송 직전 기록. 예외를 내지 않는다. 대기는 P2 조회에만 있다 (_wait_turn)."""
         entered = _mono()
         try:
-            if level == P2 and p2_pacing() and not str(api_id).startswith(_NEVER_WAIT):
+            if level == P2 and not str(api_id).startswith(_NEVER_WAIT):
                 self._wait_turn(entered)
             else:
-                self._update(lambda state: _record(state, level))
+                self._update(lambda state: _record(state, level), poll=S01_LOCK_POLL_SEC if level < P2 else LOCK_POLL_SEC)
         except _Unavailable as exc:
             self._degrade_once(exc)
             self._remember(level)
@@ -281,9 +283,15 @@ class CallGate:
             self._degrade(exc)
 
     def _wait_turn(self, entered: float) -> None:
+        """P2 조회. 직전 SHADOW 1건 때문에 자체 상한이 차면 그 1건이 1초 창에서 빠질 때까지 기다린다: SHADOW 가 사용자 조회에
+        429 를 더하지 않게. S01 과 겹칠 때 기다리는 것은 KIWOOM_GATE_P2_PACING=ON 일 때만이다."""
+        pacing = p2_pacing()
+
         def turn(state, last=False):
             recent = _recent(state)
             rivals = {lv for _, lv in recent if lv != P2}
+            if not pacing and rivals != {P3}:
+                rivals = set()
             reserved = max((RESERVED.get(lv, 0) for lv in rivals), default=0)
             if last or not rivals or len(recent) < SOFT_CAP - reserved:
                 _record(state, P2)
@@ -512,7 +520,7 @@ def enabled() -> bool:
 
 def p2_pacing() -> bool:
     """P2 조회를 S01 과 겹칠 때 늦출지. 모의에서 S01 의 429 는 약 4분의 1로 줄지만, S01 주문 시각이 한 tick 밀린 사례도 나와
-    (설계 문서 2.2) 기본은 끈다. 끄면 P2 는 집계만 하고 바로 보낸다."""
+    (설계 문서 2.2) 기본은 끈다. 끄면 P2 는 S01 과 겹쳐도 바로 보낸다."""
     return os.getenv(ENV_PACING, "").strip().upper() == "ON"
 
 

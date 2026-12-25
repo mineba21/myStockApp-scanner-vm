@@ -127,6 +127,25 @@ def test_user_read_never_waits_by_default(gate, clock, monkeypatch, value):
     assert clock.t == T0 and gate.status()["sent"]["P2"] == 10
 
 
+def test_user_burst_right_after_a_shadow_call_waits_for_it_to_leave_the_window(gate, clock):
+    """SHADOW 1건 때문에 화면 조회 묶음이 429 를 받지 않게, 그 1건이 1초 창에서 빠질 때까지만 기다린다 (P2 대기 스위치와 무관)."""
+    allow(gate, clock)
+    clock.t += 1.1
+    gate.admit_shadow("usa20101")
+    gate.release_shadow()
+    began = clock.t
+    for _ in range(3):
+        send(gate, G.P2, "ust21110")
+    assert clock.t == began                                # 창에 여유가 있으면 기다리지 않는다
+    send(gate, G.P2, "ust21110")
+    assert 0.99 <= clock.t - began <= 1.06
+    for _ in range(10):
+        send(gate, G.P2, "ust21110")
+    assert clock.t - began <= 1.06                         # SHADOW 가 빠진 뒤에는 기존 동작 그대로
+    send(gate, G.P0)
+    assert clock.t - began <= 1.06
+
+
 @pytest.mark.parametrize("value", [None, "", "OFF", "yes"])
 def test_gate_is_off_unless_switched_on(env, clock, monkeypatch, value):
     """병합만으로 LIVE S01 의 전송 경로가 바뀌지 않는다. 꺼져 있으면 SHADOW 는 막힌다."""

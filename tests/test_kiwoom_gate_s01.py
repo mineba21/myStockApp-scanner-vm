@@ -74,7 +74,7 @@ def test_no_shadow_call_during_or_just_before_s01_tick(tmp_path):
     shadow = s.sent("SHADOW")
     assert len(shadow) > 100
     for began, ended, _ in s.ticks:
-        assert not [c for c in shadow if began - 1.9 < c.at < ended]
+        assert not [c for c in shadow if began - 4.9 < c.at < ended]
     at = [c.at for c in shadow]
     assert all(b - a >= 1.0 for a, b in zip(at, at[1:]))
     others = [c.at for c in s.srv.calls if c.who != "SHADOW"]
@@ -133,7 +133,7 @@ def test_grant_never_outlives_the_scheduler_plan(monkeypatch):
     runner._grant(Gate(), started=now, tick_sec=30, next_run_at=lambda: now + 25)
     runner._grant(Gate(), started=now, tick_sec=30, next_run_at=None)
     runner._grant(Gate(), started=now, tick_sec=30, next_run_at=lambda: None)
-    assert [round(t - now, 3) for t in got] == [23, 28, 28]
+    assert [round(t - now, 3) for t in got] == [20, 25, 25]
 
 
 def test_grant_is_withdrawn_as_soon_as_a_tick_starts(tmp_path):
@@ -178,6 +178,13 @@ def test_429_received_by_shadow_is_shared_with_every_process(tmp_path):
     with mock.patch.dict("os.environ", {"KIWOOM_CALL_GATE_DIR": str(s.dir / "gate")}):
         status = G.gate_for(Config).status()
     assert status["http_429"] == 1 and status["cooldown_until"] == pytest.approx(call.done + 200, abs=0.01)
+
+
+@pytest.mark.parametrize("seed", [80, 86])
+def test_shadow_adds_no_429_to_user_or_s01(tmp_path, seed):
+    """화면 조회 묶음이 SHADOW 직후에 시작되는 경우까지, 429 는 SHADOW 가 없을 때와 같다."""
+    base, s = (sim(tmp_path, env, seed).run().result() for env in ("gate_off", "gate_shadow"))
+    assert (s["s01_429"], s["p2_429"]) == (base["s01_429"], base["p2_429"]) and s["calls"]["SHADOW"] > 20
 
 
 # ── 토큰 ─────────────────────────────────────────────────────
