@@ -24,10 +24,10 @@ def _one(job):
     import logging
     logging.disable(logging.CRITICAL)
     from tests.kiwoom_gate_sim import Sim
-    env, seed = job
+    env, seed, fixed = job
     d = tempfile.mkdtemp(prefix="gate-cmp-")
     try:
-        return env, seed, Sim(env, seed, d).run().result()
+        return env, seed, Sim(env, seed, d, fixed_screen=fixed).run().result()
     finally:
         shutil.rmtree(d, ignore_errors=True)
 
@@ -54,7 +54,7 @@ def summarize(rows):
                     "watch_gap_over_90": sum(g > GAP_LIMIT + 1 for g in gaps),
                     "tick_sec": dist([t for r in runs.values() for t in r["tick_sec"]]),
                     **{k: sum(r[k] for r in runs.values()) for k in
-                       ("s01_429", "p2_429", "shadow_429", "oversold", "early_replace", "shadow_orders")},
+                       ("s01_429", "p2_429", "exposed_429", "shadow_429", "oversold", "early_replace", "shadow_orders")},
                     "calls": {w: sum(r["calls"][w] for r in runs.values()) for w in ("S01", "P2", "SHADOW")},
                     "token": {w: sum(r["token"][w] for r in runs.values()) for w in ("S01", "P2", "SHADOW")},
                     "trouble": {k: sum(r["trouble"][k] for r in runs.values()) for k in ("read_budget", "lease_lost",
@@ -92,7 +92,7 @@ def verdict(summary, add, base, env):
     return {"C1": "missing" not in a and all(a[s]["max"] <= MAX_ADDED and a[s]["p95"] <= P95_ADDED for s in STAGES),
             "C2": "missing" not in a and all(a[s]["max"] < TICK - 1 for s in STAGES),
             "C3": e["watch_gap_over_90"] <= b["watch_gap_over_90"] and a["max_watch_gap"]["max"] <= MAX_ADDED,
-            "C4": e["s01_429"] <= b["s01_429"] and e["p2_429"] <= b["p2_429"],
+            "C4": e["s01_429"] <= b["s01_429"] and e["p2_429"] <= b["p2_429"] and e["exposed_429"] == 0,
             "C5": e["token"]["SHADOW"] == 0 and e["token_wait_on_shadow"] == 0,
             "C8": all(e["trouble"][k] <= b["trouble"][k] for k in e["trouble"]) and e["tick_status"] == b["tick_status"],
             "C9": e["oversold"] == e["early_replace"] == e["shadow_orders"] == 0}
@@ -101,6 +101,7 @@ def verdict(summary, add, base, env):
 def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--seeds", type=int, default=60)
+    ap.add_argument("--fixed-screen", action="store_true", help="화면 조회 시작 시각을 고정한다")
     ap.add_argument("--start", type=int, default=0, help="첫 seed")
     ap.add_argument("--envs", nargs="+", default=["s01_only", "gate_off", "gate_shadow"])
     ap.add_argument("--jobs", type=int, default=6)
@@ -110,12 +111,12 @@ def main(argv=None):
     if a.shard is not None:
         for seed in range(a.start + a.shard, a.start + a.seeds, a.jobs):
             for env in a.envs:
-                print(json.dumps(_one((env, seed))), flush=True)
+                print(json.dumps(_one((env, seed, a.fixed_screen))), flush=True)
         return
     rows = defaultdict(dict)
-    procs = [subprocess.Popen([sys.executable, "-m", "tests.kiwoom_gate_compare", "--seeds", str(a.seeds), "--start", str(a.start), "--jobs",
-                               str(a.jobs), "--shard", str(i), "--envs", *a.envs], stdout=subprocess.PIPE, text=True)
-             for i in range(a.jobs)]
+    base = [sys.executable, "-m", "tests.kiwoom_gate_compare", "--seeds", str(a.seeds), "--start", str(a.start), "--jobs",
+            str(a.jobs), *(["--fixed-screen"] if a.fixed_screen else []), "--envs", *a.envs, "--shard"]
+    procs = [subprocess.Popen([*base, str(i)], stdout=subprocess.PIPE, text=True) for i in range(a.jobs)]
     for p in procs:
         for line in p.communicate()[0].splitlines():
             env, seed, r = json.loads(line)

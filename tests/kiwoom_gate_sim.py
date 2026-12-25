@@ -301,7 +301,7 @@ class Sim:
     """한 번의 모의. env: s01_only(승인기 끔·SHADOW 없음) / gate_off(승인기·자동매수 OFF) / gate_shadow(승인기·SHADOW)
     / *_paced(P2 조회를 S01 과 겹칠 때 늦추는 선택 기능까지 켬) / legacy_shadow(승인기 없이 SHADOW: 승인기 도입 전 코드에서만 뜻이 있다)."""
 
-    def __init__(self, env, seed, workdir, *, positions=6, triggers=2, p2=True, shadow_tickers=20):
+    def __init__(self, env, seed, workdir, *, positions=6, triggers=2, p2=True, shadow_tickers=20, fixed_screen=False):
         assert env in ENVS
         self.env, self.seed = env, seed
         self.dir = Path(workdir) / f"{env}-{seed}"
@@ -314,6 +314,7 @@ class Sim:
         self.ticks, self.alerts, self.shadow_log = [], [], []
         self.lock = VirtualLock(self.k)
         self.on_tick = None
+        self.fixed_screen = fixed_screen     # True: 화면 조회 시작 시각이 앞 조회가 걸린 시간과 무관하다
         self.trouble = {"read_budget": 0, "lease_lost": 0}      # C8: 조회 예산 소진, lease 상실 (예외가 만들어진 횟수)
         for i, t in enumerate(self.tickers):
             self.srv.stops[t], self.srv.hold[t] = 45.0 + i, 10
@@ -419,8 +420,10 @@ class Sim:
         from trading.kiwoom_readonly import KiwoomConfig, KiwoomError, KiwoomReadOnlyClient
         from web import kiwoom_holdings as kh
         rng = random.Random(f"{self.seed}:screen")
+        due = START
         while True:
-            self.k.sleep(rng.uniform(40, 80))
+            due = (due if self.fixed_screen else self.k.now()) + rng.uniform(40, 80)
+            self.k.sleep(due - self.k.now())
             config = KiwoomConfig.from_profile("account1")
             c = KiwoomReadOnlyClient(config)
             try:
@@ -494,6 +497,9 @@ class Sim:
         s01_429 = sum(c.status == 429 for c in self.sent("S01"))
         return {"stages": stages, "at": clock, "trouble": self.trouble, "gaps": gaps, "s01_429": s01_429,
                 "p2_429": sum(c.status == 429 for c in self.sent("P2")),
+                # 429 를 받은 호출의 최근 1초 창에 SHADOW 가 들어 있던 건수: SHADOW 가 직접 더한 429 노출
+                "exposed_429": sum(any(x.who == "SHADOW" and c.at - 1.0 < x.at <= c.at for x in self.srv.calls)
+                                   for c in self.srv.calls if c.status == 429 and c.who != "SHADOW"),
                 "shadow_429": sum(c.status == 429 for c in self.sent("SHADOW")),
                 "calls": {w: len(self.sent(w)) for w in ("S01", "P2", "SHADOW")},
                 "token": {w: len(self.sent(w, "oauth")) for w in ("S01", "P2", "SHADOW")},
