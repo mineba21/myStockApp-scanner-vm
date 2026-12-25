@@ -1,7 +1,7 @@
 """시장별 정규장 마감 후 Weinstein 자동 스캔."""
 import logging
 import pytz
-from datetime import datetime
+from datetime import datetime, timedelta
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
 import sys, os
@@ -81,6 +81,10 @@ def start_scheduler():
         misfire_grace_time=3600,
     )
     _add_auto_stop_job(_sched)
+    try:
+        _add_auto_buy_us_job(_sched)
+    except Exception:       # 가상 매수 작업의 등록 실패가 S01 자동손절·스캔 시작을 막지 않게 한다
+        logger.exception("자동매수 SHADOW 작업 등록 실패 (다른 작업은 계속)")
     _sched.start()
     logger.info("스케줄러 시작")
 
@@ -109,6 +113,35 @@ def _add_auto_stop_job(scheduler) -> None:
     )
 
 
+AUTO_BUY_US_JOB_ID = "auto_buy_us_rt_tick"
+
+
+def _run_auto_buy_us():
+    from trading.auto_buy_us.runner import auto_buy_us_tick
+    auto_buy_us_tick()
+
+
+def _add_auto_buy_us_job(scheduler) -> None:
+    """account1 미국 자동매수 SHADOW tick. 모드 OFF 면 tick 은 아무것도 하지 않는다.
+
+    S01 자동손절 tick 과 같은 순간에 시작하지 않도록 첫 실행을 반 주기 늦춘다 (S01 조회 우선).
+    """
+    from apscheduler.triggers.interval import IntervalTrigger
+    from trading.auto_buy_us.settings import Settings
+    tick = Settings.from_env().tick_sec
+    scheduler.add_job(
+        _run_auto_buy_us,
+        IntervalTrigger(seconds=tick, timezone=NEW_YORK,
+                        start_date=datetime.now(NEW_YORK) + timedelta(seconds=tick * 1.5)),
+        id=AUTO_BUY_US_JOB_ID,
+        name="미국 자동매수 SHADOW tick (account1)",
+        replace_existing=True,
+        max_instances=1,
+        coalesce=True,
+        misfire_grace_time=20,
+    )
+
+
 def stop_scheduler():
     global _sched
     if _sched and _sched.running:
@@ -120,7 +153,8 @@ def get_next_run_times() -> list:
         return []
     result = []
     jobs = sorted(
-        (job for job in _sched.get_jobs() if job.next_run_time and job.id != AUTO_STOP_JOB_ID),
+        (job for job in _sched.get_jobs()
+         if job.next_run_time and job.id not in (AUTO_STOP_JOB_ID, AUTO_BUY_US_JOB_ID)),
         key=lambda job: job.next_run_time,
     )
     for job in jobs:
