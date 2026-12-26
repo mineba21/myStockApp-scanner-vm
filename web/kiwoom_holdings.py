@@ -291,12 +291,18 @@ def get_token_entry(
     stale_gen: int | None = None,
     gate: Callable[[], None] | None = None,
     lock_timeout: float | None = None,
+    detached: bool = False,
+    accept: Callable[[], bool] | None = None,
 ) -> TokenEntry:
     """프로필별 토큰. 캐시가 유효하면 그대로, 아니면(또는 force) 발급한다.
 
     - stale_gen: 인증 오류를 받은 요청이 쓴 토큰의 세대. force 여도 캐시 세대가 이미 다르면 발급하지 않는다.
     - gate: 실제 HTTP 발급 직전에만 부른다 (예외를 내면 발급하지 않음). 자동 손절의 발급 실패 cooldown 용.
     - lock_timeout: 발급 잠금 대기 상한(초). 넘기면 발급하지 않고 TokenIssueSkipped(not_sent) (자동 손절 조회 예산).
+    - detached: 발급 잠금을 쥐지 않고 요청을 보낸 뒤 결과만 반영한다 (자동매수 SHADOW 용: 응답이 멎어도 S01 이 기다리지 않는다).
+      실패는 공용 발급 실패로 남기지 않는다 (남기면 S01 이 발급 cooldown 에 들어간다).
+    - accept: detached 응답을 공용 캐시에 반영해도 되는지 (반영 직전에 부른다). 거짓이면 응답을 버린다: 세대·시도 번호·캐시는
+      그대로 두고 발급 기록에만 discarded 로 남긴 뒤 TokenIssueSkipped(discarded) 를 낸다.
     - 클라이언트가 요청을 보내지 않았다고 표시한 예외(not_sent: 조회 예산 소진)는 발급 시도로 기록하지 않는다.
     발급할 때마다 기록을 남긴다: 프로필, 일반/강제, 요청 사유, 요청·응답 시각, 응답 expires_dt, 실제 만료 시각
     (expires_dt 해석 가능할 때만), 캐시 재사용 예정 시각, 남은 유효 시간(실제 만료 시각을 알 때만), 직전 토큰과 같은지
@@ -307,6 +313,8 @@ def get_token_entry(
         hit = _cached_entry(key, time.monotonic())
         if hit is not None:
             return hit
+    if detached:
+        return _issue_detached(key, profile, config, client, force=force, reason=reason, stale_gen=stale_gen, accept=accept)
     lock = _TOKEN_LOCK
     if not lock.acquire(timeout=max(0.0, lock_timeout) if lock_timeout is not None else -1):
         err = TokenIssueSkipped("OAuth 토큰 발급 생략: 발급 잠금 대기가 조회 시간 예산을 넘었습니다.")
@@ -360,6 +368,54 @@ def _issue_locked(key, profile, config, client, *, force, reason, stale_gen, gat
         except Exception:
             pass
         raise
+    return _store_issued(key, event, requested, token_data, previous)
+
+
+def _issue_detached(key, profile, config, client, *, force, reason, stale_gen, accept=None) -> TokenEntry:
+    seen = _cached_entry(key, time.monotonic())
+    if seen is not None and (not force or (stale_gen is not None and seen.gen != stale_gen)):
+        return seen
+    requested = time.time()
+    event: dict[str, Any] = {"profile": profile, "kind": "force" if force else "normal",
+                             "reason": reason, "requested_at": requested}
+    try:
+        token_data = client.issue_token()
+    except Exception as exc:
+        if not getattr(exc, "not_sent", False):
+            event.update(ok=False, responded_at=time.time(), error_type=type(exc).__name__,
+                         http_status=getattr(exc, "http_status", None), return_code=getattr(exc, "return_code", None))
+            _record_token_event(event)
+            try:
+                exc.token_issue = True
+            except Exception:
+                pass
+        raise
+
+    def discard(why):
+        # 보냈고 응답도 받았지만 쓰지 않는다: 세대·시도 번호·캐시를 바꾸지 않아 S01 에는 아무 일도 없었던 것과 같다
+        _record_token_event({**event, "ok": True, "responded_at": time.time(), "discarded": why})
+
+    def skipped(why, text):
+        discard(why)
+        err = TokenIssueSkipped(f"OAuth 토큰 반영 생략: {text}")
+        err.kind, err.discarded = "token_skip", True
+        return err
+    if not _TOKEN_LOCK.acquire(timeout=0):
+        raise skipped("busy", "다른 호출이 발급 중입니다.")     # 다른 호출(S01 등)의 결과를 쓰게 한다
+    try:
+        hit = _cached_entry(key, time.monotonic())
+        if hit is not None and (seen is None or hit.gen != seen.gen):
+            discard("superseded")                     # 기다리는 사이 다른 호출이 갱신했다
+            return hit
+        if accept is not None and not accept():
+            raise skipped("not_accepted", "응답을 받은 시점에는 발급이 S01 의 몫입니다.")
+        return _store_issued(key, event, requested, token_data, _LAST_TOKEN.get(key))
+    finally:
+        _TOKEN_LOCK.release()
+
+
+def _store_issued(key, event, requested, token_data, previous) -> TokenEntry:
+    """발급 성공 결과를 캐시·세대에 반영한다 (발급 잠금 안에서)."""
     token = str(token_data["token"])
     ttl = _token_ttl_seconds(token_data)
     expires_at = _token_expiry(token_data)

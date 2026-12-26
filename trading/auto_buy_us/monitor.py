@@ -46,6 +46,17 @@ def _strategy(db, s: str, calendar) -> dict:
             "live_approval": ms["live_approval"]}
 
 
+def _call_gate(s) -> dict | None:
+    """공통 호출 승인기 상태. SHADOW 가 꺼져 있으면 계좌 설정을 읽지 않는다."""
+    if s.mode != "SHADOW":
+        return None
+    from trading.auto_buy_us.market import gate_status
+    try:
+        return gate_status()
+    except Exception as exc:
+        return {"blockers": {"unreadable": f"승인기 상태를 확인할 수 없습니다 ({type(exc).__name__})."}}
+
+
 def snapshot(now: float | None = None) -> dict:
     now = time.time() if now is None else now
     s = Settings.from_env()
@@ -55,7 +66,7 @@ def snapshot(now: float | None = None) -> dict:
            "journal_configured": bool(s.journal_path), "schema_ready": st["schema_ready"],
            "schema_version": st["schema_version"], "schema_error": st["schema_error"],
            "preopen_verified": PREOPEN_TOKEN in s.verified_contracts,
-           "high_verified": HIGH_TOKEN in s.verified_contracts, "ready": False}
+           "high_verified": HIGH_TOKEN in s.verified_contracts, "call_gate": _call_gate(s), "ready": False}
     if not st["schema_ready"]:
         return out
     db = sqlite3.connect(Path(s.journal_path).resolve().as_uri() + "?mode=ro", uri=True, timeout=2)

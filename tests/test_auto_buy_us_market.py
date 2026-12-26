@@ -344,7 +344,7 @@ def live_env(monkeypatch, tmp_path):
 
     # S01 runner.live_reader 와 SHADOW build_market_data 가 모두 get_token_entry 를 쓴다 (네트워크 발급 없음)
     def fake_entry(profile, config, client, *, force=False, reason=None, stale_gen=None, gate=None,
-                   lock_timeout=None):
+                   lock_timeout=None, detached=False, accept=None):
         calls.append((profile, force))
         return kh.TokenEntry("T", 1, True)
     monkeypatch.setattr(kh, "get_token_entry", fake_entry)

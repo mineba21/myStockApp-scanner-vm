@@ -164,7 +164,8 @@ def live_env(monkeypatch, tmp_path):
     gen = {"n": 0}
 
     def fake_entry(profile, config, client, *, force=False, reason=None, stale_gen=None, gate=None,
-                   lock_timeout=None):
+                   lock_timeout=None, detached=False, accept=None):
+        assert detached                    # 발급 응답을 기다리며 S01 과 공유하는 발급 잠금을 쥐지 않는다
         calls.append({"profile": profile, "force": force, "reason": reason, "stale_gen": stale_gen})
         gen["n"] += 1
         return kh.TokenEntry("T", gen["n"], True)

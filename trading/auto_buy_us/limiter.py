@@ -18,8 +18,9 @@ QuoteUnavailable 변환을 타지 않고 호출자까지 그대로 올라간다 
 - 조회 TR 만 보낸다(`READ_API_IDS`). 주문·취소를 포함한 그 밖의 요청은 세션과 어댑터 양쪽에서 거부한다(OrderPathRefused).
 - S01 양보: `s01_active()` 가 참이면 보내지 않는다. 최대 `S01_WAIT_SEC` 기다렸다가 그래도 진행 중이면 BudgetExhausted.
   토큰 발급(oauth)은 공용 발급 잠금을 쥔 채 불리므로 **기다리지 않고** 바로 포기한다(기다리면 그 잠금을 기다리는 S01 과 맞물린다).
-이 보장은 SHADOW 자체 호출 제한과 양보다. 이미 나간 요청 1건과의 겹침은 남으므로 account1 App Key 전체에서 S01 우선권을
-보장하지는 않는다.
+- 공통 승인기(trading/kiwoom_call_gate): `gate` 가 붙어 있으면 어댑터가 실제 전송 직전에 최종 승인을 받는다. S01 이 준 허가 시간,
+  App Key 공통 429 쿨다운, 최근 1초 무호출, SHADOW 동시 1건을 모두 만족해야 한다. 거부는 S01Yield(not_sent)이고, 자리는 응답이 끝날
+  때까지(timeout 과 무관하게) 쥔다. 운영 경로(`market.build_market_data`)는 항상 승인기를 붙인다.
 """
 from __future__ import annotations
 
@@ -37,6 +38,7 @@ import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
+from trading.kiwoom_call_gate import P3, ShadowRefused, Ticket, limit_in_body
 from trading.kiwoom_readonly import TOKEN_PATH
 
 log = logging.getLogger(__name__)
@@ -93,6 +95,7 @@ class CallBudget:
         self.not_before: float = -math.inf
         self.send_by: float = math.inf       # 이 시각부터는 보내지 않는다 (장전 조회 기한, `send_until`)
         self.on_cooldown: Callable[[float], None] | None = None
+        self.gate = None                     # 공통 승인기 (market.build_market_data 가 App Key 에 맞게 붙인다)
         self._last_any = -math.inf
         self._last_by_tr: dict[str, float] = {}
         self._stats: Counter = Counter()
@@ -157,6 +160,21 @@ class CallBudget:
     def check_send(self, api_id: str, guard_sec: float = 0.0) -> None:
         """실제 전송 경계(어댑터 send 진입)에서 한 번 더: 피크 시간·쿨다운·S01 진행을 대기 없이 검사한다 (Codex rev4 A4)."""
         self._gate_time(api_id, self.clock(), guard_sec)
+
+    def clear_to_send(self, api_id: str, guard_sec: float = 0.0) -> None:
+        """어댑터가 실제 전송 직전에 부른다: 자체 검사 → 공통 승인기의 최종 승인(통과하면 SHADOW 자리를 쥔다)."""
+        for last in (False, False, True):
+            self.check_send(api_id, guard_sec)
+            if self.gate is None:
+                return
+            try:
+                self.gate.admit_shadow(api_id)
+                return
+            except ShadowRefused as exc:
+                if exc.retry_in is None or last or api_id == OAUTH_API_ID:
+                    self._stats[(api_id, "budget_skip")] += 1
+                    raise S01Yield(f"{api_id}: 공통 승인기가 보내지 않습니다. {exc}") from exc
+                self.sleep(exc.retry_in)
 
     def _gate(self, api_id: str, now: float, guard_sec: float = 0.0) -> None:
         """전송 직전 검사 (대기 뒤에도 다시 부른다). 메모리만 본다."""
@@ -236,8 +254,17 @@ class _SendGuardAdapter(HTTPAdapter):
 
     def send(self, request, **kw):
         api_id = _checked_api_id(request.headers, request.url)
-        self.budget.check_send(api_id, guard_sec=_request_timeout(kw.get("timeout")) + 1.0)
-        return super().send(request, **kw)
+        self.budget.clear_to_send(api_id, guard_sec=_request_timeout(kw.get("timeout")) + 1.0)
+        gate = self.budget.gate
+        if gate is None:
+            return super().send(request, **kw)
+        ticket, status, retry_after = Ticket(P3, time.monotonic()), None, None
+        try:
+            response = super().send(request, **kw)
+            status, retry_after = response.status_code, response.headers.get("Retry-After")
+            return response
+        finally:
+            gate.after_send(ticket, status, retry_after)
 
 
 def _no_retry_adapter(budget: "CallBudget") -> HTTPAdapter:
@@ -253,6 +280,16 @@ class ThrottledSession(requests.Session):
         self.budget = budget
         self.mount("https://", _no_retry_adapter(budget))
         self.mount("http://", _no_retry_adapter(budget))
+
+    def send(self, request, **kw):
+        try:
+            response = super().send(request, **kw)     # 본문까지 다 받은 뒤 돌아온다 (stream 아님)
+            if self.budget.gate is not None and limit_in_body(response):
+                self.budget.gate.limited(response.headers.get("Retry-After"))
+            return response
+        finally:
+            if self.budget.gate is not None:
+                self.budget.gate.release_shadow()
 
     def request(self, method, url, *args, headers=None, **kw):
         api_id = _checked_api_id(headers, url)

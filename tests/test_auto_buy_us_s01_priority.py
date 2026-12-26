@@ -174,13 +174,12 @@ def tokens(monkeypatch):
     seen = {}
 
     def fake_entry(profile, config, client, *, force=False, reason=None, stale_gen=None, gate=None,
-                   lock_timeout=None):
-        seen.update(force=force, stale=stale_gen, timeout=config.timeout_seconds)
+                   lock_timeout=None, detached=False, accept=None):
+        seen.update(force=force, stale=stale_gen, timeout=config.timeout_seconds, detached=detached)
         return kh.TokenEntry("T", 7, True)
     monkeypatch.setattr(kh, "get_token_entry", fake_entry)
     monkeypatch.setattr(kh, "_TOKEN_CACHE", {})
     monkeypatch.setattr(kh, "_TOKEN_LAST_ATTEMPT", {})
-    monkeypatch.setattr(m, "_TOKEN_NEED", None)
     monkeypatch.setattr(m, "_LAST_TOKEN_GEN", 7)
     monkeypatch.setattr("trading.auto_stop.settings.read_access_block_reason", lambda: None)
     monkeypatch.setattr(KiwoomConfig, "from_profile", classmethod(lambda cls, p: cls("k", "s", "real")))
@@ -202,7 +201,7 @@ def test_shadow_issues_when_s01_is_not_watching(settings, tokens, monkeypatch, m
     from trading.auto_buy_us.market import build_market_data
     monkeypatch.setenv("AUTO_STOP_US_MODE", mode)
     build_market_data(settings, CallBudget(settings, clock=FakeClock(t)), force_token=force)
-    assert tokens["force"] is force
+    assert tokens["force"] is force and tokens["detached"] is True    # 발급 잠금을 쥔 채 보내지 않는다
 
 
 @pytest.mark.parametrize("mode", ["LIVE", "SHADOW"])
@@ -226,33 +225,19 @@ def test_no_issue_at_all_while_s01_watches(settings, tokens, monkeypatch, mode, 
     assert md.reader.token == "SHARED" and tokens == {}
 
 
-@pytest.mark.parametrize("cooldown,issued_at", [(60, 180), (600, 720)])      # 60초의 시도 + max(120, cooldown + 60)
-def test_idle_s01_does_not_starve_shadow_forever(settings, tokens, monkeypatch, cooldown, issued_at):
-    """감시할 포지션이 없는 S01 은 토큰을 갱신하지 않는다: S01 cooldown 보다 길게 발급 시도가 없을 때만 SHADOW 가 발급한다."""
+def test_shadow_never_issues_while_s01_watches_however_long(settings, tokens, monkeypatch):
+    """요구 변경(2026-12-25 공통 승인기): 감시 시간의 신규·강제 발급을 전면 금지한다. 예전에는 S01 이 오래 발급하지 않으면
+    SHADOW 가 직접 발급했다(max(120초, cooldown + 60초)). 이제 정규장 내내 토큰이 없어도 보류한다."""
     from trading.auto_buy_us.limiter import CallBudget, S01Yield
     from trading.auto_buy_us.market import build_market_data
-    from web import kiwoom_holdings as kh
     monkeypatch.setenv("AUTO_STOP_US_MODE", "LIVE")
-    monkeypatch.setenv("AUTO_STOP_US_AUTH_COOLDOWN_SEC", str(cooldown))
     clock = FakeClock(MON_1002)
     budget = CallBudget(settings, clock=clock)
-    key = _cache_token(1)
-    kh._TOKEN_CACHE.clear()
-    outcomes = []
-    for i in range(40):
-        if i == 2:                                           # S01(또는 화면)이 발급을 시도했다 실패 → 다시 120초 기다린다
-            kh._TOKEN_LAST_ATTEMPT[key] = {"ok": False, "requested_at": clock.t}
-        try:
-            build_market_data(settings, budget)
-            outcomes.append(clock.t - MON_1002)
-            break
-        except S01Yield:
-            clock.t += 30
-    assert outcomes == [issued_at]
-    # 어제의 '필요 구간'이 남아 있어도 오늘 첫 관측에서 바로 발급하지 않는다
-    clock.t += 86400
-    with pytest.raises(S01Yield):
-        build_market_data(settings, budget)
+    for i in range(300):
+        with pytest.raises(S01Yield):
+            build_market_data(settings, budget, force_token=i % 2 == 1)
+        clock.t += 60
+    assert tokens == {}
 
 
 def test_real_token_module_sees_no_attempt_when_shadow_yields(settings, monkeypatch):
@@ -263,7 +248,6 @@ def test_real_token_module_sees_no_attempt_when_shadow_yields(settings, monkeypa
     from web import kiwoom_holdings as kh
     for name, value in (("_TOKEN_CACHE", {}), ("_TOKEN_LAST_ATTEMPT", {}), ("_TOKEN_ATTEMPTS", {})):
         monkeypatch.setattr(kh, name, value)
-    monkeypatch.setattr(m, "_TOKEN_NEED", None)
     monkeypatch.setattr("trading.auto_stop.settings.read_access_block_reason", lambda: None)
     monkeypatch.setattr(KiwoomConfig, "from_profile", classmethod(lambda cls, p: cls("k", "s", "real")))
     monkeypatch.setattr(KiwoomReadOnlyClient, "issue_token", lambda self: pytest.fail("발급 요청"))

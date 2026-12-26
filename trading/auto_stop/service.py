@@ -18,6 +18,7 @@ from trading.auto_stop.quotes import MIN_AUTO_PRICE, QuoteUnavailable, validate
 from trading.auto_stop.store import UNRESOLVED, ClaimRefused, watch_end_of, watch_ended_by_of
 from trading.auto_stop.store import final_evidence as _store_final_evidence
 from trading.auto_stop.us_calendar import NEW_YORK, market_clock, ny_date, session_for
+from trading.kiwoom_call_gate import P0, priority
 
 log = logging.getLogger(__name__)
 
@@ -250,6 +251,7 @@ def promote(store, reader, pid, *, confirmation_ticker, now=None, settings=None,
     return store.position(new_id)
 
 
+@priority(P0)
 def resolve_unknown(store, broker, order_id, *, order_number: str | None, confirmation_ticker: str,
                     now=None, actor="web") -> dict:
     """UNKNOWN/CANCEL_UNKNOWN 을 증권사 주문내역 증거로만 해제한다. 해제 후 이벤트는 NEEDS_REVIEW.

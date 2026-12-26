@@ -53,6 +53,11 @@ _FORCED = {
     "AUTO_STOP_US_REPLACE_ENABLED": "false",
     "ALLOCATION_JOURNAL_PATH": os.path.join(_TMPDIR, "allocation.sqlite"),
     "ALLOCATION_LIQUIDATION_SCOPE": "",
+    # 키움 호출 승인기의 공유 상태를 운영 폴더와 섞지 않는다. SHADOW 는 확인 값이 없으면 한 건도 보내지 못한다.
+    "KIWOOM_CALL_GATE":        "ON",
+    "KIWOOM_CALL_GATE_DIR":    os.path.join(_TMPDIR, "kiwoom_gate"),
+    "KIWOOM_GATE_EXCLUSIVE_KEY": "",
+    "KIWOOM_GATE_P2_PACING": "",
     # 홈 디렉터리의 실제 캐시/자격증명 파일을 건드리지 않도록.
     "KIWOOM_SELL_CACHE_FILE":  os.path.join(_TMPDIR, "kiwoom_sell_analysis.json"),
     "KIWOOM_PROFILES_FILE":    os.path.join(_TMPDIR, "kiwoom_profiles.json"),
@@ -62,6 +67,30 @@ os.environ.update(_FORCED)
 # conftest 보다 먼저 config 를 읽은 플러그인이 있었다면 지금 값으로 다시 읽는다.
 if "config" in sys.modules:
     importlib.reload(sys.modules["config"])
+
+
+# 승인기의 루프백 포트는 App Key 로 정해진다. 동시에 도는 다른 시험 프로세스·운영 서버와 겹치지 않게 프로세스마다 어긋나게 한다.
+from trading import kiwoom_call_gate as _gate  # noqa: E402
+
+_gate_port = _gate._port
+_gate._port = lambda key: _gate_port(f"test-{os.getpid()}:{key}")
+_made_gates, _gate_init = [], _gate.CallGate.__init__
+
+
+def _tracked_init(self, *a, **k):
+    _gate_init(self, *a, **k)
+    _made_gates.append(self)
+
+
+_gate.CallGate.__init__ = _tracked_init
+
+
+@pytest.fixture(autouse=True)
+def _release_gate_ports():
+    """시험이 만든 승인기가 포트를 쥔 채 남아 다음 시험의 SHADOW 를 조용히 막지 않게 한다."""
+    yield
+    while _made_gates:
+        _made_gates.pop().close()
 
 
 @pytest.fixture(scope="session", autouse=True)
